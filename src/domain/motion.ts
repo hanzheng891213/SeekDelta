@@ -1,4 +1,4 @@
-import type { Pose } from './math'
+import type { Pose, Quat } from './math'
 
 export type MotionStepKind = 'MoveJ' | 'MoveL' | 'Gripper'
 export type WorkpieceState = 'bin' | 'gripped' | 'placed'
@@ -43,6 +43,8 @@ export interface CompiledStep {
   endTime: number
   startJoint: number[]
   endJoint: number[]
+  /** MoveJ 避障路径的关节路点；不改变按时间读取的离散样本语义。 */
+  waypoints?: number[][]
 }
 
 export interface CompiledSequence {
@@ -54,6 +56,10 @@ export interface CompiledSequence {
   samples: SequenceSample[]
   duration: number
   sampleInterval: number
+  /** 本次动态求解所抓取的活动工件与抓取时工具 / 工件的姿态，用于把夹持动画绑定到实际解。 */
+  workpieceId?: string
+  pickToolQuaternion?: Quat
+  pickObjectQuaternion?: Quat
   diagnostics: {
     moveLMaxPositionError: number
     moveLMaxOrientationError: number

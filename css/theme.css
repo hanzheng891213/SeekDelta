@@ -1,0 +1,365 @@
+/* ==========================================================================
+   theme.css · SeekDelta 唯一主题色源
+   ==========================================================================
+   本文件同时维护深色蓝图（blueprint）与浅色纸面（paper）两套主题。
+   所有界面、HUD、三维场景与浏览器外观的颜色都从这里消费；组件与 TypeScript
+   不保存色值、不按主题分支、不透明度混合派生颜色。
+
+   使用契约
+   · <html data-theme="blueprint"> 或 data-theme="paper" 启用对应主题。
+   · 两套主题必须导出完全相同的 token 名称，只能整组切换。
+   · --color-* 是界面语义色；--stage-* 是舞台及其叠加层；--scene-* 是三维材质。
+   · --hud-* 与 --stage-vignette-* 只用于舞台叠加层；两套主题各自保证可读性。
+   · 三维材质使用 --scene-* 的明确色值，不在运行时混色或借用界面语义色。
+   · 注释只说明 token 的用途，不描述具体色相；调色时只改声明值即可。
+   ========================================================================== */
+
+html[data-theme="blueprint"] {
+  color-scheme: dark;
+
+  /* 01 · 表面 ------------------------------------------------------------- */
+  --color-canvas: #000000;             /* 应用外画布底色 */
+  --color-surface: #0b0e0e;            /* 顶栏、侧栏、底栏等常规面板 */
+  --color-surface-raised: #344446;     /* 浮层、菜单、抬起的卡片 */
+  --color-surface-sunken: #000000;     /* 内嵌区、输入槽、场景树底 */
+  --color-surface-hover: #0C1E2F;      /* 悬停底色 */
+  --color-surface-active: #124048;     /* 按下、当前项底色 */
+  --color-overlay: rgba(1, 4, 8, 0.72);/* 模态遮罩 */
+
+  /* 02 · 文字 ------------------------------------------------------------- */
+  --color-text-primary: #ECF4FF;       /* 标题、正文、主要数值 */
+  --color-text-secondary: #A9BED3;     /* 次级说明、次级数值 */
+  --color-text-tertiary: #99B3CC;      /* 辅助标签、图标、弱提示 */
+  --color-text-disabled: #52687D;      /* 仅禁用态 */
+  --color-text-inverse: #06101A;       /* 反相块上的文字与图标 */
+
+  /* 03 · 边线 ------------------------------------------------------------- */
+  --color-border-subtle: #15283A;      /* 装饰性分隔线、非控件边界 */
+  --color-border-default: #50809D;     /* 常规组件边界 */
+  --color-border-strong: #7EAACA;      /* 强调边框、结构线 */
+
+  /* 04 · 主强调、高亮与选态 ----------------------------------------------- */
+  --color-accent: #a2e6d5;             /* 主操作填充、可读的强调文字 */
+  --color-accent-hover: #a9ffe9;       /* 悬停时的强调填充 */
+  --color-accent-active: #69cab2;      /* 按下时的强调填充 */
+  --color-accent-subtle: #0C2B35;      /* 选中行、当前项、强调色底 */
+  --color-accent-border: #338594;      /* 强调描边、选中轮廓 */
+  --color-on-accent: #04161E;          /* 强调底上的文字与图标 */
+  --color-focus-ring: #a2e6d5;         /* 键盘焦点环 */
+  --color-highlight: #84ffe0;          /* 数据标记、小面积填充、粗线或刻度 */
+  --color-on-highlight: #04161E;       /* 高亮底上的文字与图标 */
+  --color-selection-bg: #84ffe0;       /* 文本选区底色 */
+  --color-selection-fg: #04161E;       /* 文本选区文字 */
+
+  /* 05 · 语义状态 --------------------------------------------------------- */
+  /* 成功：完成、通过、有效结果 */
+  --color-success: #6FE3B0;            /* 常规表面上的成功文字与图标 */
+  --color-success-surface: #0B2A21;    /* 成功提示条底色 */
+  --color-success-border: #31866E;     /* 成功提示条边界 */
+  --color-success-solid: #2DCB8B;      /* 成功实心填充 */
+  --color-on-success: #03170F;         /* 成功实心填充上的文字与图标 */
+
+  /* 警告：限位附近、需要确认但未失败 */
+  --color-warning: #F4C967;            /* 常规表面上的警告文字与图标 */
+  --color-warning-surface: #2B2110;    /* 警告提示条底色 */
+  --color-warning-border: #96742E;     /* 警告提示条边界 */
+  --color-warning-solid: #E7B84A;      /* 警告实心填充 */
+  --color-on-warning: #211600;         /* 警告实心填充上的文字与图标 */
+
+  /* 危险：碰撞、超限、失败、不可达 */
+  --color-danger: #FF8E86;             /* 常规表面上的危险文字与图标 */
+  --color-danger-surface: #2C1316;     /* 危险提示条底色 */
+  --color-danger-border: #C05B63;      /* 危险提示条边界 */
+  --color-danger-solid: #E9605A;       /* 危险实心填充 */
+  --color-on-danger: #200605;          /* 危险实心填充上的文字与图标 */
+
+  /* 信息：中性说明、可复现的提示 */
+  --color-info: #7BCBFF;               /* 常规表面上的信息文字与图标 */
+  --color-info-surface: #0C2434;       /* 信息提示条底色 */
+  --color-info-border: #3881A3;        /* 信息提示条边界 */
+  --color-info-solid: #44AEEA;         /* 信息实心填充 */
+  --color-on-info: #041521;            /* 信息实心填充上的文字与图标 */
+
+  /* 06 · 组件公开别名 ----------------------------------------------------- */
+  --canvas: var(--color-canvas);
+  --shell-fg: var(--color-text-primary);
+  --shell-muted: var(--color-text-tertiary);
+  --shell-line: var(--color-border-subtle);
+  --shell-hover: var(--color-surface-hover);
+  --shell-active-bg: var(--color-surface-active);
+  --shell-active-fg: var(--color-accent);
+  --site-accent: var(--color-accent);
+  --site-accent-ink: var(--color-on-accent);
+
+  --topbar-bg: var(--color-surface);
+  --topbar-fg: var(--color-text-primary);
+  --topbar-accent: var(--color-accent);
+  --topbar-on-accent: var(--color-on-accent);
+
+  --resources-bg: var(--color-surface);
+  --resources-fg: var(--color-text-primary);
+  --resources-accent: var(--color-accent);
+  --resources-on-accent: var(--color-on-accent);
+
+  --tree-bg: var(--color-surface-sunken);
+  --tree-fg: var(--color-text-primary);
+  --tree-accent: var(--color-accent);
+  --tree-on-accent: var(--color-on-accent);
+
+  --inspector-bg: var(--color-surface);
+  --inspector-fg: var(--color-text-primary);
+  --inspector-accent: var(--color-accent);
+  --inspector-on-accent: var(--color-on-accent);
+
+  --dock-bg: var(--color-surface);
+  --dock-fg: var(--color-text-primary);
+  --dock-accent: var(--color-accent);
+  --dock-on-accent: var(--color-on-accent);
+
+  /* 运动信号序列：仅用于运动包络、时间轴与连续量，不表达状态语义。 */
+  --cue-1: #3CAECA;
+  --cue-2: #63D0E4;
+  --cue-3: #4CF3FF;
+  --cue-4: #4CFFF0;
+
+  /* 07 · 舞台与 HUD ------------------------------------------------------- */
+  --stage-bg: #373f3f;                 /* 三维舞台底色 */
+  --stage-fg: #ECF4FF;                 /* 舞台标题、正文、读数 */
+  --stage-accent: #a2e6d5;             /* 舞台强调文字、选中填充、焦点 */
+  --stage-on-accent: #04161E;          /* 舞台强调填充上的文字与图标 */
+  --stage-robot: #eafffe;              /* 机械臂主体材质底色 */
+
+  --hud-surface: rgba(4, 12, 19, 0.78);  /* HUD 面板底色 */
+  --hud-border: rgba(158, 191, 214, 0.46);/* HUD 边界与分隔线 */
+  --hud-muted: #a9bed3;                  /* HUD 辅助标签 */
+  --hud-warning: #f4c967;                /* HUD 警告与手动态文字 */
+  --hud-warning-border: #96742e;         /* HUD 警告态边界 */
+  --hud-success: #6fe3b0;                /* HUD 完成态文字 */
+  --hud-success-border: #31866e;         /* HUD 完成态边界 */
+  --hud-shadow: 0 12px 28px rgba(0, 0, 0, 0.24); /* HUD 面板投影 */
+  --hud-text-shadow-soft: 0 1px 5px rgba(0, 0, 0, 0.55);   /* 小号 HUD 文字投影 */
+  --hud-text-shadow: 0 1px 6px rgba(0, 0, 0, 0.5);          /* HUD 状态与步骤文字投影 */
+  --hud-text-shadow-strong: 0 1px 12px rgba(0, 0, 0, 0.45); /* HUD 标题投影 */
+  --stage-tool-hover-bg: rgba(255, 255, 255, 0.085);        /* 舞台工具悬停底色 */
+  --stage-vignette-edge: rgba(0, 0, 0, 0.38);               /* 舞台四周渐隐 */
+  --stage-vignette-top: rgba(2, 8, 13, 0.44);                /* 舞台顶部压暗 */
+  --stage-vignette-bottom: rgba(2, 8, 13, 0.54);             /* 舞台底部压暗 */
+  --meta-theme-color: #000000;                                /* 浏览器地址栏主题色 */
+
+  /* 08 · 三维材质：每个角色都是独立显式色值，供 ScenePalette 直接读取 ----- */
+  --scene-stage-bg: #373f3f;           /* 渲染器背景、HUD 同色基底 */
+  --scene-stage-fg: #ECF4FF;           /* 三维标签主文字 */
+  --scene-stage-accent: #a2e6d5;       /* 舞台强调色来源、边缘光 */
+  --scene-robot: #eafffe;              /* 机械臂主体外壳 */
+  --scene-robot-secondary: #b4c5c5;    /* 机械臂次级外壳与关节盖 */
+  --scene-robot-joint: #30383b;        /* 机械臂关节、夹爪掌体与底座 */
+  --scene-robot-accent: #a2e6d5;       /* 机械臂饰条与自发光 */
+  --scene-metal: #94a3a2;              /* 紧固件、法兰与金属结构 */
+  --scene-rubber: #424b4a;             /* 线缆、夹爪接触垫等橡胶件 */
+  --scene-belt: #475050;               /* 传送带带面底色 */
+  --scene-belt-rib: #516763;           /* 传送带带面纹路 */
+  --scene-workpiece: #a9e9d9;          /* 工件主体 */
+  --scene-workpiece-emissive: #a2e6d5; /* 工件自发光 */
+  --scene-asset-alt: #7db8e8;          /* 第二种工件的差异化材质 */
+  --scene-asset-warm: #e5b986;         /* 暖色工件的差异化材质 */
+  --scene-selection: #56dcff;          /* 选中物体的外覆颜色遮罩 */
+  --scene-invalid: #ff5d58;            /* 拖拽位置不合法时的红色遮罩 */
+  --scene-target: #E7B84A;             /* 目标点圆环、靶标、信标与目标轨道 */
+  --scene-target-dim: #937e45;         /* 目标辅助环、刻度、夹爪标记 */
+  --scene-hazard: #E7B84A;             /* 障碍物警示斜纹的亮条 */
+  --scene-hazard-ink: #071018;         /* 障碍物警示斜纹的暗条 */
+  --scene-bin: #6d7978;                /* 物料箱外壁 */
+  --scene-bin-inside: #4c5656;         /* 物料箱内底 */
+  --scene-bench-top: #5b6565;          /* 工作台台面与柜面 */
+  --scene-bench-edge: #b8c9c9;         /* 台面金属包边与传送带侧轨 */
+  --scene-bench-frame: #7b8888;        /* 台架、支腿与柜体 */
+  --scene-floor: #292f2f;              /* 地面大面积底色 */
+  --scene-grid: #485a57;               /* 地面网格细线 */
+  --scene-grid-major: #59746f;         /* 地面网格主线 */
+  --scene-area: #a2e6d5;               /* 作业区域边框、角标与刻线 */
+  --scene-area-fill: #3e4b4a;          /* 作业区域半透明填充 */
+  --scene-obstacle: #646f6f;           /* 障碍物块体 */
+  --scene-axis-x: #a2e6d5;             /* 基座系 X 轴与标签 */
+  --scene-axis-y: #ECF4FF;             /* 基座系 Y 轴与标签 */
+  --scene-axis-z: #E7B84A;             /* 基座系 Z 轴与标签 */
+  --scene-label: #ECF4FF;              /* 三维标签主文字 */
+  --scene-label-muted: #abb3ba;        /* 三维编号与弱提示文字 */
+  --scene-white: #FFFFFF;              /* 带贴图材质的白色混合系数 */
+  --scene-shadow: #000000;             /* 阴影与暗部基准色 */
+  --scene-key-light: #FFFFFF;          /* 主方向光颜色 */
+}
+
+html[data-theme="paper"] {
+  color-scheme: light;
+
+  /* 01 · 表面 ------------------------------------------------------------- */
+  --color-canvas: #E7E2D8;             /* 应用外画布底色 */
+  --color-surface: #F4F1E7;            /* 顶栏、侧栏、底栏等常规面板 */
+  --color-surface-raised: #FCFAF3;     /* 浮层、菜单、抬起的卡片 */
+  --color-surface-sunken: #EAE6DB;     /* 内嵌区、输入槽、场景树底 */
+  --color-surface-hover: #EEE9DD;      /* 悬停底色 */
+  --color-surface-active: #E7E2D6;     /* 按下、当前项底色 */
+  --color-overlay: rgba(17, 17, 14, 0.56); /* 模态遮罩 */
+
+  /* 02 · 文字 ------------------------------------------------------------- */
+  --color-text-primary: #11110E;       /* 标题、正文、主要数值 */
+  --color-text-secondary: #44433C;     /* 次级说明、次级数值 */
+  --color-text-tertiary: #5F5C53;      /* 辅助标签、图标、弱提示 */
+  --color-text-disabled: #9A9589;      /* 仅禁用态 */
+  --color-text-inverse: #F4F1E7;       /* 反相块上的文字与图标 */
+
+  /* 03 · 边线 ------------------------------------------------------------- */
+  --color-border-subtle: #D6D0C3;      /* 装饰性分隔线、非控件边界 */
+  --color-border-default: #7A756A;     /* 常规组件边界 */
+  --color-border-strong: #514E46;      /* 强调边框、结构线 */
+
+  /* 04 · 主强调、高亮与选态 ----------------------------------------------- */
+  --color-accent: #2F6F59;             /* 主操作填充、可读的强调文字 */
+  --color-accent-hover: #26604D;       /* 悬停时的强调填充 */
+  --color-accent-active: #1E5241;      /* 按下时的强调填充 */
+  --color-accent-subtle: #DDE9DF;      /* 选中行、当前项、强调色底 */
+  --color-accent-border: #4E806D;      /* 强调描边、选中轮廓 */
+  --color-on-accent: #FBF8EC;          /* 强调底上的文字与图标 */
+  --color-focus-ring: #2F6F59;         /* 键盘焦点环 */
+  --color-highlight: #5fa38f;          /* 数据标记、小面积填充、粗线或刻度 */
+  --color-on-highlight: #171712;       /* 高亮底上的文字与图标 */
+  --color-selection-bg: #3daf83;       /* 文本选区底色 */
+  --color-selection-fg: #171712;       /* 文本选区文字 */
+
+  /* 05 · 语义状态 --------------------------------------------------------- */
+  /* 成功：完成、通过、有效结果 */
+  --color-success: #1D6647;            /* 常规表面上的成功文字与图标 */
+  --color-success-surface: #E1EBDF;    /* 成功提示条底色 */
+  --color-success-border: #548B72;     /* 成功提示条边界 */
+  --color-success-solid: #1D6647;      /* 成功实心填充 */
+  --color-on-success: #F7F4E9;         /* 成功实心填充上的文字与图标 */
+
+  /* 警告：限位附近、需要确认但未失败 */
+  --color-warning: #7A4B00;            /* 常规表面上的警告文字与图标 */
+  --color-warning-surface: #F3E8C8;    /* 警告提示条底色 */
+  --color-warning-border: #967322;     /* 警告提示条边界 */
+  --color-warning-solid: #8A5600;      /* 警告实心填充 */
+  --color-on-warning: #FFF7E6;         /* 警告实心填充上的文字与图标 */
+
+  /* 危险：碰撞、超限、失败、不可达 */
+  --color-danger: #A1251D;             /* 常规表面上的危险文字与图标 */
+  --color-danger-surface: #F5DDD9;     /* 危险提示条底色 */
+  --color-danger-border: #B66A62;      /* 危险提示条边界 */
+  --color-danger-solid: #A1251D;       /* 危险实心填充 */
+  --color-on-danger: #FFF7F0;          /* 危险实心填充上的文字与图标 */
+
+  /* 信息：中性说明、可复现的提示 */
+  --color-info: #1A567A;               /* 常规表面上的信息文字与图标 */
+  --color-info-surface: #DDEAF2;       /* 信息提示条底色 */
+  --color-info-border: #4F819E;        /* 信息提示条边界 */
+  --color-info-solid: #1A567A;         /* 信息实心填充 */
+  --color-on-info: #F8FAFF;            /* 信息实心填充上的文字与图标 */
+
+  /* 06 · 组件公开别名 ----------------------------------------------------- */
+  --canvas: var(--color-canvas);
+  --shell-fg: var(--color-text-primary);
+  --shell-muted: var(--color-text-tertiary);
+  --shell-line: var(--color-border-subtle);
+  --shell-hover: var(--color-surface-hover);
+  --shell-active-bg: var(--color-text-primary);
+  --shell-active-fg: var(--color-text-inverse);
+  --site-accent: var(--color-accent);
+  --site-accent-ink: var(--color-on-accent);
+
+  --topbar-bg: var(--color-surface);
+  --topbar-fg: var(--color-text-primary);
+  --topbar-accent: var(--color-accent);
+  --topbar-on-accent: var(--color-on-accent);
+
+  --resources-bg: var(--color-surface);
+  --resources-fg: var(--color-text-primary);
+  --resources-accent: var(--color-accent);
+  --resources-on-accent: var(--color-on-accent);
+
+  --tree-bg: var(--color-surface-sunken);
+  --tree-fg: var(--color-text-primary);
+  --tree-accent: var(--color-accent);
+  --tree-on-accent: var(--color-on-accent);
+
+  --inspector-bg: var(--color-surface);
+  --inspector-fg: var(--color-text-primary);
+  --inspector-accent: var(--color-accent);
+  --inspector-on-accent: var(--color-on-accent);
+
+  --dock-bg: var(--color-surface);
+  --dock-fg: var(--color-text-primary);
+  --dock-accent: var(--color-accent);
+  --dock-on-accent: var(--color-on-accent);
+
+  /* 运动信号序列：仅用于运动包络、时间轴与连续量，不表达状态语义。 */
+  --cue-1: #67B397;
+  --cue-2: #67B397;
+  --cue-3: #67B397;
+  --cue-4: #67B397;
+
+  /* 07 · 舞台与 HUD ------------------------------------------------------- */
+  --stage-bg: #9eb8b2;                 /* 三维舞台底色 */
+  --stage-fg: #0D1B18;                 /* 舞台标题、正文、读数 */
+  --stage-accent: #0A4036;             /* 舞台强调文字、选中填充、焦点 */
+  --stage-on-accent: #F4F1E7;          /* 舞台强调填充上的文字与图标 */
+  --stage-robot: #ECE8DD;              /* 机械臂主体材质底色 */
+
+  --hud-surface: rgba(247, 244, 235, 0.92); /* HUD 面板底色 */
+  --hud-border: #5D756D;                    /* HUD 边界与分隔线 */
+  --hud-muted: #334842;                     /* HUD 辅助标签 */
+  --hud-warning: #6B4300;                   /* HUD 警告与手动态文字 */
+  --hud-warning-border: #8A5D14;            /* HUD 警告态边界 */
+  --hud-success: #175A40;                   /* HUD 完成态文字 */
+  --hud-success-border: #2D6F56;            /* HUD 完成态边界 */
+  --hud-shadow: 0 12px 28px rgba(22, 48, 42, 0.18); /* HUD 面板投影 */
+  --hud-text-shadow-soft: 0 1px 0 rgba(255, 255, 255, 0.32);   /* 小号 HUD 文字投影 */
+  --hud-text-shadow: 0 1px 0 rgba(255, 255, 255, 0.28);        /* HUD 状态与步骤文字投影 */
+  --hud-text-shadow-strong: 0 1px 0 rgba(255, 255, 255, 0.24); /* HUD 标题投影 */
+  --stage-tool-hover-bg: rgba(10, 35, 28, 0.1);                /* 舞台工具悬停底色 */
+  --stage-vignette-edge: rgba(12, 35, 29, 0.1);                /* 舞台四周渐隐 */
+  --stage-vignette-top: rgba(12, 35, 29, 0.06);                /* 舞台顶部压暗 */
+  --stage-vignette-bottom: rgba(12, 35, 29, 0.1);              /* 舞台底部压暗 */
+  --meta-theme-color: #F4F1E7;                                 /* 浏览器地址栏主题色 */
+
+  /* 08 · 三维材质：每个角色都是独立显式色值，供 ScenePalette 直接读取 ----- */
+  --scene-stage-bg: #9eb8b2;           /* 渲染器背景、HUD 同色基底 */
+  --scene-stage-fg: #0D1B18;           /* 三维标签主文字 */
+  --scene-stage-accent: #67B397;       /* 舞台强调色来源、边缘光 */
+  --scene-robot: #ECE8DD;              /* 机械臂主体外壳 */
+  --scene-robot-secondary: #d5dad0;    /* 机械臂次级外壳与关节盖 */
+  --scene-robot-joint: #313334;        /* 机械臂关节、夹爪掌体与底座 */
+  --scene-robot-accent: #67B397;       /* 机械臂饰条与自发光 */
+  --scene-metal: #c7d1c8;              /* 紧固件、法兰与金属结构 */
+  --scene-rubber: #a3bbb5;             /* 线缆、夹爪接触垫等橡胶件 */
+  --scene-belt: #a5bcb6;               /* 传送带带面底色 */
+  --scene-belt-rib: #91b7ac;           /* 传送带带面纹路 */
+  --scene-workpiece: #74b89e;          /* 工件主体 */
+  --scene-workpiece-emissive: #67B397; /* 工件自发光 */
+  --scene-asset-alt: #6b9dc3;          /* 第二种工件的差异化材质 */
+  --scene-asset-warm: #c29358;         /* 暖色工件的差异化材质 */
+  --scene-selection: #087fa6;          /* 选中物体的外覆颜色遮罩 */
+  --scene-invalid: #c32c2c;            /* 拖拽位置不合法时的红色遮罩 */
+  --scene-target: #5fa38f;             /* 目标点圆环、靶标、信标与目标轨道 */
+  --scene-target-dim: #7dada0;         /* 目标辅助环、刻度、夹爪标记 */
+  --scene-hazard: #5fa38f;             /* 障碍物警示斜纹的亮条 */
+  --scene-hazard-ink: #11110E;         /* 障碍物警示斜纹的暗条 */
+  --scene-bin: #b5c6bf;                /* 物料箱外壁 */
+  --scene-bin-inside: #a7beb7;         /* 物料箱内底 */
+  --scene-bench-top: #aec2bb;          /* 工作台台面与柜面 */
+  --scene-bench-edge: #d6dbd1;         /* 台面金属包边与传送带侧轨 */
+  --scene-bench-frame: #bccac2;        /* 台架、支腿与柜体 */
+  --scene-floor: #778a86;              /* 地面大面积底色 */
+  --scene-grid: #95b7ae;               /* 地面网格细线 */
+  --scene-grid-major: #8cb6a9;         /* 地面网格主线 */
+  --scene-area: #67B397;               /* 作业区域边框、角标与刻线 */
+  --scene-area-fill: #9ab8b0;          /* 作业区域半透明填充 */
+  --scene-obstacle: #b2c4bd;           /* 障碍物块体 */
+  --scene-axis-x: #67B397;             /* 基座系 X 轴与标签 */
+  --scene-axis-y: #0D1B18;             /* 基座系 Y 轴与标签 */
+  --scene-axis-z: #5fa38f;             /* 基座系 Z 轴与标签 */
+  --scene-label: #0D1B18;              /* 三维标签主文字 */
+  --scene-label-muted: #1F4038;        /* 三维编号与弱提示文字 */
+  --scene-white: #FFFFFF;              /* 带贴图材质的白色混合系数 */
+  --scene-shadow: #000000;             /* 阴影与暗部基准色 */
+  --scene-key-light: #FFFFFF;          /* 主方向光颜色 */
+}

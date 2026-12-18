@@ -1,8 +1,15 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
+import { codeInspectorPlugin } from 'code-inspector-plugin'
 
 export default defineConfig({
-  plugins: [vue()],
+  plugins: [
+    // 开发期工具：按住 Alt+Shift 点击页面元素可跳到对应源码；不会进入生产构建
+    codeInspectorPlugin({
+      bundler: 'vite',
+    }),
+    vue(),
+  ],
   server: {
     host: '127.0.0.1',
     port: 5690,

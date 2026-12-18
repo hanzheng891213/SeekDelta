@@ -2,15 +2,19 @@ import {
   CanvasTexture,
   DoubleSide,
   Group,
-  Mesh,
   MeshBasicMaterial,
   MeshStandardMaterial,
   OctahedronGeometry,
   PlaneGeometry,
   RingGeometry,
-  Vector3,
   type Material,
+  type Object3D,
 } from 'three'
+import {
+  assetDefinition,
+  type AssetDefinition,
+  type AssetInstance,
+} from '../domain/assets'
 import type { CellDefinition } from '../domain/cell'
 import type { Quat, Vec3 } from '../domain/math'
 import { quatFromTuple } from '../simulation/math'
@@ -19,6 +23,7 @@ import {
   cableTube,
   cylinderAlong,
   cylinderY,
+  extrudeProfile,
   mesh,
   roundedBox,
   torusAlong,
@@ -34,8 +39,6 @@ export interface WorkcellObjectTree {
   workbench: Group
   bin: Group
   conveyor: Group
-  workpiece: Group
-  obstacle: Group
   target: Group
   workArea: Group
 }
@@ -44,8 +47,10 @@ export interface WorkcellObjects {
   root: Group
   groups: WorkcellObjectTree
   update(elapsed: number): void
-  setTargetPose(worldPosition: Vec3, quaternion: Quat): void
-  setWorkpiecePose(worldPosition: Vec3, quaternion: Quat): void
+  setCell(cell: CellDefinition, assets: readonly AssetInstance[]): void
+  setAssets(assets: readonly AssetInstance[]): void
+  setTargetPose(worldPosition: Vec3, quaternion: Quat, supportHalfHeight: number): void
+  getAssetGroup(id: string): Group | undefined
   dispose(): void
 }
 
@@ -61,6 +66,8 @@ interface CellMaterials {
   binInside: MeshStandardMaterial
   obstacle: MeshStandardMaterial
   workpiece: MeshStandardMaterial
+  workpieceAlt: MeshStandardMaterial
+  workpieceWarm: MeshStandardMaterial
   targetBasic: MeshBasicMaterial
   targetSoft: MeshBasicMaterial
   areaLine: MeshBasicMaterial
@@ -80,6 +87,8 @@ function createCellMaterials(materials: SceneMaterials): CellMaterials {
     binInside: materials.standard('binInside', { metalness: 0.18, roughness: 0.74 }),
     obstacle: materials.standard('obstacle', { metalness: 0.42, roughness: 0.5 }),
     workpiece: materials.standard('workpiece', { metalness: 0.62, roughness: 0.24 }, { role: 'workpieceEmissive', intensity: 0.16 }),
+    workpieceAlt: materials.standard('assetAlt', { metalness: 0.56, roughness: 0.28 }, { role: 'assetAlt', intensity: 0.12 }),
+    workpieceWarm: materials.standard('assetWarm', { metalness: 0.44, roughness: 0.34 }, { role: 'assetWarm', intensity: 0.1 }),
     targetBasic: materials.basic('target', { transparent: true, opacity: 0.95, side: DoubleSide, depthWrite: false }),
     targetSoft: materials.basic('targetDim', { transparent: true, opacity: 0.72, side: DoubleSide, depthWrite: false }),
     areaLine: materials.basic('area', { transparent: true, opacity: 0.76, side: DoubleSide, depthWrite: false }),
@@ -87,14 +96,42 @@ function createCellMaterials(materials: SceneMaterials): CellMaterials {
   }
 }
 
-export function createWorkcellObjects(materials: SceneMaterials, cell: CellDefinition): WorkcellObjects {
+function disposeNode(node: Object3D): void {
+  node.traverse((object) => {
+    const entry = object as Object3D & {
+      geometry?: { dispose(): void }
+      material?: Material | Material[]
+      isSprite?: boolean
+      userData: { disposeRefresh?: () => void }
+    }
+    entry.geometry?.dispose()
+    if (entry.isSprite) {
+      entry.userData.disposeRefresh?.()
+      const materials = Array.isArray(entry.material) ? entry.material : entry.material ? [entry.material] : []
+      for (const material of materials) {
+        const mapped = material as Material & { map?: { dispose(): void } }
+        mapped.map?.dispose()
+        material.dispose()
+      }
+    }
+  })
+}
+
+function clearGroup(group: Group): void {
+  for (const child of [...group.children]) {
+    group.remove(child)
+    disposeNode(child)
+  }
+}
+
+export function createWorkcellObjects(materials: SceneMaterials, initialCell: CellDefinition): WorkcellObjects {
   const m = createCellMaterials(materials)
   const root = new Group()
   root.name = 'Workcell A-01'
+  let cell = initialCell
 
   const workbench = new Group()
   workbench.name = 'Workbench'
-  buildWorkbench(workbench, m, cell)
   root.add(workbench)
 
   const bin = new Group()
@@ -107,15 +144,12 @@ export function createWorkcellObjects(materials: SceneMaterials, cell: CellDefin
   const beltTexture = buildConveyor(conveyor, m, materials, cell)
   root.add(conveyor)
 
-  const workpiece = new Group()
-  workpiece.name = 'Workpiece P-01'
-  buildWorkpiece(workpiece, m, cell)
-  root.add(workpiece)
-
-  const obstacle = new Group()
-  obstacle.name = 'Fixed obstacle'
-  buildObstacle(obstacle, m, materials, cell)
-  root.add(obstacle)
+  const hazardTexture = createHazardTexture(materials)
+  const hazardMaterial = materials.standard('white', {
+    map: hazardTexture,
+    roughness: 0.58,
+    metalness: 0.18,
+  })
 
   const target = new Group()
   target.name = 'Place target'
@@ -124,37 +158,81 @@ export function createWorkcellObjects(materials: SceneMaterials, cell: CellDefin
 
   const workArea = new Group()
   workArea.name = 'Work area A-01'
-  buildWorkArea(workArea, m, materials, cell)
   root.add(workArea)
+
+  const assetRoot = new Group()
+  assetRoot.name = 'Movable assets'
+  root.add(assetRoot)
+  let assetSignature = ''
+  const assetGroups = new Map<string, Group>()
+
+  function rebuildCellGeometry(): void {
+    clearGroup(workbench)
+    buildWorkbench(workbench, m, cell)
+    clearGroup(workArea)
+    buildWorkArea(workArea, m, materials, cell)
+  }
+
+  function rebuildAssets(assets: readonly AssetInstance[]): void {
+    clearGroup(assetRoot)
+    assetGroups.clear()
+    for (const asset of assets) {
+      const group = new Group()
+      group.name = `${asset.category === 'workpiece' ? 'Workpiece' : 'Obstacle'} ${asset.code}`
+      group.userData.selectableId = asset.id
+      const definition = assetDefinition(asset.kind)
+      if (asset.category === 'workpiece') {
+        buildWorkpiece(group, m, definition)
+      } else {
+        buildObstacle(group, m, materials, hazardMaterial, definition, asset.code)
+      }
+      group.position.set(asset.position[0], asset.position[1], asset.position[2])
+      group.quaternion.copy(quatFromTuple(asset.quaternion))
+      assetRoot.add(group)
+      assetGroups.set(asset.id, group)
+    }
+    assetSignature = assets.map((asset) => `${asset.id}:${asset.kind}`).join('|')
+  }
+
+  function applyAssetPoses(assets: readonly AssetInstance[]): void {
+    const signature = assets.map((asset) => `${asset.id}:${asset.kind}`).join('|')
+    if (signature !== assetSignature) rebuildAssets(assets)
+    for (const asset of assets) {
+      const group = assetGroups.get(asset.id)
+      if (!group) continue
+      group.position.set(asset.position[0], asset.position[1], asset.position[2])
+      group.quaternion.copy(quatFromTuple(asset.quaternion))
+    }
+  }
+
+  rebuildCellGeometry()
 
   return {
     root,
-    groups: { workbench, bin, conveyor, workpiece, obstacle, target, workArea },
-    setTargetPose(worldPosition: Vec3, quaternion: Quat): void {
-      target.position.set(worldPosition[0], worldPosition[1], worldPosition[2])
-      targetRig.updateOrientation(quaternion)
-    },
-    setWorkpiecePose(worldPosition: Vec3, quaternion: Quat): void {
-      const q = quatFromTuple(quaternion)
-      workpiece.position.set(worldPosition[0], worldPosition[1], worldPosition[2])
-      workpiece.quaternion.copy(q)
-    },
+    groups: { workbench, bin, conveyor, target, workArea },
     update(elapsed: number): void {
       beltTexture.offset.x = -((elapsed * 0.06) % 1)
       targetRig.update(elapsed)
     },
+    setCell(nextCell: CellDefinition, assets: readonly AssetInstance[]): void {
+      cell = nextCell
+      rebuildCellGeometry()
+      applyAssetPoses(assets)
+    },
+    setAssets(assets: readonly AssetInstance[]): void {
+      applyAssetPoses(assets)
+    },
+    setTargetPose(worldPosition: Vec3, quaternion: Quat, supportHalfHeight: number): void {
+      target.position.set(worldPosition[0], worldPosition[1], worldPosition[2])
+      targetRig.setPose(quaternion, supportHalfHeight)
+    },
+    getAssetGroup(id: string): Group | undefined {
+      return assetGroups.get(id)
+    },
     dispose(): void {
-      root.traverse((object) => {
-        const node = object as { geometry?: { dispose(): void }; material?: Material | Material[] }
-        node.geometry?.dispose()
-        const materialsToDispose = Array.isArray(node.material) ? node.material : node.material ? [node.material] : []
-        materialsToDispose.forEach((mat) => {
-          const mapped = mat as Material & { map?: { dispose(): void } }
-          mapped.map?.dispose()
-          mat.dispose()
-        })
-      })
+      disposeNode(root)
       beltTexture.dispose()
+      hazardTexture.dispose()
     },
   }
 }
@@ -166,7 +244,6 @@ function buildWorkbench(group: Group, m: CellMaterials, cell: CellDefinition): v
   group.add(roundedBox(topWidth, thickness, topDepth, 0.018, m.benchTop, [centerX, slabCenterY, 0]))
   group.add(roundedBox(topWidth - 0.12, 0.036, topDepth - 0.14, 0.01, m.benchFrame, [centerX, slabCenterY - thickness / 2 - 0.018, 0]))
 
-  // 前沿金属包边、四个台面紧固件与右侧工具柜，形成有层次的工业工作台。
   group.add(roundedBox(topWidth - 0.01, 0.024, 0.022, 0.006, m.benchEdge, [centerX, topY - 0.033, topDepth / 2 + 0.002]))
   group.add(roundedBox(0.26, 0.014, 0.025, 0.004, m.accent, [centerX - 1.02, topY - 0.032, topDepth / 2 + 0.005]))
   for (const x of [centerX - topWidth / 2 + 0.1, centerX + topWidth / 2 - 0.1]) {
@@ -179,8 +256,7 @@ function buildWorkbench(group: Group, m: CellMaterials, cell: CellDefinition): v
   const legZs = [-topDepth / 2 + 0.13, topDepth / 2 - 0.13]
   for (const x of legXs) {
     for (const z of legZs) {
-      const leg = roundedBox(0.074, 0.694, 0.074, 0.014, m.benchFrame, [x, 0.375, z])
-      group.add(leg)
+      group.add(roundedBox(0.074, 0.694, 0.074, 0.014, m.benchFrame, [x, 0.375, z]))
       group.add(roundedBox(0.13, 0.026, 0.13, 0.007, m.joint, [x, 0.015, z]))
       group.add(cylinderY(0.026, 0.026, 0.03, m.steel, [x, 0.042, z], 20))
       group.add(box(0.006, 0.48, 0.006, m.benchEdge, [x + 0.039, 0.37, z + 0.039]))
@@ -195,7 +271,6 @@ function buildWorkbench(group: Group, m: CellMaterials, cell: CellDefinition): v
     group.add(roundedBox(0.04, 0.045, topDepth - 0.25, 0.008, m.benchFrame, [x, 0.19, 0]))
   }
 
-  // 台下工具柜。
   const cabinetX = 0.73
   group.add(roundedBox(0.76, 0.48, 0.56, 0.022, m.benchFrame, [cabinetX, 0.495, 0.02]))
   group.add(roundedBox(0.77, 0.022, 0.57, 0.008, m.benchTop, [cabinetX, 0.745, 0.02]))
@@ -206,7 +281,6 @@ function buildWorkbench(group: Group, m: CellMaterials, cell: CellDefinition): v
     group.add(cylinderY(0.007, 0.007, 0.012, m.accent, [cabinetX - 0.28, y + 0.035, 0.32], 12))
   }
 
-  // 抬高机器人基座的安装柱，使工作台面与连杆在取件构型下保持间隙。
   const pedestalX = cell.robotBase[0]
   const pedestalZ = cell.robotBase[2]
   const baseY = topY
@@ -227,24 +301,22 @@ function buildBin(group: Group, m: CellMaterials, cell: CellDefinition): void {
   group.position.set(cell.bin.position[0], cell.bin.position[1], cell.bin.position[2])
 
   group.add(roundedBox(outerWidth, floor, outerDepth, 0.007, m.joint, [0, floor / 2, 0]))
-  const innerFace = roundedBox(outerWidth - wall * 2 - 0.008, 0.003, outerDepth - wall * 2 - 0.008, 0.002, m.binInside, [0, floor + 0.0015, 0], false, true)
-  group.add(innerFace)
+  // 内底衬板顶面与碰撞体 / 工件静止高度使用同一 floor 值，避免旧的 3 mm 嵌入。
+  const liner = roundedBox(outerWidth - wall * 2 - 0.008, 0.002, outerDepth - wall * 2 - 0.008, 0.001, m.binInside, [0, floor - 0.001, 0], false, true)
+  group.add(liner)
   for (const side of [-1, 1]) {
     group.add(roundedBox(outerWidth, height, wall, 0.0035, m.bin, [0, height / 2, side * (outerDepth / 2 - wall / 2)]))
     group.add(roundedBox(outerWidth + 0.008, 0.007, wall + 0.012, 0.003, m.benchEdge, [0, height - 0.002, side * (outerDepth / 2 - wall / 2)]))
     group.add(roundedBox(wall, height, outerDepth - wall * 2, 0.0035, m.bin, [side * (outerWidth / 2 - wall / 2), height / 2, 0]))
     group.add(roundedBox(wall + 0.012, 0.007, outerDepth - wall * 2 + 0.008, 0.003, m.benchEdge, [side * (outerWidth / 2 - wall / 2), height - 0.002, 0]))
-    // 侧壁提手与识别条。
     group.add(roundedBox(0.018, 0.025, 0.118, 0.007, m.joint, [side * (outerWidth / 2 + 0.006), height * 0.58, 0]))
     group.add(box(0.004, 0.008, 0.07, m.accent, [side * (outerWidth / 2 + 0.017), height * 0.58, 0]))
     for (const z of [-outerDepth / 2 + 0.045, outerDepth / 2 - 0.045]) {
       group.add(roundedBox(0.022, 0.03, 0.02, 0.005, m.benchEdge, [side * (outerWidth / 2 - wall / 2), height + 0.008, z]))
     }
   }
-  // 内壁的定位刻线（仅视觉，不改变工件静止高度）。
-  const lineMaterial = m.targetSoft
-  const crossA = box(0.12, 0.002, 0.003, lineMaterial, [0, floor + 0.004, 0], false, false)
-  const crossB = box(0.003, 0.002, 0.12, lineMaterial, [0, floor + 0.004, 0], false, false)
+  const crossA = box(0.12, 0.001, 0.003, m.targetSoft, [0, floor + 0.0008, 0], false, false)
+  const crossB = box(0.003, 0.001, 0.12, m.targetSoft, [0, floor + 0.0008, 0], false, false)
   group.add(crossA, crossB)
 }
 
@@ -267,14 +339,12 @@ function buildConveyor(
   const railCenterY = beltTopY + 0.02 - railHeight / 2
 
   const beltTexture = createBeltTexture(materials)
-  const beltMaterial = new MeshStandardMaterial({
+  const beltMaterial = materials.standard('white', {
     map: beltTexture,
-    color: '#ffffff',
     metalness: 0.08,
     roughness: 0.84,
   })
-  const belt = box(length - 0.04, beltThickness, beltWidth, beltMaterial, [centerX, beltCenterY, 0], false, true)
-  group.add(belt)
+  group.add(box(length - 0.04, beltThickness, beltWidth, beltMaterial, [centerX, beltCenterY, 0], false, true))
 
   for (const side of [-1, 1]) {
     group.add(roundedBox(length + 0.06, railHeight, 0.04, 0.012, m.benchEdge, [centerX, railCenterY, side * railZ]))
@@ -295,7 +365,6 @@ function buildConveyor(
     group.add(box(0.04, 0.022, beltWidth, m.benchFrame, [x, beltTopY - 0.057, 0]))
   }
 
-  // 末端驱动电机与侧面走线。
   group.add(roundedBox(0.13, 0.14, 0.115, 0.016, m.joint, [endX + 0.055, 0.838, -railZ - 0.038]))
   group.add(cylinderAlong(0.056, 0.056, 0.105, 'z', m.steel, [endX + 0.055, 0.838, -railZ - 0.112]))
   group.add(cylinderAlong(0.024, 0.024, 0.016, 'z', m.accent, [endX + 0.055, 0.838, -railZ - 0.172], 24))
@@ -314,27 +383,43 @@ function buildConveyor(
     ),
   )
 
-  // 目标工位旁边的光电传感器（视觉提示，不参与核心计算）。
-  const sensorX = cell.target.position[0]
-  group.add(roundedBox(0.032, 0.072, 0.03, 0.007, m.joint, [sensorX, beltTopY + 0.026, railZ + 0.03]))
-  group.add(box(0.012, 0.009, 0.005, m.accent, [sensorX, beltTopY + 0.048, railZ + 0.048]))
-  group.add(roundedBox(0.014, 0.018, 0.04, 0.004, m.steel, [sensorX, beltTopY + 0.064, railZ + 0.027]))
-
   const label = createLabelSprite(materials, 'C-01 / OUTFEED', { width: 0.5, role: 'labelMuted' })
   label.position.set(centerX + 0.44, 0.995, -0.045)
   group.add(label)
-
   return beltTexture
 }
 
-function buildWorkpiece(group: Group, m: CellMaterials, cell: CellDefinition): void {
-  const size = cell.workpiece.size
-  group.add(roundedBox(size, size, size, 0.0065, m.workpiece, [0, 0, 0]))
-  group.add(roundedBox(size * 0.48, 0.0028, size * 0.48, 0.0015, m.joint, [0, size / 2 + 0.0007, 0], false, false))
-  group.add(box(size * 0.3, 0.0022, size * 0.055, m.accent, [0, size / 2 + 0.0027, 0], false, false))
-  group.add(box(size * 0.055, 0.0022, size * 0.22, m.accent, [0, size / 2 + 0.0027, 0], false, false))
-  for (const side of [-1, 1]) {
-    group.add(box(size * 0.22, 0.004, 0.002, m.accent, [0, 0.008, side * (size / 2 + 0.001)], false, false))
+function buildWorkpiece(group: Group, m: CellMaterials, definition: AssetDefinition): void {
+  const [w, h, d] = definition.dims
+  const body =
+    definition.tone === 'alt' ? m.workpieceAlt : definition.tone === 'warm' ? m.workpieceWarm : m.workpiece
+
+  if (definition.shape === 'cylinder') {
+    const radius = (w / 2) * 0.96
+    group.add(cylinderY(radius, radius, h * 0.97, body, [0, 0, 0], 36))
+    group.add(torusAlong(radius * 0.97, 0.0025, 'y', m.joint, [0, h * 0.475, 0], 8, 36))
+    group.add(cylinderY(radius * 0.38, radius * 0.38, 0.003, m.joint, [0, h * 0.488, 0], 24))
+    group.add(box(w * 0.46, 0.0016, d * 0.09, m.accent, [0, h * 0.492, 0], false, false))
+    group.add(box(w * 0.09, 0.0016, d * 0.46, m.accent, [0, h * 0.492, 0], false, false))
+  } else if (definition.shape === 'prism') {
+    const points: Array<[number, number]> = [
+      [-w * 0.46, -h * 0.46],
+      [w * 0.46, -h * 0.46],
+      [0, h * 0.46],
+    ]
+    group.add(extrudeProfile(points, d * 0.9, 0.0015, body))
+    group.add(box(w * 0.11, h * 0.36, 0.003, m.accent, [0, -h * 0.15, d * 0.453], false, false))
+    group.add(box(w * 0.24, 0.002, 0.003, m.joint, [0, -h * 0.28, d * 0.454], false, false))
+  } else {
+    const radius = Math.min(0.0065, Math.min(w, h, d) * 0.18)
+    group.add(roundedBox(w * 0.96, h * 0.96, d * 0.96, radius, body, [0, 0, 0]))
+    const topY = h * 0.48
+    const plateW = Math.min(w * 0.38, 0.042)
+    const plateD = Math.min(d * 0.38, 0.025)
+    group.add(roundedBox(plateW, 0.0022, plateD, 0.001, m.joint, [0, topY + 0.001, 0], false, false))
+    group.add(box(w * 0.28, 0.0018, Math.max(0.003, d * 0.055), m.accent, [0, topY + 0.0026, 0], false, false))
+    group.add(box(Math.max(0.003, w * 0.055), 0.0018, d * 0.24, m.accent, [0, topY + 0.0026, 0], false, false))
+    group.add(box(w * 0.2, Math.max(0.003, h * 0.1), 0.002, m.accent, [0, -h * 0.05, d * 0.481], false, false))
   }
 }
 
@@ -342,95 +427,91 @@ function buildObstacle(
   group: Group,
   m: CellMaterials,
   materials: SceneMaterials,
-  cell: CellDefinition,
+  hazardMaterial: MeshStandardMaterial,
+  definition: AssetDefinition,
+  code: string,
 ): void {
-  const [width, height, depth] = cell.obstacle.size
-  group.position.set(cell.obstacle.position[0], cell.tableTopY, cell.obstacle.position[2])
+  const [w, h, d] = definition.dims
+  const baseH = Math.min(0.022, h * 0.16)
+  const capH = Math.min(0.018, h * 0.09)
+  const bandH = Math.min(0.042, h * 0.22)
+  const bodyH = Math.max(0.01, h - baseH - capH)
+  const bodyBottom = -h / 2 + baseH
 
-  const hazardTexture = createHazardTexture(materials)
-  const hazardMaterial = new MeshStandardMaterial({
-    map: hazardTexture,
-    roughness: 0.58,
-    metalness: 0.18,
-    color: '#ffffff',
-  })
-
-  group.add(roundedBox(width + 0.03, 0.024, depth + 0.028, 0.006, m.joint, [0, 0.012, 0]))
-  group.add(roundedBox(width - 0.012, height * 0.66, depth - 0.012, 0.018, m.obstacle, [0, 0.086, 0]))
-  group.add(roundedBox(width + 0.002, 0.034, depth + 0.004, 0.005, hazardMaterial, [0, 0.165, 0]))
-  group.add(roundedBox(width + 0.012, 0.014, depth + 0.012, 0.005, m.benchEdge, [0, 0.189, 0]))
-  group.add(torusAlong(0.022, 0.0055, 'z', m.steel, [0, 0.212, 0]))
-  for (const sx of [-1, 1]) {
-    for (const sz of [-1, 1]) {
-      group.add(cylinderY(0.006, 0.006, 0.007, m.steel, [sx * (width / 2 - 0.035), 0.199, sz * (depth / 2 - 0.035)], 12))
-      group.add(roundedBox(0.028, 0.032, 0.012, 0.005, m.joint, [sx * (width / 2 - 0.026), 0.094, sz * (depth / 2 + 0.003)]))
+  group.add(roundedBox(w, baseH, d, Math.min(0.006, baseH / 3), m.joint, [0, -h / 2 + baseH / 2, 0]))
+  group.add(
+    roundedBox(w - 0.012, bodyH, d - 0.012, Math.min(0.014, Math.min(w, d) * 0.08), m.obstacle, [0, bodyBottom + bodyH / 2, 0]),
+  )
+  const bandY = h / 2 - capH - bandH / 2
+  group.add(roundedBox(w - 0.001, bandH, d - 0.001, 0.003, hazardMaterial, [0, bandY, 0]))
+  group.add(roundedBox(w - 0.018, capH, d - 0.018, 0.004, m.benchEdge, [0, h / 2 - capH / 2, 0]))
+  if (w > 0.16 && d > 0.07) {
+    for (const sx of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        group.add(
+          roundedBox(
+            0.016,
+            0.012,
+            Math.min(0.01, d * 0.12),
+            0.003,
+            m.steel,
+            [sx * (w / 2 - 0.028), h / 2 - capH - 0.004, sz * (d / 2 - 0.004)],
+          ),
+        )
+      }
     }
   }
-  group.add(box(0.008, 0.084, 0.004, m.joint, [0, 0.087, depth / 2 - 0.004]))
-  const label = createLabelSprite(materials, 'O-01 / FIXED', { width: 0.4, role: 'labelMuted' })
-  label.position.set(0, 0.33, 0.01)
+  const label = createLabelSprite(materials, `${code} / OBSTACLE`, { width: Math.max(0.32, Math.min(0.48, w * 1.5)), role: 'labelMuted' })
+  label.position.set(0, h / 2 + 0.075, 0)
   group.add(label)
 }
 
 interface TargetRig {
-  updateOrientation(quaternion: Quat): void
+  setPose(quaternion: Quat, supportHalfHeight: number): void
   update(elapsed: number): void
 }
 
 function buildTarget(group: Group, m: CellMaterials, materials: SceneMaterials): TargetRig {
-  const pulse = new Group()
-  group.add(pulse)
+  const marker = new Group()
+  group.add(marker)
 
-  pulse.add(mesh(new RingGeometry(0.049, 0.056, 64), m.targetBasic, [0, 0.003, 0], [-Math.PI / 2, 0, 0], false, false))
+  const pulse = new Group()
+  marker.add(pulse)
+  pulse.add(mesh(new RingGeometry(0.068, 0.074, 64), m.targetBasic, [0, 0.002, 0], [-Math.PI / 2, 0, 0], false, false))
   for (let index = 0; index < 4; index += 1) {
-    const arc = Math.PI / 2 - 0.34
-    const start = index * (Math.PI / 2) + 0.17
-    const geometry = new RingGeometry(0.066, 0.069, 14, 1, start, arc)
-    pulse.add(mesh(geometry, m.targetSoft, [0, 0.003, 0], [-Math.PI / 2, 0, 0], false, false))
+    const arc = Math.PI / 2 - 0.36
+    const start = index * (Math.PI / 2) + 0.18
+    pulse.add(mesh(new RingGeometry(0.081, 0.085, 14, 1, start, arc), m.targetSoft, [0, 0.002, 0], [-Math.PI / 2, 0, 0], false, false))
   }
   for (const [dx, dz] of [
-    [0.032, 0],
-    [-0.032, 0],
-    [0, 0.032],
-    [0, -0.032],
+    [0.091, 0],
+    [-0.091, 0],
+    [0, 0.091],
+    [0, -0.091],
   ]) {
-    pulse.add(box(0.016, 0.002, 0.003, m.targetBasic, [dx, 0.004, dz], false, false))
-    pulse.add(box(0.003, 0.002, 0.016, m.targetBasic, [dx, 0.004, dz], false, false))
+    pulse.add(box(0.012, 0.002, 0.003, m.targetBasic, [dx, 0.003, dz], false, false))
+    pulse.add(box(0.003, 0.002, 0.012, m.targetBasic, [dx, 0.003, dz], false, false))
   }
-  pulse.add(cylinderY(0.0017, 0.0017, 0.088, m.targetSoft, [0, 0.046, 0], 8))
-  const beacon = mesh(new OctahedronGeometry(0.012, 0), m.targetBasic, [0, 0.1, 0], [0, 0, 0], false, false)
+  // 信标柱位于目标占地半径之外，避免旧版光柱与光柱内部工件发生穿插。
+  pulse.add(cylinderY(0.0017, 0.0017, 0.084, m.targetSoft, [0.091, 0.043, 0], 8))
+  const beacon = mesh(new OctahedronGeometry(0.011, 0), m.targetBasic, [0.091, 0.097, 0], [0, 0, 0], false, false)
   pulse.add(beacon)
 
-  const jawMarkers: Mesh[] = []
-  for (let index = 0; index < 2; index += 1) {
-    const marker = box(0.006, 0.002, 0.03, m.targetSoft, [0, 0.005, 0], false, false)
-    group.add(marker)
-    jawMarkers.push(marker)
-  }
+  const axisA = mesh(new PlaneGeometry(0.057, 0.004), m.targetSoft, [0, 0.002, 0.082], [-Math.PI / 2, 0, 0], false, false)
+  const axisB = mesh(new PlaneGeometry(0.057, 0.004), m.targetSoft, [0, 0.002, -0.082], [-Math.PI / 2, 0, 0], false, false)
+  pulse.add(axisA, axisB)
 
   const label = createLabelSprite(materials, 'T-01 / TARGET', { width: 0.4, role: 'label' })
-  // 标签放在目标右上方（世界 +X），避免在默认轴测/俯视视角下遮住料箱或工件。
-  label.position.set(0.3, 0.085, 0)
-  group.add(label)
+  label.position.set(0.19, 0.105, 0)
+  marker.add(label)
 
+  let markerBaseY = 0
   return {
-    updateOrientation(quaternion: Quat): void {
-      const axis = new Vector3(0, 0, 1).applyQuaternion(quatFromTuple(quaternion))
-      let x = axis.x
-      let z = axis.z
-      const length = Math.hypot(x, z)
-      if (length < 1e-4) {
-        x = 0
-        z = 1
-      } else {
-        x /= length
-        z /= length
-      }
-      jawMarkers.forEach((marker, index) => {
-        const sign = index === 0 ? 1 : -1
-        marker.position.set(sign * x * 0.078, 0.005, sign * z * 0.078)
-        marker.rotation.y = Math.atan2(x, z)
-      })
+    setPose(quaternion: Quat, supportHalfHeight: number): void {
+      marker.quaternion.copy(quatFromTuple(quaternion))
+      // group 原点仍是目标工件中心；标记面下移到承托面，避免穿入被放置的工件。
+      markerBaseY = -supportHalfHeight + 0.004
+      marker.position.y = markerBaseY
     },
     update(elapsed: number): void {
       const scale = 1 + 0.035 * Math.sin(elapsed * 2.4)

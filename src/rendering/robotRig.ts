@@ -31,9 +31,6 @@ interface RobotMaterials {
   rubber: MeshStandardMaterial
 }
 
-const GRIPPER_CLOSED_HALF = 0.04
-const GRIPPER_OPEN_TRAVEL = 0.032
-
 const UPPER_ARM_PROFILE: readonly Point2[] = [
   [0.03, -0.068],
   [0.085, -0.092],
@@ -134,13 +131,15 @@ export function createRobotRig(
   j5.add(j6Pivot)
   const j6 = new Group()
   j6Pivot.add(j6)
-  const { gripper, fingers } = addFlangeAndGripper(j6, m)
+  const { gripper, fingers } = addFlangeAndGripper(j6, m, robot.gripper.closedHalfSpan)
 
   const tcpAnchor = new Group()
   tcpAnchor.position.set(...robot.toolOffset)
   j6.add(tcpAnchor)
 
   const jointGroups = [j1, j2, j3, j4, j5, j6]
+  const gripperClosedHalf = robot.gripper.closedHalfSpan
+  const gripperOpenTravel = robot.gripper.openTravel
 
   return {
     root,
@@ -158,7 +157,7 @@ export function createRobotRig(
     },
     setAperture(aperture: number): void {
       const a = Math.min(1, Math.max(0, aperture))
-      const half = GRIPPER_CLOSED_HALF + a * GRIPPER_OPEN_TRAVEL
+      const half = gripperClosedHalf + a * gripperOpenTravel
       fingers[0].position.z = half
       fingers[1].position.z = -half
     },
@@ -305,6 +304,7 @@ function addWristLink(j5: Group, m: RobotMaterials): void {
 function addFlangeAndGripper(
   j6: Group,
   m: RobotMaterials,
+  closedHalfSpan: number,
 ): { gripper: Group; fingers: Group[] } {
   j6.add(cylinderAlong(0.048, 0.048, 0.03, 'x', m.metal, [0.004, 0, 0]))
   j6.add(torusAlong(0.048, 0.0045, 'x', m.accent, [0.018, 0, 0]))
@@ -339,13 +339,14 @@ function addFlangeAndGripper(
   const fingers: Group[] = []
   for (const side of [-1, 1]) {
     const fingerGroup = new Group()
-    fingerGroup.position.z = side * GRIPPER_CLOSED_HALF
+    fingerGroup.position.z = side * closedHalfSpan
     gripper.add(fingerGroup)
-    fingerGroup.add(roundedBox(0.034, 0.056, 0.036, 0.007, m.secondary, [0.092, 0, 0]))
-    fingerGroup.add(roundedBox(0.052, 0.044, 0.018, 0.006, m.shell, [0.1, 0, 0]))
-    fingerGroup.add(roundedBox(0.036, 0.03, 0.006, 0.0025, m.rubber, [0.11, 0, -side * 0.0115]))
-    fingerGroup.add(cylinderAlong(0.005, 0.005, 0.008, 'z', m.metal, [0.086, 0.018, -side * 0.021]))
-    fingerGroup.add(cylinderAlong(0.005, 0.005, 0.008, 'z', m.metal, [0.086, -0.018, -side * 0.021]))
+    // 指尖收短到 TCP 下方约 3 mm：放下薄片（半高 11 mm）时指垫仍高于承托面，避免手指穿入台面。
+    fingerGroup.add(roundedBox(0.03, 0.056, 0.027, 0.006, m.secondary, [0.088, 0, side * 0.0045]))
+    fingerGroup.add(roundedBox(0.044, 0.044, 0.018, 0.006, m.shell, [0.095, 0, 0]))
+    fingerGroup.add(roundedBox(0.034, 0.03, 0.006, 0.0025, m.rubber, [0.101, 0, -side * 0.0115]))
+    fingerGroup.add(cylinderAlong(0.005, 0.005, 0.008, 'z', m.metal, [0.083, 0.018, -side * 0.021]))
+    fingerGroup.add(cylinderAlong(0.005, 0.005, 0.008, 'z', m.metal, [0.083, -0.018, -side * 0.021]))
     fingers.push(fingerGroup)
   }
 

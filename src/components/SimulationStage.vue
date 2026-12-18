@@ -1,26 +1,49 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { WORKCELL, type SceneObjectId } from '../domain/cell'
+import type { AssetInstance } from '../domain/assets'
+import type { CellDefinition } from '../domain/cell'
 import type { Quat, Vec3 } from '../domain/math'
 import { AXIS_6R } from '../domain/robot'
+import { useI18n } from '../i18n/messages'
 import type { ThemeName } from '../rendering/palette'
-import { WorkcellScene, type CameraView } from '../rendering/WorkcellScene'
+import { WorkcellScene, type CameraView, type SceneRay } from '../rendering/WorkcellScene'
 
 const props = defineProps<{
   theme: ThemeName
+  cell: CellDefinition
   joints: number[]
   aperture: number
-  workpiecePose: { position: Vec3; quaternion: Quat }
+  assets: AssetInstance[]
   targetWorldPosition: Vec3
   targetQuaternion: Quat
-  visibility: Record<SceneObjectId, boolean>
+  targetSupportHalfHeight: number
+  visibility: Record<string, boolean>
   trajectoryWorldPoints: Vec3[]
+  selectionId: string | null
+  selectionInvalid: boolean
+  movableIds: string[]
+}>()
+
+const emit = defineEmits<{
+  (event: 'select', id: string | null): void
+  (event: 'drag-start', id: string, ray: SceneRay): void
+  (event: 'drag-move', ray: SceneRay): void
+  (event: 'drag-end'): void
 }>()
 
 const containerRef = ref<HTMLDivElement | null>(null)
 const canvasRef = ref<HTMLCanvasElement | null>(null)
-const errorMessage = ref<string | null>(null)
+const renderFailed = ref(false)
+const { t } = useI18n()
 let scene: WorkcellScene | null = null
+
+function applySceneState(): void {
+  if (!scene) return
+  scene.setWorkcell(props.cell, props.assets)
+  scene.setRobotState(props.joints, props.aperture)
+  scene.setTargetPose(props.targetWorldPosition, props.targetQuaternion, props.targetSupportHalfHeight)
+  scene.setInteractivity(props.selectionId, props.selectionInvalid, props.movableIds)
+}
 
 onMounted(() => {
   const canvas = canvasRef.value
@@ -30,16 +53,24 @@ onMounted(() => {
     scene = new WorkcellScene(canvas, container, {
       theme: props.theme,
       robot: AXIS_6R,
-      cell: WORKCELL,
+      cell: props.cell,
+      assets: props.assets,
       visibility: { ...props.visibility },
+      selectionId: props.selectionId,
+      selectionInvalid: props.selectionInvalid,
+      movableIds: props.movableIds,
       trajectoryWorldPoints: props.trajectoryWorldPoints.map((point) => [...point] as Vec3),
+      callbacks: {
+        onSelect: (id) => emit('select', id),
+        onDragStart: (id, ray) => emit('drag-start', id, ray),
+        onDragMove: (ray) => emit('drag-move', ray),
+        onDragEnd: () => emit('drag-end'),
+      },
     })
-    scene.setRobotState(props.joints, props.aperture)
-    scene.setWorkpiecePose(props.workpiecePose.position, props.workpiecePose.quaternion)
-    scene.setTargetPose(props.targetWorldPosition, props.targetQuaternion)
+    applySceneState()
   } catch (error) {
     console.error('WebGL scene init failed', error)
-    errorMessage.value = 'WebGL 场景初始化失败。请确认浏览器已启用硬件加速，并使用支持 WebGL 2 的现代浏览器。'
+    renderFailed.value = true
     scene = null
   }
 })
@@ -50,13 +81,25 @@ watch(
 )
 
 watch(
-  () => props.workpiecePose,
-  (pose) => scene?.setWorkpiecePose(pose.position, pose.quaternion),
+  () => props.cell,
+  (cell) => scene?.setWorkcell(cell, props.assets),
 )
 
 watch(
-  () => [props.targetWorldPosition, props.targetQuaternion] as const,
-  ([position, quaternion]) => scene?.setTargetPose(position, quaternion),
+  () => props.assets,
+  (assets) => scene?.setAssets(assets),
+  { deep: true },
+)
+
+watch(
+  () => [props.targetWorldPosition, props.targetQuaternion, props.targetSupportHalfHeight] as const,
+  ([position, quaternion, supportHalfHeight]) => scene?.setTargetPose(position, quaternion, supportHalfHeight),
+  { deep: true },
+)
+
+watch(
+  () => [props.selectionId, props.selectionInvalid, props.movableIds.join('|')] as const,
+  ([selectionId, invalid, movable]) => scene?.setInteractivity(selectionId, invalid, movable.split('|').filter(Boolean)),
 )
 
 watch(
@@ -73,6 +116,7 @@ watch(
 watch(
   () => props.trajectoryWorldPoints,
   (points) => scene?.setTrajectory(points),
+  { deep: true },
 )
 
 function setView(view: CameraView): void {
@@ -101,11 +145,11 @@ defineExpose({ setView, setAxesVisible, setTrajectoryVisible })
       ref="canvasRef"
       class="simulation-canvas"
       role="img"
-      aria-label="AXIS-6R 六自由度机械臂三维仿真场景，包含工作台、物料箱、传送带、夹爪、工件、障碍物、目标点和作业区域"
+      :aria-label="t('stage.canvasAria')"
     ></canvas>
-    <div v-if="errorMessage" class="stage-fallback" role="alert">
+    <div v-if="renderFailed" class="stage-fallback" role="alert">
       <strong>3D RENDERER OFFLINE</strong>
-      <p>{{ errorMessage }}</p>
+      <p>{{ t('stage.webglError') }}</p>
     </div>
   </div>
 </template>

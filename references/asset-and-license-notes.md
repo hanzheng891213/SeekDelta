@@ -90,3 +90,10 @@
 - 开源参考与论文的核实证据：[kinematics-sources.md](kinematics-sources.md)
 - 机读记录：[sources.json](sources.json)。其中 `threejs` 同时标记为 `open-source-reference` 与 `npm-dependency`；其余直接依赖单列为 `npm-dependency` 条目，状态均为 `adopted-dependency`。
 - 项目自身许可证全文：[LICENSE](../LICENSE)；第三方许可证清单与原文：[THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。
+
+## 7. 增量修订（2026-12-18）：浏览器刚体物理依赖
+
+- 自物理交互增量起，项目新增直接生产依赖 **`cannon-es` 0.20.0，MIT**（浏览器内刚体物理求解）。该包许可证原文已随 `npm run notices` 校验并收录到 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)；未安装新的 GPL / AGPL / LGPL 依赖。
+- 当前直接生产依赖为 **3 个**：`vue`、`three`、`cannon-es`；最新生产依赖闭包共 **26 个第三方包**（22 MIT、1 Apache-2.0、1 BSD-2-Clause、1 BSD-3-Clause、1 ISC），原第 2–4 节关于 25 个包 / 2 个直接生产依赖的计数为增量前快照，以本节与重新生成的第三方声明为准。
+- 计算边界：`cannon-es` 与自研 FK / DLS-IK / 碰撞 / RRT 代码一样在访问者浏览器中本地执行；项目没有新增后台计算服务。Three.js 仍是唯一实际采用的运行时三维渲染开源依赖；`cannon-es` 是唯一新增的运行时物理开源依赖。
+- 对外表述可写：“Three.js 用于三维渲染，cannon-es 用于浏览器内刚体物理；6R 参数模型、FK、几何雅可比与 DLS-IK、连杆 / 夹爪碰撞与确定性避障规划由本项目自主实现；Orocos KDL、Pinocchio、Robotics Toolbox、IKPy、THREE.IK 仅为概念参考。”

@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { IKFeedback } from '../composables/useWorkcell'
+import { useMobileDisclosure } from '../composables/useMobileDisclosure'
 import type { Vec3 } from '../domain/math'
+import { useI18n } from '../i18n/messages'
 import type { TargetField, TargetFieldDefinition, TargetFields, TargetPreset, TargetPresetKey } from '../simulation/preset'
 import UiIcon from './UiIcon.vue'
 
@@ -12,13 +14,40 @@ const props = defineProps<{
   targetFields: TargetFieldDefinition[]
   targetPresets: TargetPreset[]
   ikFeedback: IKFeedback
+  selectionInfo: {
+    code: string
+    name: string
+    kind: string
+    movable: boolean
+    isTarget: boolean
+    position: Vec3 | null
+  } | null
+  selectionInvalid: boolean
 }>()
 
 const emit = defineEmits<{
   (event: 'update-target', field: TargetField, value: number): void
   (event: 'apply-preset', key: TargetPresetKey): void
   (event: 'solve'): void
+  (event: 'rotate-selected', deltaDeg: number): void
 }>()
+
+const { t } = useI18n()
+const { expanded: selectionExpanded, toggle: toggleSelection } = useMobileDisclosure()
+const { isMobile, expanded: poseExpanded, toggle: togglePose } = useMobileDisclosure()
+const { expanded: targetExpanded, toggle: toggleTarget } = useMobileDisclosure()
+const selectionToggleLabel = computed(() => t(selectionExpanded.value ? 'panel.collapse' : 'panel.expand', { label: t('selection.heading') }))
+const poseToggleLabel = computed(() => t(poseExpanded.value ? 'panel.collapse' : 'panel.expand', { label: t('inspector.tcpHeading') }))
+const targetToggleLabel = computed(() => t(targetExpanded.value ? 'panel.collapse' : 'panel.expand', { label: t('inspector.targetHeading') }))
+const isTargetCompact = computed(() => isMobile.value && !targetExpanded.value)
+
+function presetLabel(preset: TargetPreset): string {
+  return t(`presets.${preset.key}.label`)
+}
+
+function presetHint(preset: TargetPreset): string {
+  return t(`presets.${preset.key}.hint`)
+}
 
 const activePreset = computed<TargetPresetKey | null>(() => {
   const match = props.targetPresets.find((preset) =>
@@ -63,136 +92,301 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 </script>
 
 <template>
-  <aside class="inspector" aria-label="运动学检查器">
-    <section class="data-panel pose-panel" aria-labelledby="tcp-heading">
+  <aside class="inspector" :aria-label="t('inspector.aria')">
+    <section
+      class="data-panel selection-panel"
+      :class="{ 'is-body-collapsed': isMobile && !selectionExpanded }"
+      aria-labelledby="selection-heading"
+    >
       <header class="section-heading">
         <div>
-          <span class="eyebrow">END EFFECTOR · LIVE</span>
-          <h2 id="tcp-heading">末端位姿</h2>
+          <span class="eyebrow">OBJECT / SELECTION</span>
+          <h2 id="selection-heading">{{ t('selection.heading') }}</h2>
         </div>
-        <span class="frame-chip">BASE FRAME</span>
+        <div class="heading-tools">
+          <span
+            v-if="selectionInfo"
+            class="selection-badge"
+            :class="{ 'is-movable': selectionInfo.movable, 'is-invalid': selectionInvalid }"
+            data-testid="selection-badge"
+          >
+            {{ selectionInvalid ? t('selection.illegal') : selectionInfo.movable ? t('selection.movable') : t('selection.fixed') }}
+          </span>
+          <button
+            type="button"
+            class="panel-toggle"
+            :aria-expanded="selectionExpanded"
+            aria-controls="selection-collapse"
+            :aria-label="selectionToggleLabel"
+            :title="selectionToggleLabel"
+            data-testid="selection-panel-toggle"
+            @click="toggleSelection"
+          >
+            <svg class="panel-toggle-chevron" viewBox="0 0 12 8" aria-hidden="true">
+              <path d="M1 1.5 6 6.5l5-5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" />
+            </svg>
+          </button>
+        </div>
       </header>
 
-      <div class="coord-group">
-        <div class="coord-caption">
-          <span>位置 / POSITION</span>
-          <span class="coord-unit">m</span>
-        </div>
-        <div class="coord-grid">
-          <div class="coord-cell">
-            <span class="coord-axis">X</span>
-            <strong data-testid="tcp-x">{{ fmt(tcpPosition[0], 3) }}</strong>
+      <div
+        id="selection-collapse"
+        class="mobile-collapse"
+        :class="{ 'is-collapsed': isMobile && !selectionExpanded }"
+        :inert="isMobile && !selectionExpanded ? true : undefined"
+        :aria-hidden="isMobile && !selectionExpanded ? 'true' : undefined"
+      >
+        <div class="mobile-collapse-inner">
+          <div v-if="!selectionInfo" class="selection-empty">
+            <strong>{{ t('selection.emptyTitle') }}</strong>
+            <p>{{ t('selection.emptyDetail') }}</p>
           </div>
-          <div class="coord-cell">
-            <span class="coord-axis">Y</span>
-            <strong data-testid="tcp-y">{{ fmt(tcpPosition[1], 3) }}</strong>
-          </div>
-          <div class="coord-cell">
-            <span class="coord-axis">Z</span>
-            <strong data-testid="tcp-z">{{ fmt(tcpPosition[2], 3) }}</strong>
-          </div>
-        </div>
-      </div>
 
-      <div class="coord-group">
-        <div class="coord-caption">
-          <span>姿态 / ORIENTATION</span>
-          <span class="coord-unit">° · XYZ EULER</span>
+          <template v-else>
+            <div class="selection-identity">
+              <span class="selection-code">{{ selectionInfo.code }}</span>
+              <div>
+                <strong data-testid="selection-name">{{ selectionInfo.name }}</strong>
+                <small>{{ selectionInfo.kind }}</small>
+              </div>
+            </div>
+            <div v-if="selectionInfo.position" class="selection-coords">
+              <span class="coord-caption">{{ t('selection.worldPos') }}</span>
+              <div class="selection-coord-grid" data-testid="selection-position">
+                <span>X <b>{{ fmt(selectionInfo.position[0], 3) }}</b></span>
+                <span>Y <b>{{ fmt(selectionInfo.position[1], 3) }}</b></span>
+                <span>Z <b>{{ fmt(selectionInfo.position[2], 3) }}</b></span>
+              </div>
+            </div>
+            <div v-if="selectionInfo.movable" class="selection-actions">
+              <button
+                type="button"
+                class="selection-rotate"
+                :aria-label="t('selection.rotateAria', { action: t('selection.rotateLeft'), name: selectionInfo.name })"
+                :title="t('selection.rotateLeft')"
+                data-testid="rotate-selected-left"
+                @click="emit('rotate-selected', -15)"
+              >
+                <UiIcon name="rotateLeft" :size="13" />
+                {{ t('selection.rotateLeft') }}
+              </button>
+              <button
+                type="button"
+                class="selection-rotate"
+                :aria-label="t('selection.rotateAria', { action: t('selection.rotateRight'), name: selectionInfo.name })"
+                :title="t('selection.rotateRight')"
+                data-testid="rotate-selected-right"
+                @click="emit('rotate-selected', 15)"
+              >
+                <UiIcon name="rotateRight" :size="13" />
+                {{ t('selection.rotateRight') }}
+              </button>
+            </div>
+        <p v-if="selectionInfo.movable" class="selection-hint" data-testid="selection-hint">
+          {{ selectionInfo.isTarget ? t('selection.targetHint') : t('selection.dragHint') }}
+          <template v-if="!selectionInfo.isTarget"> {{ t('selection.freeHint') }}</template>
+        </p>
+          </template>
         </div>
-        <div class="coord-grid">
-          <div class="coord-cell">
-            <span class="coord-axis">RX</span>
-            <strong data-testid="tcp-rx">{{ fmt(tcpEulerDeg[0], 1) }}</strong>
-          </div>
-          <div class="coord-cell">
-            <span class="coord-axis">RY</span>
-            <strong data-testid="tcp-ry">{{ fmt(tcpEulerDeg[1], 1) }}</strong>
-          </div>
-          <div class="coord-cell">
-            <span class="coord-axis">RZ</span>
-            <strong data-testid="tcp-rz">{{ fmt(tcpEulerDeg[2], 1) }}</strong>
-          </div>
-        </div>
-      </div>
-
-      <div class="frame-note">
-        <span class="frame-note-mark" aria-hidden="true"></span>
-        工具中心点 TCP · 基座系 · 实时由已存轨迹样本或当前关节角计算
       </div>
     </section>
 
-    <section class="data-panel target-panel" aria-labelledby="target-heading">
+    <section
+      class="data-panel pose-panel"
+      :class="{ 'is-body-collapsed': isMobile && !poseExpanded }"
+      aria-labelledby="tcp-heading"
+    >
+      <header class="section-heading">
+        <div>
+          <span class="eyebrow">END EFFECTOR · LIVE</span>
+          <h2 id="tcp-heading">{{ t('inspector.tcpHeading') }}</h2>
+        </div>
+        <div class="heading-tools">
+          <span class="frame-chip">BASE FRAME</span>
+          <button
+            type="button"
+            class="panel-toggle"
+            :aria-expanded="poseExpanded"
+            aria-controls="pose-collapse"
+            :aria-label="poseToggleLabel"
+            :title="poseToggleLabel"
+            data-testid="pose-panel-toggle"
+            @click="togglePose"
+          >
+            <svg class="panel-toggle-chevron" viewBox="0 0 12 8" aria-hidden="true">
+              <path d="M1 1.5 6 6.5l5-5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <div
+        id="pose-collapse"
+        class="mobile-collapse"
+        :class="{ 'is-collapsed': isMobile && !poseExpanded }"
+        :inert="isMobile && !poseExpanded ? true : undefined"
+        :aria-hidden="isMobile && !poseExpanded ? 'true' : undefined"
+      >
+        <div class="mobile-collapse-inner">
+          <div class="coord-group">
+            <div class="coord-caption">
+              <span>{{ t('inspector.positionCaption') }}</span>
+              <span class="coord-unit">m</span>
+            </div>
+            <div class="coord-grid">
+              <div class="coord-cell">
+                <span class="coord-axis">X</span>
+                <strong data-testid="tcp-x">{{ fmt(tcpPosition[0], 3) }}</strong>
+              </div>
+              <div class="coord-cell">
+                <span class="coord-axis">Y</span>
+                <strong data-testid="tcp-y">{{ fmt(tcpPosition[1], 3) }}</strong>
+              </div>
+              <div class="coord-cell">
+                <span class="coord-axis">Z</span>
+                <strong data-testid="tcp-z">{{ fmt(tcpPosition[2], 3) }}</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="coord-group">
+            <div class="coord-caption">
+              <span>{{ t('inspector.orientationCaption') }}</span>
+              <span class="coord-unit">° · XYZ EULER</span>
+            </div>
+            <div class="coord-grid">
+              <div class="coord-cell">
+                <span class="coord-axis">RX</span>
+                <strong data-testid="tcp-rx">{{ fmt(tcpEulerDeg[0], 1) }}</strong>
+              </div>
+              <div class="coord-cell">
+                <span class="coord-axis">RY</span>
+                <strong data-testid="tcp-ry">{{ fmt(tcpEulerDeg[1], 1) }}</strong>
+              </div>
+              <div class="coord-cell">
+                <span class="coord-axis">RZ</span>
+                <strong data-testid="tcp-rz">{{ fmt(tcpEulerDeg[2], 1) }}</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="frame-note">
+            <span class="frame-note-mark" aria-hidden="true"></span>
+            {{ t('inspector.frameNote') }}
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section
+      class="data-panel target-panel"
+      :class="{ 'is-body-collapsed': isMobile && !targetExpanded }"
+      aria-labelledby="target-heading"
+    >
       <header class="section-heading">
         <div>
           <span class="eyebrow">INVERSE KINEMATICS</span>
-          <h2 id="target-heading">目标位姿 · IK</h2>
+          <h2 id="target-heading">{{ t('inspector.targetHeading') }}</h2>
         </div>
-        <span class="solver-chip">DLS</span>
+        <div class="heading-tools">
+          <span class="solver-chip">DLS</span>
+          <button
+            type="button"
+            class="panel-toggle"
+            :aria-expanded="targetExpanded"
+            aria-controls="ik-collapse"
+            :aria-label="targetToggleLabel"
+            :title="targetToggleLabel"
+            data-testid="ik-panel-toggle"
+            @click="toggleTarget"
+          >
+            <svg class="panel-toggle-chevron" viewBox="0 0 12 8" aria-hidden="true">
+              <path d="M1 1.5 6 6.5l5-5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" />
+            </svg>
+          </button>
+        </div>
       </header>
 
-      <div class="preset-row" role="group" aria-label="目标预设">
-        <button
-          v-for="preset in targetPresets"
-          :key="preset.key"
-          type="button"
-          class="preset-button"
-          :class="{ 'is-matching': activePreset === preset.key }"
-          :title="preset.hint"
-          :data-testid="`preset-${preset.key}`"
-          @click="emit('apply-preset', preset.key)"
-        >
-          {{ preset.label }}
-        </button>
-      </div>
+      <div
+        id="ik-collapse"
+        class="mobile-collapse"
+        :class="{ 'is-collapsed': isMobile && !targetExpanded }"
+        :inert="isMobile && !targetExpanded ? true : undefined"
+        :aria-hidden="isMobile && !targetExpanded ? 'true' : undefined"
+      >
+        <div class="mobile-collapse-inner">
+          <div class="preset-row" role="group" :aria-label="t('inspector.presetsAria')">
+            <button
+              v-for="preset in targetPresets"
+              :key="preset.key"
+              type="button"
+              class="preset-button"
+              :class="{ 'is-matching': activePreset === preset.key }"
+              :title="presetHint(preset)"
+              :data-testid="`preset-${preset.key}`"
+              @click="emit('apply-preset', preset.key)"
+            >
+              {{ presetLabel(preset) }}
+            </button>
+          </div>
 
-      <div class="target-fields">
-        <div v-for="field in targetFields" :key="field.key" class="target-row">
-          <label class="target-label" :for="`target-${field.key}-number`">{{ field.label }}</label>
-          <input
-            class="range target-range"
-            type="range"
-            :min="field.min"
-            :max="field.max"
-            :step="field.step"
-            :value="target[field.key]"
-            :style="rangePercent(field)"
-            :aria-label="`目标 ${field.label}（${field.unit}）`"
-            :data-testid="`target-${field.key}-range`"
-            @input="onRangeInput(field, $event)"
-          />
-          <span class="target-value-wrap">
-            <input
-              :id="`target-${field.key}-number`"
-              class="target-number"
-              type="number"
-              :min="field.min"
-              :max="field.max"
-              :step="field.step"
-              :value="fieldDisplay(field, target[field.key])"
-              :data-testid="`target-${field.key}`"
-              @change="onNumberChange(field, $event)"
-            />
-            <span class="target-unit">{{ field.unit }}</span>
-          </span>
+          <div class="target-fields">
+            <div v-for="field in targetFields" :key="field.key" class="target-row">
+              <label class="target-label" :for="`target-${field.key}-number`">{{ field.label }}</label>
+              <input
+                class="range target-range"
+                type="range"
+                :min="field.min"
+                :max="field.max"
+                :step="field.step"
+                :value="target[field.key]"
+                :style="rangePercent(field)"
+                :aria-label="t('inspector.targetFieldAria', { label: field.label, unit: field.unit })"
+                :data-testid="`target-${field.key}-range`"
+                @input="onRangeInput(field, $event)"
+              />
+              <span class="target-value-wrap">
+                <input
+                  :id="`target-${field.key}-number`"
+                  class="target-number"
+                  type="number"
+                  :min="field.min"
+                  :max="field.max"
+                  :step="field.step"
+                  :value="fieldDisplay(field, target[field.key])"
+                  :data-testid="`target-${field.key}`"
+                  @change="onNumberChange(field, $event)"
+                />
+                <span class="target-unit">{{ field.unit }}</span>
+              </span>
+            </div>
+          </div>
         </div>
       </div>
 
       <button type="button" class="solve-button" data-testid="solve-ik" @click="emit('solve')">
         <UiIcon name="target" :size="15" />
-        <span>求解并应用</span>
+        <span>{{ t('inspector.solve') }}</span>
         <span class="solve-button-code">SOLVE IK <i>→</i></span>
       </button>
 
-      <div class="ik-feedback" :class="`tone-${ikFeedback.tone}`" role="status" aria-live="polite" data-testid="ik-status" :data-tone="ikFeedback.tone">
+      <div
+        class="ik-feedback"
+        :class="[`tone-${ikFeedback.tone}`, { 'is-compact': isTargetCompact }]"
+        role="status"
+        aria-live="polite"
+        data-testid="ik-status"
+        :data-tone="ikFeedback.tone"
+      >
         <span class="feedback-icon"><UiIcon :name="feedbackIcon" :size="14" /></span>
         <div class="feedback-copy">
           <strong>{{ ikFeedback.title }}</strong>
-          <p>{{ ikFeedback.detail }}</p>
+          <p v-if="!isTargetCompact">{{ ikFeedback.detail }}</p>
         </div>
       </div>
 
-      <p class="target-footnote">
-        姿态约定：工具 +X 轴垂直向下（<code>R<sub>z</sub>(-90°)</code>），再绕世界 Y 轴旋转 YAW。目标坐标位于基座系，Y 轴向上。
+      <p v-if="!isMobile || targetExpanded" class="target-footnote">
+        {{ t('inspector.targetFootnoteBefore') }}<code>R<sub>z</sub>(-90°)</code>{{ t('inspector.targetFootnoteAfter') }}
       </p>
     </section>
   </aside>
@@ -215,6 +409,17 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
   border: 1px solid var(--color-border-subtle);
   border-radius: 1px;
   position: relative;
+}
+
+.heading-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.data-panel .section-heading > div:first-child {
+  min-width: 0;
 }
 
 .data-panel::before {
@@ -295,7 +500,7 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 
 .coord-cell strong {
   color: var(--color-text-primary);
-  font-family: var(--font-mono);
+  font-family: var(--font-numeric);
   font-size: 15px;
   line-height: 1.1;
   font-weight: 550;
@@ -341,10 +546,26 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
   font-size: 11px;
   letter-spacing: 0.02em;
   cursor: pointer;
-  transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+  transition:
+    color var(--motion-fast) ease,
+    border-color var(--motion-fast) ease,
+    background-color var(--motion-fast) ease,
+    transform var(--motion-base) var(--ease-spring),
+    box-shadow var(--motion-base) ease;
 }
 
-.preset-button:hover,
+.preset-button:hover {
+  border-color: var(--color-accent-border);
+  color: var(--color-accent);
+  background: var(--color-accent-subtle);
+  transform: translateY(-1px);
+  box-shadow: 0 3px 8px color-mix(in srgb, var(--color-accent) 14%, transparent);
+}
+
+.preset-button:active {
+  transform: scale(0.96);
+}
+
 .preset-button:focus-visible {
   border-color: var(--color-accent-border);
   color: var(--color-accent);
@@ -408,15 +629,23 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 }
 
 .target-range::-webkit-slider-thumb {
-  width: 9px;
-  height: 14px;
-  margin-top: -5.5px;
+  width: 10px;
+  height: 10px;
+  margin-top: -3.5px;
   -webkit-appearance: none;
   appearance: none;
   border: 1px solid var(--color-accent-border);
-  border-radius: 1px;
+  border-radius: 0;
   background: var(--color-accent);
   box-shadow: 0 0 0 2px var(--color-surface-sunken);
+  transform: rotate(45deg);
+  transition:
+    transform var(--motion-fast) var(--ease-spring),
+    box-shadow var(--motion-fast) ease;
+}
+
+.target-range:hover::-webkit-slider-thumb {
+  transform: rotate(45deg) scale(1.16);
 }
 
 .target-range::-moz-range-track {
@@ -430,11 +659,16 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 }
 
 .target-range::-moz-range-thumb {
-  width: 8px;
-  height: 13px;
+  width: 10px;
+  height: 10px;
   border: 1px solid var(--color-accent-border);
-  border-radius: 1px;
+  border-radius: 0;
   background: var(--color-accent);
+  transform: rotate(45deg);
+}
+
+.target-range:hover::-moz-range-thumb {
+  transform: rotate(45deg) scale(1.16);
 }
 
 .target-value-wrap {
@@ -452,7 +686,7 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
   border-radius: 1px;
   background: var(--color-surface);
   color: var(--color-text-primary);
-  font-family: var(--font-mono);
+  font-family: var(--font-numeric);
   font-size: 11.5px;
   font-weight: 550;
   text-align: right;
@@ -493,16 +727,35 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
   font-weight: 650;
   letter-spacing: 0.03em;
   cursor: pointer;
-  transition: background 140ms ease, border-color 140ms ease;
+  transition:
+    background-color var(--motion-fast) ease,
+    border-color var(--motion-fast) ease,
+    transform var(--motion-base) var(--ease-spring),
+    box-shadow var(--motion-base) ease;
 }
 
 .solve-button:hover {
   background: var(--color-accent-hover);
   border-color: var(--color-accent-hover);
+  transform: translateY(-1px);
+  box-shadow: 0 5px 14px color-mix(in srgb, var(--color-accent) 24%, transparent);
 }
 
 .solve-button:active {
   background: var(--color-accent-active);
+  transform: translateY(0) scale(0.985);
+}
+
+.solve-button .ui-icon {
+  transition: transform var(--motion-base) var(--ease-spring);
+}
+
+.solve-button:hover .ui-icon {
+  transform: rotate(10deg) scale(1.08);
+}
+
+.solve-button:hover .solve-button-code i {
+  transform: translateX(3px);
 }
 
 .solve-button:focus-visible {
@@ -520,8 +773,10 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 }
 
 .solve-button-code i {
+  display: inline-block;
   font-style: normal;
   margin-left: 3px;
+  transition: transform var(--motion-base) var(--ease-out);
 }
 
 .ik-feedback {
@@ -532,6 +787,18 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
   border: 1px solid var(--color-border-subtle);
   border-left-width: 2px;
   background: var(--color-surface);
+  transition:
+    background-color var(--motion-base) ease,
+    border-color var(--motion-base) ease;
+}
+
+.ik-feedback.is-compact {
+  margin-top: 8px;
+  padding: 7px 9px;
+}
+
+.ik-feedback.is-compact .feedback-icon {
+  padding-top: 0;
 }
 
 .feedback-icon {
@@ -623,5 +890,64 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
   font-family: var(--font-mono);
   font-size: 9px;
   white-space: nowrap;
+}
+
+@media (max-width: 1024px) {
+  .inspector {
+    overflow: visible;
+    gap: 8px;
+    padding: 10px 12px 18px;
+    border-top: 1px solid var(--color-border-subtle);
+  }
+
+  .target-panel {
+    order: -1;
+  }
+
+  .data-panel {
+    padding: 12px 13px;
+  }
+
+  .data-panel.is-body-collapsed .section-heading {
+    margin-bottom: 0;
+  }
+
+  .heading-tools {
+    gap: 6px;
+  }
+
+  .frame-chip {
+    display: none;
+  }
+
+  .solve-button {
+    margin-top: 8px;
+  }
+
+  .preset-button {
+    height: 36px;
+    font-size: 12px;
+  }
+
+  .target-number {
+    height: 34px;
+    font-size: 12.5px;
+  }
+
+  .target-range {
+    height: 24px;
+  }
+
+  .solve-button {
+    height: 42px;
+  }
+
+  .feedback-copy strong {
+    font-size: 12.5px;
+  }
+
+  .feedback-copy p {
+    font-size: 11px;
+  }
 }
 </style>

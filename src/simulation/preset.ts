@@ -1,13 +1,12 @@
-import type { Vec3 } from '../domain/math'
-import { radToDeg } from '../domain/math'
-import { WORKCELL, getTaskPoints } from '../domain/cell'
-import { AXIS_6R } from '../domain/robot'
-import { buildDefaultSequence } from './sequence'
+import {
+  assetDefinition,
+  type AssetInstance,
+} from '../domain/assets'
+import { WORKCELL, getTaskPoints, getWorkpieceRestPose } from '../domain/cell'
+import { radToDeg, type Vec3 } from '../domain/math'
 
-/** 首版默认抓取—放置任务；构建时即完整求解所有 MoveL 样本。 */
-export const PRESET_SEQUENCE = buildDefaultSequence(AXIS_6R, WORKCELL)
+/** 仅用于默认场景的兼容常量；页面中的轨迹、目标预设与视频回放全部由当前场景动态生成。 */
 export const TASK_POINTS = getTaskPoints(WORKCELL)
-
 export const PICK_YAW_DEG = radToDeg(Math.atan2(-TASK_POINTS.pick[2], TASK_POINTS.pick[0]))
 
 export type TargetPresetKey = 'pick' | 'place' | 'high'
@@ -46,37 +45,6 @@ export const TARGET_FIELDS: TargetFieldDefinition[] = [
   { key: 'yawDeg', label: 'YAW', unit: '°', min: -180, max: 180, step: 1, decimals: 1 },
 ]
 
-export const TARGET_PRESETS: TargetPreset[] = [
-  {
-    key: 'pick',
-    label: '取件位',
-    hint: '料箱内工件中心，工具垂直向下',
-    values: {
-      x: round3(TASK_POINTS.pick[0]),
-      y: round3(TASK_POINTS.pick[1]),
-      z: round3(TASK_POINTS.pick[2]),
-      yawDeg: round1(PICK_YAW_DEG),
-    },
-  },
-  {
-    key: 'place',
-    label: '放置位',
-    hint: '传送带目标中心，工具垂直向下',
-    values: {
-      x: round3(TASK_POINTS.place[0]),
-      y: round3(TASK_POINTS.place[1]),
-      z: round3(TASK_POINTS.place[2]),
-      yawDeg: round1(WORKCELL.target.yawDeg),
-    },
-  },
-  {
-    key: 'high',
-    label: '越障高位',
-    hint: '工作区中上部安全转运点',
-    values: { x: 0.64, y: 0.34, z: 0, yawDeg: 0 },
-  },
-]
-
 function round1(value: number): number {
   return Math.round(value * 10) / 10
 }
@@ -85,9 +53,63 @@ function round3(value: number): number {
   return Math.round(value * 1000) / 1000
 }
 
-/** 3D 轨迹线显示的基座系→世界系 TCP 采样点（与离散样本一一对应）。 */
-export const PRESET_TRAJECTORY_WORLD: Vec3[] = PRESET_SEQUENCE.samples.map((sample) => [
-  WORKCELL.robotBase[0] + sample.tcp.position[0],
-  WORKCELL.robotBase[1] + sample.tcp.position[1],
-  WORKCELL.robotBase[2] + sample.tcp.position[2],
-])
+function yawDegFromQuaternion(quaternion: readonly [number, number, number, number]): number {
+  const q = quaternion
+  return radToDeg(Math.atan2(2 * (q[3] * q[1] + q[0] * q[2]), 1 - 2 * (q[1] * q[1] + q[0] * q[0])))
+}
+
+/** 当前场景的取件 / 放置 / 越障高位预设；取件位与放置位随活动工件和带面高度更新。 */
+export function getTargetPresets(cell: typeof WORKCELL, active?: AssetInstance | null): TargetPreset[] {
+  const base = cell.robotBase
+  const activeDefinition = active ? assetDefinition(active.kind) : null
+  const rest = getWorkpieceRestPose(cell)
+  const pickWorld = active?.position ?? rest.bin
+  const pickYaw = active ? yawDegFromQuaternion(active.quaternion) : PICK_YAW_DEG
+  const placeWorld: Vec3 = [
+    cell.target.position[0],
+    cell.conveyor.beltTopY + (activeDefinition?.dims[1] ?? cell.workpiece.size) / 2,
+    cell.target.position[2],
+  ]
+  return [
+    {
+      key: 'pick',
+      label: '取件位',
+      hint: '活动工件当前中心，工具垂直向下',
+      values: {
+        x: round3(pickWorld[0] - base[0]),
+        y: round3(pickWorld[1] - base[1]),
+        z: round3(pickWorld[2] - base[2]),
+        yawDeg: round1(pickYaw),
+      },
+    },
+    {
+      key: 'place',
+      label: '放置位',
+      hint: '传送带目标中心，工具垂直向下',
+      values: {
+        x: round3(placeWorld[0] - base[0]),
+        y: round3(placeWorld[1] - base[1]),
+        z: round3(placeWorld[2] - base[2]),
+        yawDeg: round1(cell.target.yawDeg),
+      },
+    },
+    {
+      key: 'high',
+      label: '越障高位',
+      hint: '工作区中上部转运点（仅作为手动 IK 参考，不保证可放置）',
+      values: { x: 0.64, y: 0.34, z: 0, yawDeg: 0 },
+    },
+  ]
+}
+
+export const TARGET_PRESETS: TargetPreset[] = getTargetPresets(WORKCELL)
+
+export function defaultTargetFields(cell: typeof WORKCELL): TargetFields {
+  const placed = getWorkpieceRestPose(cell).placed
+  return {
+    x: round3(placed[0] - cell.robotBase[0]),
+    y: round3(placed[1] - cell.robotBase[1]),
+    z: round3(placed[2] - cell.robotBase[2]),
+    yawDeg: round1(cell.target.yawDeg),
+  }
+}

@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { useMobileDisclosure } from '../composables/useMobileDisclosure'
 import type { PlaybackSpeed } from '../composables/useWorkcell'
 import type { CompiledStep, MotionStepKind } from '../domain/motion'
+import { localizedStepLabel, useI18n } from '../i18n/messages'
 import UiIcon from './UiIcon.vue'
 
 const props = defineProps<{
@@ -25,6 +27,8 @@ const emit = defineEmits<{
   (event: 'update:speed', speed: PlaybackSpeed): void
 }>()
 
+const { t } = useI18n()
+const { isMobile, expanded, toggle } = useMobileDisclosure()
 const trackRef = ref<HTMLDivElement | null>(null)
 const speeds: PlaybackSpeed[] = [0.5, 1, 2]
 let dragging = false
@@ -48,45 +52,52 @@ const segments = computed(() =>
     const fill = Math.min(1, Math.max(0, rawFill))
     const isActive = !props.isManual && index === props.currentStepIndex && !props.isComplete
     const isDone = !props.isManual && (index < props.currentStepIndex || props.isComplete)
-    const shortLabel = step.spec.label.replace(/^(夹持|放置后|高位置)/, '')
     return {
       id: step.spec.id,
       index,
       number: pad(index),
-      title: step.spec.label,
+      title: localizedStepLabel(step.spec.id, step.spec.label),
       kind: kindCaption(step.spec.kind),
       duration: span,
       fillPct: fill * 100,
       isActive,
       isDone,
-      shortLabel,
     }
   }),
 )
 
 const headline = computed(() => {
-  if (props.isManual) return '手动示教 · 关节或 IK 已接管'
-  if (props.isComplete && !props.isPlaying) return '任务完成 · 工件已放置到传送带'
+  if (props.isManual) return t('timeline.manualHeadline')
+  if (props.isComplete && !props.isPlaying) return t('timeline.completeHeadline')
   const step = props.steps[props.currentStepIndex]
   const total = String(props.steps.length).padStart(2, '0')
-  return step ? `${pad(props.currentStepIndex)} / ${total} · ${step.spec.label}` : '任务序列'
+  return step
+    ? t('timeline.heading', {
+        index: pad(props.currentStepIndex),
+        total,
+        label: localizedStepLabel(step.spec.id, step.spec.label),
+      })
+    : t('timeline.sequenceFallback')
 })
 
 const eyebrow = computed(() => {
   if (props.isManual) return 'MOTION SEQUENCE · MANUAL HOLD'
   if (props.isComplete) return 'MOTION SEQUENCE · COMPLETE'
   if (props.isPlaying) return 'MOTION SEQUENCE · RUNNING'
-  return 'MOTION SEQUENCE · 50 HZ SAMPLES'
+  return 'MOTION SEQUENCE · DYNAMIC PLAN'
 })
 
 const playLabel = computed(() => {
-  if (props.isPlaying) return '暂停任务'
-  if (props.isComplete) return '重新播放任务'
-  return props.isManual ? '播放预置运动序列' : '播放任务'
+  if (props.isPlaying) return t('timeline.pauseTask')
+  if (props.isComplete) return t('timeline.replayTask')
+  return props.isManual || props.steps.length === 0 ? t('timeline.playSequence') : t('timeline.playTask')
 })
 
 const currentStepNumber = computed(() => (props.isManual ? '--' : pad(Math.max(0, props.currentStepIndex))))
 const totalStepNumber = computed(() => String(props.steps.length).padStart(2, '0'))
+const isCollapsed = computed(() => isMobile.value && !expanded.value)
+const toggleLabel = computed(() => t(expanded.value ? 'panel.collapse' : 'panel.expand', { label: t('timeline.panelLabel') }))
+const scaleTicks = computed(() => [0, 1, 2].map((index) => formatTime((props.duration * index) / 3)))
 
 function emitSeekFromClientX(clientX: number): void {
   const element = trackRef.value
@@ -135,7 +146,7 @@ function onKeyDown(event: KeyboardEvent): void {
 </script>
 
 <template>
-  <footer class="timeline-dock" aria-label="运动序列与回放控制">
+  <footer class="timeline-dock" :class="{ 'is-mobile-collapsed': isCollapsed }" :aria-label="t('timeline.aria')">
     <div class="transport-block">
       <div class="transport-buttons">
         <button
@@ -151,8 +162,8 @@ function onKeyDown(event: KeyboardEvent): void {
         <button
           type="button"
           class="reset-button"
-          aria-label="复位任务至初始状态"
-          title="复位任务"
+          :aria-label="t('timeline.resetAria')"
+          :title="t('timeline.resetTitle')"
           data-testid="transport-reset"
           @click="emit('reset')"
         >
@@ -164,76 +175,100 @@ function onKeyDown(event: KeyboardEvent): void {
         <div class="now-title" data-testid="now-playing">{{ headline }}</div>
         <div class="now-meta">
           <span class="kind-chip">{{ stepKindLabel }}</span>
-          <span>夹爪 <b>{{ apertureLabel }}</b></span>
-          <span>工件 <b>{{ workpieceLabel }}</b></span>
+          <span>{{ t('timeline.gripper') }} <b>{{ apertureLabel }}</b></span>
+          <span>{{ t('timeline.workpiece') }} <b>{{ workpieceLabel }}</b></span>
         </div>
       </div>
-    </div>
-
-    <div class="timeline-main">
-      <div class="timeline-meta">
-        <span class="timeline-label">运动序列 / {{ steps.length }} STEPS · {{ duration.toFixed(2) }} s</span>
-        <span class="time-readout" data-testid="timeline-time">{{ formatTime(currentTime) }} <i>/ {{ formatTime(duration) }} s</i></span>
-      </div>
-      <div
-        ref="trackRef"
-        class="timeline-track"
-        :class="{ 'is-manual': isManual }"
-        role="slider"
-        tabindex="0"
-        aria-label="运动序列时间轴，方向键步进，Home 到起点，End 到终点"
-        aria-valuemin="0"
-        :aria-valuemax="duration"
-        :aria-valuenow="Number(currentTime.toFixed(2))"
-        :aria-valuetext="`${formatTime(currentTime)} 秒，共 ${formatTime(duration)} 秒`"
-        data-testid="timeline-track"
-        @pointerdown="onPointerDown"
-        @pointermove="onPointerMove"
-        @pointerup="onPointerEnd"
-        @pointercancel="onPointerEnd"
-        @keydown="onKeyDown"
+      <button
+        type="button"
+        class="panel-toggle timeline-panel-toggle"
+        :aria-expanded="expanded"
+        aria-controls="timeline-collapse"
+        :aria-label="toggleLabel"
+        :title="toggleLabel"
+        data-testid="timeline-panel-toggle"
+        @click="toggle"
       >
-        <div
-          v-for="segment in segments"
-          :key="segment.id"
-          class="timeline-segment"
-          :class="{ 'is-active': segment.isActive, 'is-done': segment.isDone }"
-          :style="{ flexGrow: segment.duration }"
-          :title="`${segment.number} · ${segment.title} · ${segment.kind}`"
-          :aria-label="`${segment.number} ${segment.title}`"
-        >
-          <span class="segment-fill" :style="{ width: `${segment.fillPct}%` }"></span>
-          <span class="segment-index">{{ segment.number }}</span>
-        </div>
-        <span class="playhead" :style="{ left: `${duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0}%` }"></span>
-      </div>
-      <div class="timeline-scale" aria-hidden="true">
-        <span>00.00</span>
-        <span>03.00</span>
-        <span>06.00</span>
-        <span>{{ formatTime(duration) }} s</span>
-      </div>
+        <svg class="panel-toggle-chevron" viewBox="0 0 12 8" aria-hidden="true">
+          <path d="M1 1.5 6 6.5l5-5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" />
+        </svg>
+      </button>
     </div>
 
-    <div class="dock-meta">
-      <div class="speed-control" role="group" aria-label="回放速率">
-        <span>速率</span>
-        <button
-          v-for="item in speeds"
-          :key="item"
-          type="button"
-          class="speed-button"
-          :aria-pressed="speed === item"
-          :aria-label="`${item} 倍速`"
-          :data-testid="`speed-${item}`"
-          @click="emit('update:speed', item)"
-        >
-          {{ item }}×
-        </button>
-      </div>
-      <div class="step-counter">
-        <span class="eyebrow">ACTIVE STEP</span>
-        <strong>{{ currentStepNumber }}<i>/{{ totalStepNumber }}</i></strong>
+    <div
+      id="timeline-collapse"
+      class="timeline-panel mobile-collapse"
+      :class="{ 'is-collapsed': isCollapsed }"
+      :inert="isCollapsed ? true : undefined"
+      :aria-hidden="isCollapsed ? 'true' : undefined"
+    >
+      <div class="mobile-collapse-inner">
+        <div class="timeline-detail-grid">
+          <div class="timeline-main">
+            <div class="timeline-meta">
+              <span class="timeline-label">{{ t('timeline.motionLabel', { count: steps.length, duration: duration.toFixed(2) }) }}</span>
+              <span class="time-readout" data-testid="timeline-time">{{ formatTime(currentTime) }} <i>/ {{ formatTime(duration) }} s</i></span>
+            </div>
+            <div
+              ref="trackRef"
+              class="timeline-track"
+              :class="{ 'is-manual': isManual }"
+              role="slider"
+              tabindex="0"
+              :aria-label="t('timeline.trackAria')"
+              aria-valuemin="0"
+              :aria-valuemax="duration"
+              :aria-valuenow="Number(currentTime.toFixed(2))"
+              :aria-valuetext="t('timeline.valueText', { current: formatTime(currentTime), duration: formatTime(duration) })"
+              data-testid="timeline-track"
+              @pointerdown="onPointerDown"
+              @pointermove="onPointerMove"
+              @pointerup="onPointerEnd"
+              @pointercancel="onPointerEnd"
+              @keydown="onKeyDown"
+            >
+              <div
+                v-for="segment in segments"
+                :key="segment.id"
+                class="timeline-segment"
+                :class="{ 'is-active': segment.isActive, 'is-done': segment.isDone }"
+                :style="{ flexGrow: segment.duration }"
+                :title="`${segment.number} · ${segment.title} · ${segment.kind}`"
+                :aria-label="`${segment.number} ${segment.title}`"
+              >
+                <span class="segment-fill" :style="{ width: `${segment.fillPct}%` }"></span>
+                <span class="segment-index">{{ segment.number }}</span>
+              </div>
+              <span class="playhead" :style="{ left: `${duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0}%` }"></span>
+            </div>
+            <div class="timeline-scale" aria-hidden="true">
+              <span v-for="(tick, index) in scaleTicks" :key="index">{{ tick }}</span>
+              <span>{{ formatTime(duration) }} s</span>
+            </div>
+          </div>
+
+          <div class="dock-meta">
+            <div class="speed-control" role="group" :aria-label="t('timeline.speedAria')">
+              <span>{{ t('timeline.speed') }}</span>
+              <button
+                v-for="item in speeds"
+                :key="item"
+                type="button"
+                class="speed-button"
+                :aria-pressed="speed === item"
+                :aria-label="t('timeline.speedButton', { speed: item })"
+                :data-testid="`speed-${item}`"
+                @click="emit('update:speed', item)"
+              >
+                {{ item }}×
+              </button>
+            </div>
+            <div class="step-counter">
+              <span class="eyebrow">ACTIVE STEP</span>
+              <strong>{{ currentStepNumber }}<i>/{{ totalStepNumber }}</i></strong>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   </footer>
@@ -242,7 +277,7 @@ function onKeyDown(event: KeyboardEvent): void {
 <style scoped>
 .timeline-dock {
   display: grid;
-  grid-template-columns: 366px minmax(0, 1fr) 190px;
+  grid-template-columns: 366px minmax(0, 1fr);
   align-items: stretch;
   gap: 18px;
   height: 124px;
@@ -250,6 +285,22 @@ function onKeyDown(event: KeyboardEvent): void {
   background: var(--dock-bg);
   color: var(--dock-fg);
   border-top: 1px solid var(--color-border-subtle);
+}
+
+.timeline-panel {
+  min-width: 0;
+}
+
+.timeline-panel > .mobile-collapse-inner {
+  height: 100%;
+}
+
+.timeline-detail-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 190px;
+  align-items: stretch;
+  gap: 18px;
+  height: 100%;
 }
 
 .transport-block {
@@ -279,16 +330,31 @@ function onKeyDown(event: KeyboardEvent): void {
   background: var(--color-accent);
   color: var(--color-on-accent);
   cursor: pointer;
-  transition: background 140ms ease, border-color 140ms ease, transform 100ms ease;
+  transition:
+    background-color var(--motion-fast) ease,
+    border-color var(--motion-fast) ease,
+    transform var(--motion-base) var(--ease-spring),
+    box-shadow var(--motion-base) ease;
 }
 
 .play-button:hover {
   background: var(--color-accent-hover);
   border-color: var(--color-accent-hover);
+  box-shadow: 0 5px 14px color-mix(in srgb, var(--color-accent) 26%, transparent);
+  transform: translateY(-2px) scale(1.03);
+}
+
+.play-button:hover .ui-icon {
+  transform: scale(1.08);
+}
+
+.play-button .ui-icon,
+.reset-button .ui-icon {
+  transition: transform var(--motion-base) var(--ease-spring);
 }
 
 .play-button:active {
-  transform: translateY(1px);
+  transform: translateY(0) scale(0.95);
   background: var(--color-accent-active);
 }
 
@@ -310,16 +376,30 @@ function onKeyDown(event: KeyboardEvent): void {
   background: transparent;
   color: var(--color-text-secondary);
   cursor: pointer;
-  transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+  transition:
+    color var(--motion-fast) ease,
+    border-color var(--motion-fast) ease,
+    background-color var(--motion-fast) ease,
+    transform var(--motion-base) var(--ease-spring);
 }
 
 .reset-button:hover {
   color: var(--color-accent);
   border-color: var(--color-accent-border);
   background: var(--color-accent-subtle);
+  transform: translateY(-1px);
+}
+
+.reset-button:hover .ui-icon {
+  transform: rotate(-32deg);
+}
+
+.reset-button:active {
+  transform: scale(0.93);
 }
 
 .now-copy {
+  flex: 1 1 auto;
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -349,7 +429,9 @@ function onKeyDown(event: KeyboardEvent): void {
 
 .now-meta b {
   color: var(--color-text-secondary);
+  font-family: var(--font-numeric);
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 
 .kind-chip {
@@ -389,7 +471,7 @@ function onKeyDown(event: KeyboardEvent): void {
 .time-readout {
   flex: none;
   color: var(--color-text-primary);
-  font-family: var(--font-mono);
+  font-family: var(--font-numeric);
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.01em;
@@ -426,11 +508,15 @@ function onKeyDown(event: KeyboardEvent): void {
   overflow: hidden;
   border: 1px solid var(--color-border-subtle);
   background: var(--color-surface-sunken);
-  transition: border-color 140ms ease, background 140ms ease;
+  transition:
+    border-color var(--motion-fast) ease,
+    background-color var(--motion-fast) ease,
+    opacity var(--motion-fast) ease;
 }
 
 .timeline-segment:hover {
   border-color: var(--color-border-default);
+  opacity: 0.9;
 }
 
 .timeline-track.is-manual .timeline-segment {
@@ -479,7 +565,7 @@ function onKeyDown(event: KeyboardEvent): void {
   position: relative;
   z-index: 1;
   color: var(--color-text-tertiary);
-  font-family: var(--font-mono);
+  font-family: var(--font-numeric);
   font-size: 9.5px;
   line-height: 1;
   letter-spacing: 0.02em;
@@ -517,7 +603,7 @@ function onKeyDown(event: KeyboardEvent): void {
   display: flex;
   justify-content: space-between;
   color: var(--color-text-tertiary);
-  font-family: var(--font-mono);
+  font-family: var(--font-numeric);
   font-size: 8px;
   line-height: 1;
   letter-spacing: 0.03em;
@@ -554,15 +640,24 @@ function onKeyDown(event: KeyboardEvent): void {
   border-radius: 1px;
   background: transparent;
   color: var(--color-text-tertiary);
-  font-family: var(--font-mono);
+  font-family: var(--font-numeric);
   font-size: 9.5px;
   cursor: pointer;
-  transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+  transition:
+    color var(--motion-fast) ease,
+    border-color var(--motion-fast) ease,
+    background-color var(--motion-fast) ease,
+    transform var(--motion-base) var(--ease-spring);
 }
 
 .speed-button:hover {
   color: var(--color-text-primary);
   border-color: var(--color-border-default);
+  transform: translateY(-1px);
+}
+
+.speed-button:active {
+  transform: scale(0.95);
 }
 
 .speed-button[aria-pressed='true'] {
@@ -581,7 +676,7 @@ function onKeyDown(event: KeyboardEvent): void {
 
 .step-counter strong {
   color: var(--color-text-primary);
-  font-family: var(--font-mono);
+  font-family: var(--font-numeric);
   font-size: 13px;
   line-height: 1;
   font-weight: 550;
@@ -597,10 +692,15 @@ function onKeyDown(event: KeyboardEvent): void {
 
 @media (max-width: 1280px) {
   .timeline-dock {
-    grid-template-columns: 324px minmax(0, 1fr) 170px;
+    grid-template-columns: 324px minmax(0, 1fr);
     gap: 14px;
     padding-left: 14px;
     padding-right: 14px;
+  }
+
+  .timeline-detail-grid {
+    grid-template-columns: minmax(0, 1fr) 170px;
+    gap: 14px;
   }
 
   .now-meta {
@@ -610,11 +710,109 @@ function onKeyDown(event: KeyboardEvent): void {
 
 @media (max-width: 1060px) {
   .timeline-dock {
-    grid-template-columns: 300px minmax(0, 1fr) 160px;
+    grid-template-columns: 300px minmax(0, 1fr);
+  }
+
+  .timeline-detail-grid {
+    grid-template-columns: minmax(0, 1fr) 160px;
   }
 
   .now-meta > span:last-child {
     display: none;
+  }
+}
+
+@media (max-width: 1024px) {
+  .timeline-dock {
+    order: 2;
+    flex: none;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 11px;
+    height: auto;
+    padding: 12px 14px 13px;
+  }
+
+  .timeline-detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 11px;
+    height: auto;
+  }
+
+  .transport-block {
+    gap: 12px;
+    padding-right: 0;
+    padding-bottom: 10px;
+    border-right: 0;
+    border-bottom: 1px solid var(--color-border-subtle);
+    transition:
+      padding-bottom var(--motion-base) var(--ease-out),
+      border-color var(--motion-fast) ease;
+  }
+
+  .timeline-dock.is-mobile-collapsed .transport-block {
+    padding-bottom: 0;
+    border-bottom-color: transparent;
+  }
+
+  .timeline-dock.is-mobile-collapsed .now-meta {
+    display: none;
+  }
+
+  .play-button {
+    width: 46px;
+    height: 46px;
+  }
+
+  .reset-button {
+    width: 36px;
+    height: 36px;
+  }
+
+  .timeline-main {
+    gap: 8px;
+  }
+
+  .timeline-track {
+    height: 38px;
+  }
+
+  .dock-meta {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 18px;
+    padding-top: 10px;
+    padding-left: 0;
+    border-top: 1px solid var(--color-border-subtle);
+    border-left: 0;
+  }
+
+  .speed-control {
+    flex: 1 1 200px;
+  }
+
+  .speed-button {
+    height: 32px;
+  }
+
+  .step-counter {
+    flex: 0 1 auto;
+    gap: 10px;
+    padding-top: 0;
+    border-top: 0;
+  }
+}
+
+@media (max-width: 480px) {
+  .now-meta {
+    flex-wrap: wrap;
+    white-space: normal;
+    row-gap: 3px;
+  }
+
+  .now-title {
+    white-space: normal;
   }
 }
 </style>

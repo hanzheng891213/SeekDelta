@@ -13,10 +13,12 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:browser": "node scripts/browser-walkthrough.mjs",
+    "bench:compute": "tsx scripts/benchmark-compute.ts",
     "notices": "node scripts/generate-third-party-notices.mjs",
     "verify": "npm run test && npm run build"
   },
   "dependencies": {
+    "cannon-es": "0.20.0",
     "three": "^0.187.0",
     "vue": "^3.5.47"
   },
@@ -24,6 +26,7 @@
     "@types/node": "^26.6.12",
     "@types/three": "^0.187.0",
     "@vitejs/plugin-vue": "^6.1.2",
+    "code-inspector-plugin": "^2.0.9",
     "playwright-core": "^1.66.1",
     "tsx": "^4.23.16",
     "typescript": "^6.0.3",

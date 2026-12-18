@@ -1,6 +1,5 @@
 import {
   CanvasTexture,
-  Color,
   LinearFilter,
   LineBasicMaterial,
   MeshBasicMaterial,
@@ -128,7 +127,7 @@ export function createLabelSprite(materials: SceneMaterials, text: string, optio
   const role = options.role ?? 'label'
   const showPanel = options.panel ?? true
 
-  materials.onRefresh((palette) => {
+  const unsubscribe = materials.onRefresh((palette) => {
     const textColor = palette[role]
     context.clearRect(0, 0, canvas.width, canvas.height)
     if (showPanel) {
@@ -159,6 +158,7 @@ export function createLabelSprite(materials: SceneMaterials, text: string, optio
     context.fillText(text, x, canvas.height / 2 + 2)
     texture.needsUpdate = true
   })
+  sprite.userData.disposeRefresh = unsubscribe
 
   return sprite
 }
@@ -214,9 +214,7 @@ export function createBeltTexture(materials: SceneMaterials): CanvasTexture {
   materials.onRefresh((palette) => {
     context.fillStyle = palette.belt
     context.fillRect(0, 0, canvas.width, canvas.height)
-    const ribColor = new Color(palette.beltRib)
-    ribColor.lerp(new Color(palette.belt), 0.32)
-    context.fillStyle = `#${ribColor.getHexString()}`
+    context.fillStyle = palette.beltRib
     context.fillRect(0, 0, 7, canvas.height)
     context.fillRect(64, 0, 4, canvas.height)
     context.globalAlpha = 0.25

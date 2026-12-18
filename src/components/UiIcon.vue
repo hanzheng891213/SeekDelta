@@ -1,7 +1,24 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
-type IconName = 'play' | 'pause' | 'reset' | 'eye' | 'eyeOff' | 'moon' | 'sun' | 'target' | 'route' | 'axes' | 'check' | 'warn' | 'info'
+type IconName =
+  | 'play'
+  | 'pause'
+  | 'reset'
+  | 'eye'
+  | 'eyeOff'
+  | 'moon'
+  | 'sun'
+  | 'target'
+  | 'route'
+  | 'axes'
+  | 'check'
+  | 'warn'
+  | 'info'
+  | 'plus'
+  | 'trash'
+  | 'rotateLeft'
+  | 'rotateRight'
 
 const props = withDefaults(defineProps<{ name: IconName; size?: number }>(), { size: 16 })
 
@@ -19,6 +36,10 @@ const ICONS: Record<IconName, { path: string; filled?: boolean }> = {
   check: { path: 'M4.5 12.5 9 17l10.5-11' },
   warn: { path: 'M12 3.5 22 20H2L12 3.5Z M12 9v5 M12 17h.01' },
   info: { path: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z M12 10.5V17 M12 7.2h.01' },
+  plus: { path: 'M12 5v14M5 12h14' },
+  trash: { path: 'M4.5 7h15 M9.2 7V4.5h5.6V7 M6.7 7l.8 12.2h9l.8-12.2 M10 10.5v5.5 M14 10.5v5.5' },
+  rotateLeft: { path: 'M5 10a7.5 7.5 0 1 1 1.4 6.8 M5 5v5h5 M12 8.5l-3 3.5 3 3.5 M9 12h7' },
+  rotateRight: { path: 'M19 10a7.5 7.5 0 1 0-1.4 6.8 M19 5v5h-5 M12 8.5l3 3.5-3 3.5 M15 12H8' },
 }
 
 const icon = computed(() => ICONS[props.name])

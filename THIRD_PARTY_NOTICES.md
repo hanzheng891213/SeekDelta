@@ -3,7 +3,7 @@
 > 项目：**SeekDelta**（机械臂运动方案变更影响分析与回归验证系统）  
 > 项目自身许可证：**Apache-2.0**，见 [LICENSE](LICENSE)。  
 > 生成日期：2026-12-18（Asia/Shanghai）  
-> 范围：`npm ls --omit=dev --all --parseable` 报告的生产依赖闭包，共 25 个第三方包（含传递依赖）。
+> 范围：`npm ls --omit=dev --all --parseable` 报告的生产依赖闭包，共 26 个第三方包（含传递依赖）。
 
 本文件记录项目安装的生产依赖及其随包许可证原文。每个第三方包仍适用其自身许可证；
 项目的 Apache-2.0 许可证不改变这些条款。`devDependencies` 仅用于开发、测试与构建，不在下表内。
@@ -27,6 +27,7 @@
 | `@vue/runtime-dom` | 3.5.47 | MIT |
 | `@vue/server-renderer` | 3.5.47 | MIT |
 | `@vue/shared` | 3.5.47 | MIT |
+| `cannon-es` | 0.20.0 | MIT |
 | `csstype` | 3.2.4 | MIT |
 | `entities` | 7.0.1 | BSD-2-Clause |
 | `estree-walker` | 2.0.2 | MIT |
@@ -430,6 +431,35 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+````
+
+### cannon-es 0.20.0 — MIT
+
+来源：<https://github.com/pmndrs/cannon-es>
+
+````text
+/*
+ * Copyright (c) 2015 cannon.js Authors
+ *
+ * Permission is hereby granted, free of charge, to any person
+ * obtaining a copy of this software and associated documentation
+ * files (the "Software"), to deal in the Software without
+ * restriction, including without limitation the rights to use, copy,
+ * modify, merge, publish, distribute, sublicense, and/or sell copies
+ * of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be
+ * included in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ * NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+ * LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+ * OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+ * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
 ````
 
 ### csstype 3.2.4 — MIT

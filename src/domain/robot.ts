@@ -27,6 +27,29 @@ export interface RobotDefinition {
   toolOffset: Vec3
   /** 第二关节中心到 TCP 的最大伸直长度（m），用于明显超界预判。 */
   reachRadius: number
+  /** 平行夹爪的几何配置；渲染、抓取开度与碰撞包络共用同一组参数。 */
+  gripper: GripperDefinition
+}
+
+export interface GripperDefinition {
+  /** 夹爪完全闭合时两指安装中心到工具轴线的半间距（m）。 */
+  closedHalfSpan: number
+  /** 从闭合到全开，单指沿工具局部 Z 轴的行程（m）。 */
+  openTravel: number
+  /** 指垫内表面相对指座中心的偏移量（m）。 */
+  padInnerOffset: number
+  /** 指块沿局部 Z 轴的半宽，用于外包络碰撞体积（m）。 */
+  fingerOuterHalfWidth: number
+  /** 闭合时的最小可夹持宽度（m）。 */
+  minGraspWidth: number
+  /** 全开时的最大可夹持宽度（m）。 */
+  maxGraspWidth: number
+  /** 夹爪包络相对 TCP 的中心沿工具轴偏移（m，负值指向法兰）。 */
+  envelopeCenterX: number
+  /** 夹爪包络沿工具轴的半长（m）。 */
+  envelopeHalfLength: number
+  /** 夹爪包络沿局部 Y 轴的半高（m）。 */
+  envelopeHalfHeight: number
 }
 
 const AXIS_X: Vec3 = [1, 0, 0]
@@ -100,6 +123,17 @@ export const AXIS_6R: RobotDefinition = {
   ],
   toolOffset: [0.115, 0, 0],
   reachRadius: 0,
+  gripper: {
+    closedHalfSpan: 0.018,
+    openTravel: 0.046,
+    padInnerOffset: 0.0145,
+    fingerOuterHalfWidth: 0.018,
+    minGraspWidth: 0.007,
+    maxGraspWidth: 0.099,
+    envelopeCenterX: -0.045,
+    envelopeHalfLength: 0.05,
+    envelopeHalfHeight: 0.048,
+  },
 }
 
 // 从关节 2 起累加：肩 → 肘 → 腕 → 法兰 → TCP。
@@ -107,6 +141,25 @@ const chainLengthFromShoulder = AXIS_6R.joints
   .slice(2)
   .reduce((sum, joint) => sum + vec3Length(joint.offset), 0)
 AXIS_6R.reachRadius = chainLengthFromShoulder + vec3Length(AXIS_6R.toolOffset)
+
+/** 给定开度 a∈[0,1] 时两指内表面的开口宽度（m）。 */
+export function gripperOpening(robot: RobotDefinition, aperture: number): number {
+  const a = Math.min(1, Math.max(0, aperture))
+  return 2 * (robot.gripper.closedHalfSpan + a * robot.gripper.openTravel - robot.gripper.padInnerOffset)
+}
+
+/** 夹持指定宽度工件需要的开度；超出夹爪活动范围时返回 null。 */
+export function gripperApertureForWidth(robot: RobotDefinition, width: number): number | null {
+  const g = robot.gripper
+  if (width < g.minGraspWidth - 1e-9 || width > g.maxGraspWidth + 1e-9) return null
+  return Math.min(1, Math.max(0, (width / 2 - g.closedHalfSpan + g.padInnerOffset) / g.openTravel))
+}
+
+/** 当前开度下夹爪最外侧在工具局部 Z 轴上的半跨度（m）。 */
+export function gripperOuterHalfSpan(robot: RobotDefinition, aperture: number): number {
+  const a = Math.min(1, Math.max(0, aperture))
+  return robot.gripper.closedHalfSpan + a * robot.gripper.openTravel + robot.gripper.fingerOuterHalfWidth
+}
 
 export const JOINT_COUNT = 6 as const
 
