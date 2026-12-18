@@ -1,0 +1,163 @@
+/* ==========================================================================
+   theme-paper.css · 浅色 · 实验纸 / PAPER
+   ==========================================================================
+   定位与气质
+   暖纸、墨黑与深绿：暖纸白和墨色承担大部分面积，中央保留一个墨黑三维舞台，
+   让纸白机械臂在暗底上发亮。深绿是主强调；酸性黄是荧光笔式高亮。
+
+   用色原则
+   · 纸白、深纸与墨黑舞台占主体（约九成）；深绿与状态色只落在交互点和标签上。
+   · 荧光黄（--color-highlight）只作填充、标签底色、标记或文本选区，必须配墨字；
+     不用荧光黄写正文，也不用它铺大面积底色。
+   · 深绿强调填充配纸白字；在纸面或深色舞台上不凭浅绿做小号文字。
+   · 中央舞台虽在浅色主题中仍是墨黑（--stage-bg #11110E），舞台内文字用
+     --stage-fg / --color-text-inverse；不要误把常规纸面文字色放上舞台。
+   · 成功、警告、危险、信息四种状态色只表达语义，不得用强调绿替代。
+
+   使用契约
+   · 与 theme-blueprint.css 成对加载；<html data-theme="paper"> 启用本套浅色主题。
+   · 两份主题导出完全相同的 token 名称，只能整组切换，不要跨主题借值。
+   · 本文件只负责颜色，不包含字体、间距、圆角、布局、动效等非颜色属性。
+   · --color-* 是通用语义 token；末尾沿用原型 base.css 的组件公开色名。
+     组件色由语义层与少量深色舞台专属色构成，不另维护一套独立色值。
+   · 关键对比度（WCAG 2.2，相对主纸面 #F4F1E7）：
+     主文字 16.74:1 · 次文字 8.79:1 · 三级文字 5.91:1
+     主强调色 5.25:1 · on-accent 5.58:1
+   ========================================================================== */
+
+html[data-theme="paper"] {
+  color-scheme: light;
+
+  /* 01 · 表面 ------------------------------------------------------------- */
+  --color-canvas: #E7E2D8;             /* 应用外的暖灰纸画布 */
+  --color-surface: #F4F1E7;            /* 常规纸面：顶栏、资源库、属性、底栏 */
+  --color-surface-raised: #FCFAF3;     /* 浮层、菜单、抬起的纸卡 */
+  --color-surface-sunken: #EAE6DB;     /* 内嵌区、输入槽、场景树底 */
+  --color-surface-hover: #EEE9DD;      /* 悬停底色 */
+  --color-surface-active: #E7E2D6;     /* 按下 / 当前项底色 */
+  --color-overlay: rgba(17, 17, 14, 0.56); /* 模态遮罩（alpha 属于颜色值） */
+
+  /* 02 · 文字 ------------------------------------------------------------- */
+  --color-text-primary: #11110E;       /* 墨色：标题、正文、数值 */
+  --color-text-secondary: #44433C;     /* 次级说明、次级数值 */
+  --color-text-tertiary: #5F5C53;      /* 辅助标签、图标、弱提示（仍 >= 4.5:1） */
+  --color-text-disabled: #9A9589;      /* 仅禁用态，禁止用于正文 */
+  --color-text-inverse: #F4F1E7;       /* 墨黑舞台或反相块上的纸白文字 */
+
+  /* 03 · 边线 ------------------------------------------------------------- */
+  --color-border-subtle: #D6D0C3;      /* 装饰性分隔线、纸纹细线；不作控件边界 */
+  --color-border-default: #7A756A;     /* 常规组件边界，在各纸面上 >= 3:1 */
+  --color-border-strong: #514E46;      /* 强调边框、密集信息区的重墨结构线 */
+
+  /* 04 · 主强调、高亮与选态 ----------------------------------------------- */
+  --color-accent: #2F6F59;             /* 深绿主强调：主操作填充、可读的强调文字 */
+  --color-accent-hover: #26604D;       /* 悬停时的强调填充 */
+  --color-accent-active: #1E5241;      /* 按下时的强调填充 */
+  --color-accent-subtle: #DDE9DF;      /* 选中行、当前项、强调色浅底 */
+  --color-accent-border: #4E806D;      /* 强调描边、选中轮廓 */
+  --color-on-accent: #FBF8EC;          /* 深绿强调底上的纸白文字与图标 */
+  --color-focus-ring: #2F6F59;         /* 键盘焦点环，必须可见且不靠颜色单独传意 */
+  --color-highlight: #E6FF3A;          /* 荧光黄：只作填充、标记、标签底，不写正文 */
+  --color-on-highlight: #171712;       /* 荧光黄底上的墨色文字与图标 */
+  --color-selection-bg: #E6FF3A;       /* 文本选区底色 */
+  --color-selection-fg: #171712;       /* 文本选区文字 */
+
+  /* 05 · 语义状态 --------------------------------------------------------- */
+  /* 成功：完成、通过、有效结果 */
+  --color-success: #1D6647;            /* 纸面上的成功文字/图标 */
+  --color-success-surface: #E1EBDF;    /* 成功提示条的浅底 */
+  --color-success-border: #548B72;     /* 成功提示条边界 */
+  --color-success-solid: #1D6647;      /* 成功实心填充 */
+  --color-on-success: #F7F4E9;         /* 成功实心填充上的纸白文字/图标 */
+
+  /* 警告：限位附近、需要确认但未失败 */
+  --color-warning: #7A4B00;
+  --color-warning-surface: #F3E8C8;
+  --color-warning-border: #967322;
+  --color-warning-solid: #8A5600;
+  --color-on-warning: #FFF7E6;
+
+  /* 危险：碰撞、超限、失败、不可达 */
+  --color-danger: #A1251D;
+  --color-danger-surface: #F5DDD9;
+  --color-danger-border: #B66A62;
+  --color-danger-solid: #A1251D;
+  --color-on-danger: #FFF7F0;
+
+  /* 信息：中性说明、可复现的提示 */
+  --color-info: #1A567A;
+  --color-info-surface: #DDEAF2;
+  --color-info-border: #4F819E;
+  --color-info-solid: #1A567A;
+  --color-on-info: #F8FAFF;
+
+  /* 06 · 工作站公开色（沿用 test/css/base.css 的变量接口） ------------------ */
+  --canvas: var(--color-canvas);
+  --shell-fg: var(--color-text-primary);
+  --shell-muted: var(--color-text-tertiary);
+  --shell-line: var(--color-border-subtle);
+  --shell-hover: var(--color-surface-hover);
+  --shell-active-bg: var(--color-text-primary);  /* 墨色底 */
+  --shell-active-fg: var(--color-text-inverse);  /* 纸白字 */
+  --site-accent: var(--color-accent);
+  --site-accent-ink: var(--color-on-accent);
+
+  /* 顶栏：纸面控制带 */
+  --topbar-bg: var(--color-surface);
+  --topbar-fg: var(--color-text-primary);
+  --topbar-accent: var(--color-accent);
+  --topbar-on-accent: var(--color-on-accent);
+
+  /* 资源库 */
+  --resources-bg: var(--color-surface);
+  --resources-fg: var(--color-text-primary);
+  --resources-accent: var(--color-accent);
+  --resources-on-accent: var(--color-on-accent);
+
+  /* 场景树：略深的暖纸，让层级与纸面分开 */
+  --tree-bg: var(--color-surface-sunken);
+  --tree-fg: var(--color-text-primary);
+  --tree-accent: var(--color-accent);
+  --tree-on-accent: var(--color-on-accent);
+
+  /* 三维工作站：墨黑舞台 + 纸白机械臂；舞台强调色比纸面强调绿提亮 */
+  --stage-bg: #11110E;
+  --stage-fg: var(--color-text-inverse);
+  --stage-accent: #67B397;             /* 暗底上的可用绿；在 stage-bg 上为 7.63:1 */
+  --stage-on-accent: #0A140F;          /* 暗绿底上的墨字 */
+  --stage-robot: #ECE8DD;              /* 机械臂主体：纸白色，不承担状态语义 */
+
+  /* 属性面板 */
+  --inspector-bg: var(--color-surface);
+  --inspector-fg: var(--color-text-primary);
+  --inspector-accent: var(--color-accent);
+  --inspector-on-accent: var(--color-on-accent);
+
+  /* 底部工作区 */
+  --dock-bg: var(--color-surface);
+  --dock-fg: var(--color-text-primary);
+  --dock-accent: var(--color-accent);
+  --dock-on-accent: var(--color-on-accent);
+
+  /* 运动信号序列：纸质界面只保留一种暗底信号的色相，四段同色；
+     节奏与阶段由线型、线宽和位置表达，不在这里虚增色相。 */
+  --cue-1: #67B397;
+  --cue-2: #67B397;
+  --cue-3: #67B397;
+  --cue-4: #67B397;
+}
+
+/* 主题切换器的缩略色块（原型 .theme-choice）。
+   此处故意不写 html[data-theme] 前缀：三色描述 paper 方案本身，
+   即使当前启用的是另一套主题，这个预览块也应显示本方案的纸面、墨色与强调绿。 */
+.theme-choice[data-theme-choice="paper"] {
+  --chip-1: #F4F1E7;
+  --chip-2: #11110E;
+  --chip-3: #2F6F59;
+}
+
+/* 纸面主题内唯一允许的深色范围：三维舞台及其原生控件跟随暗色配色。
+   这里只声明 color-scheme（颜色相关属性），不改变舞台尺寸、布局或纹理。 */
+html[data-theme="paper"] .stage {
+  color-scheme: dark;
+}

@@ -1,0 +1,155 @@
+/* ==========================================================================
+   theme-blueprint.css · 深色 · 蓝图 / BLUEPRINT
+   ==========================================================================
+   定位与气质
+   冷墨蓝的制图台：近黑的深蓝表面、冰白的工程文字、冷青色的制图信号。
+   大面积交给深色表面；青色只用于主要操作、选中态、焦点、运动信号与数据高亮。
+   冰白承担文字、数值与细线；语义状态色只表达状态，不用于装饰。
+
+   用色原则
+   · 深墨蓝与石墨蓝表面是主体（约八九成），亮青与冰白只作点睛，不铺大块亮底。
+   · 同一屏幕先读冰白文字，再看到青色交互点；青色不承担正文段落。
+   · 成功、警告、危险、信息四种状态色互不借用；不得用强调青替代状态色。
+   · 亮青高亮（--color-highlight）只落在小面积标记、选中段或数据条上。
+
+   使用契约
+   · 与 theme-paper.css 成对加载；<html data-theme="blueprint"> 启用本套深色主题。
+   · 两份主题导出完全相同的 token 名称，只能整组切换，不要跨主题借值。
+   · 本文件只负责颜色，不包含字体、间距、圆角、布局、动效等非颜色属性。
+   · --color-* 是通用语义 token；末尾沿用原型 base.css 的组件公开色名。
+     组件色由语义层与少量舞台专属色构成，不另维护一套独立色值。
+   · 关键对比度（WCAG 2.2，相对常规表面 #070D16）：
+     主文字 17.58:1 · 次文字 10.20:1 · 三级文字 6.78:1
+     主强调色 11.27:1 · on-accent 10.67:1
+   ========================================================================== */
+
+html[data-theme="blueprint"] {
+  color-scheme: dark;
+
+  /* 01 · 表面 ------------------------------------------------------------- */
+  --color-canvas: #000000;             /* 应用外的画布底色 */
+  --color-surface: #000000;            /* 常规面板：顶栏、资源库、属性、底栏 */
+  --color-surface-raised: #0D1A28;     /* 浮层、菜单、抬起的卡片 */
+  --color-surface-sunken: #000000;     /* 内嵌区、输入槽、场景树底 */
+  --color-surface-hover: #0C1E2F;      /* 悬停底色 */
+  --color-surface-active: #123148;     /* 按下 / 当前项底色 */
+  --color-overlay: rgba(1, 4, 8, 0.72);/* 模态遮罩（alpha 属于颜色值） */
+
+  /* 02 · 文字 ------------------------------------------------------------- */
+  --color-text-primary: #ECF4FF;       /* 标题、正文、数值 */
+  --color-text-secondary: #A9BED3;     /* 次级说明、次级数值 */
+  --color-text-tertiary: #829BB5;      /* 辅助标签、图标、弱提示（仍 >= 4.5:1） */
+  --color-text-disabled: #52687D;      /* 仅禁用态，禁止用于正文 */
+  --color-text-inverse: #06101A;       /* 亮底或反相块上的深色文字 */
+
+  /* 03 · 边线 ------------------------------------------------------------- */
+  --color-border-subtle: #15283A;      /* 装饰性分隔线、网格；不作控件边界 */
+  --color-border-default: #50809D;     /* 常规组件边界，在各表面上 >= 3:1 */
+  --color-border-strong: #7EAACA;      /* 强调边框、密集信息区的结构线 */
+
+  /* 04 · 主强调、高亮与选态 ----------------------------------------------- */
+  --color-accent: #a2e6d5;             /* 主操作填充、活动标记、可读的强调文字 */
+  --color-accent-hover: #a9ffe9;       /* 悬停时的强调填充 */
+  --color-accent-active: #69cab2;      /* 按下时的强调填充 */
+  --color-accent-subtle: #0C2B35;      /* 选中行、当前项、强调色浅底 */
+  --color-accent-border: #338594;      /* 强调描边、选中轮廓 */
+  --color-on-accent: #04161E;          /* 强调底上的文字与图标 */
+  --color-focus-ring: #a2e6d5;         /* 键盘焦点环，必须可见且不靠颜色单独传意 */
+  --color-highlight: #84ffe0;          /* 数据/标记高亮：小面积填充、粗线或刻度 */
+  --color-on-highlight: #04161E;       /* 高亮底上的文字与图标 */
+  --color-selection-bg: #84ffe0;       /* 文本选区底色 */
+  --color-selection-fg: #04161E;       /* 文本选区文字 */
+
+  /* 05 · 语义状态 --------------------------------------------------------- */
+  /* 成功：完成、通过、有效结果 */
+  --color-success: #6FE3B0;            /* 常规表面上的成功文字/图标 */
+  --color-success-surface: #0B2A21;    /* 成功提示条的浅底 */
+  --color-success-border: #31866E;     /* 成功提示条边界 */
+  --color-success-solid: #2DCB8B;      /* 成功实心填充 */
+  --color-on-success: #03170F;         /* 成功实心填充上的文字/图标 */
+
+  /* 警告：限位附近、需要确认但未失败 */
+  --color-warning: #F4C967;
+  --color-warning-surface: #2B2110;
+  --color-warning-border: #96742E;
+  --color-warning-solid: #E7B84A;
+  --color-on-warning: #211600;
+
+  /* 危险：碰撞、超限、失败、不可达 */
+  --color-danger: #FF8E86;
+  --color-danger-surface: #2C1316;
+  --color-danger-border: #C05B63;
+  --color-danger-solid: #E9605A;
+  --color-on-danger: #200605;
+
+  /* 信息：中性说明、可复现的提示 */
+  --color-info: #7BCBFF;
+  --color-info-surface: #0C2434;
+  --color-info-border: #3881A3;
+  --color-info-solid: #44AEEA;
+  --color-on-info: #041521;
+
+  /* 06 · 工作站公开色（沿用 test/css/base.css 的变量接口） ------------------ */
+  --canvas: var(--color-canvas);
+  --shell-fg: var(--color-text-primary);
+  --shell-muted: var(--color-text-tertiary);
+  --shell-line: var(--color-border-subtle);
+  --shell-hover: var(--color-surface-hover);
+  --shell-active-bg: var(--color-surface-active);
+  --shell-active-fg: var(--color-accent);
+  --site-accent: var(--color-accent);
+  --site-accent-ink: var(--color-on-accent);
+
+  /* 顶栏：薄而静的深蓝控制带 */
+  --topbar-bg: var(--color-surface);
+  --topbar-fg: var(--color-text-primary);
+  --topbar-accent: var(--color-accent);
+  --topbar-on-accent: var(--color-on-accent);
+
+  /* 资源库 */
+  --resources-bg: var(--color-surface);
+  --resources-fg: var(--color-text-primary);
+  --resources-accent: var(--color-accent);
+  --resources-on-accent: var(--color-on-accent);
+
+  /* 场景树：略下沉的墨色，让层级与舞台分开 */
+  --tree-bg: var(--color-surface-sunken);
+  --tree-fg: var(--color-text-primary);
+  --tree-accent: var(--color-accent);
+  --tree-on-accent: var(--color-on-accent);
+
+  /* 三维工作站：制图台；唯一大面积青黑面 */
+  --stage-bg: #06171B;
+  --stage-fg: var(--color-text-primary);
+  --stage-accent: var(--color-accent);
+  --stage-on-accent: var(--color-on-accent);
+  --stage-robot: #D8E7F8;              /* 机械臂主体：冰钢色，不承担状态语义 */
+
+  /* 属性面板 */
+  --inspector-bg: var(--color-surface);
+  --inspector-fg: var(--color-text-primary);
+  --inspector-accent: var(--color-accent);
+  --inspector-on-accent: var(--color-on-accent);
+
+  /* 底部工作区 */
+  --dock-bg: var(--color-surface);
+  --dock-fg: var(--color-text-primary);
+  --dock-accent: var(--color-accent);
+  --dock-on-accent: var(--color-on-accent);
+
+  /* 运动信号序列：1 → 4 是冷青信号由暗到亮的递进，不是四种状态色。
+     只用于运动包络、时间轴、速度条与同类连续量，保持冷青同一色相家族。 */
+  --cue-1: #3CAECA;
+  --cue-2: #63D0E4;
+  --cue-3: #4CF3FF;
+  --cue-4: #4CFFF0;
+}
+
+/* 主题切换器的缩略色块（原型 .theme-choice）。
+   此处故意不写 html[data-theme] 前缀：三色描述 blueprint 方案本身，
+   即使当前启用的是另一套主题，这个预览块也应显示本方案的纸面、强调与文字色。 */
+.theme-choice[data-theme-choice="blueprint"] {
+  --chip-1: #070D16;
+  --chip-2: #55D6E6;
+  --chip-3: #ECF4FF;
+}

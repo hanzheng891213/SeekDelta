@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+*.log
+.DS_Store
+.vite/
+test-results/
+playwright-report/
+
+# Local collaboration and planning material (not published)
+AGENTS.md
+docs/

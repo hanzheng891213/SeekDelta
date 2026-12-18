@@ -1,0 +1,50 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+
+type IconName = 'play' | 'pause' | 'reset' | 'eye' | 'eyeOff' | 'moon' | 'sun' | 'target' | 'route' | 'axes' | 'check' | 'warn' | 'info'
+
+const props = withDefaults(defineProps<{ name: IconName; size?: number }>(), { size: 16 })
+
+const ICONS: Record<IconName, { path: string; filled?: boolean }> = {
+  play: { path: 'M8 5.3 19 12 8 18.7Z', filled: true },
+  pause: { path: 'M7 5h3.4v14H7zM13.6 5H17v14h-3.4z', filled: true },
+  reset: { path: 'M4 10a8 8 0 1 1 2.1 6.4M4 5v5h5' },
+  eye: { path: 'M2.5 12s3.6-6.5 9.5-6.5S21.5 12 21.5 12s-3.6 6.5-9.5 6.5S2.5 12 2.5 12Z M12 9.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6Z' },
+  eyeOff: { path: 'M4 4l16 16 M9.6 6.1A9.7 9.7 0 0 1 12 5.5c5.9 0 9.5 6.5 9.5 6.5a17 17 0 0 1-2.4 3.4 M6.2 7.5A17 17 0 0 0 2.5 12s3.6 6.5 9.5 6.5c1.2 0 2.3-.2 3.3-.6 M10.1 10.1a2.8 2.8 0 0 0 3.8 3.8' },
+  moon: { path: 'M20.5 14.3A8.6 8.6 0 0 1 9.7 3.5 8.6 8.6 0 1 0 20.5 14.3Z' },
+  sun: { path: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z M12 2v2.5M12 19.5V22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M2 12h2.5M19.5 12H22M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8' },
+  target: { path: 'M12 2v4M12 18v4M2 12h4M18 12h4 M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10Z M12 10.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z' },
+  route: { path: 'M4 18.5c4.8 0 3.3-12 8.3-12 2.8 0 4.1 1.8 6.2 4.1 M3 18.5h2 M17 9h2 M12 19.5h5' },
+  axes: { path: 'M5 19V4 M5 19h14 M5 19l-2.2 2.2 M5 4l-2 2 M5 4l2 2 M19 19l2 2 M19 19l2-2 M13 15l6-4' },
+  check: { path: 'M4.5 12.5 9 17l10.5-11' },
+  warn: { path: 'M12 3.5 22 20H2L12 3.5Z M12 9v5 M12 17h.01' },
+  info: { path: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z M12 10.5V17 M12 7.2h.01' },
+}
+
+const icon = computed(() => ICONS[props.name])
+</script>
+
+<template>
+  <svg
+    class="ui-icon"
+    :width="size"
+    :height="size"
+    viewBox="0 0 24 24"
+    aria-hidden="true"
+    focusable="false"
+    :fill="icon.filled ? 'currentColor' : 'none'"
+    :stroke="icon.filled ? 'none' : 'currentColor'"
+    stroke-width="1.7"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  >
+    <path :d="icon.path" />
+  </svg>
+</template>
+
+<style scoped>
+.ui-icon {
+  display: block;
+  flex: none;
+}
+</style>
