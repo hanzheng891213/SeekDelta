@@ -3,12 +3,13 @@ import {
   assetDefinition,
   createAssetInstance,
   createInitialWorkcellState,
+  getCellForWidth,
   yawQuaternion,
   type WorkcellState,
 } from '../src/domain/assets'
-import { WORKCELL, getWorkpieceRestPose } from '../src/domain/cell'
+import { WORKCELL, getWorkpieceRestPose, type CellDefinition } from '../src/domain/cell'
 import { degToRad, type Quat, type Vec3 } from '../src/domain/math'
-import { AXIS_6R, HOME_JOINTS_DEG, isWithinLimits } from '../src/domain/robot'
+import { AXIS_6R, AXIS_6RW, AXIS_7R, HOME_JOINTS_DEG, isWithinLimits, type RobotDefinition } from '../src/domain/robot'
 import { forwardKinematics } from '../src/simulation/kinematics'
 import { planWorkcellMotion, type PlanResult } from '../src/simulation/planner'
 import { validateSequenceCollisions } from './helpers/planCollision'
@@ -25,24 +26,33 @@ function plan(
   state: WorkcellState,
   target: { position: Vec3; quaternion: Quat } = defaultTarget(),
   startJoints: readonly number[] = home,
+  robot: RobotDefinition = AXIS_6R,
+  cell: CellDefinition = WORKCELL,
 ): PlanResult {
   return planWorkcellMotion({
-    robot: AXIS_6R,
-    cell: WORKCELL,
+    robot,
+    cell,
     workpieces: state.workpieces,
     obstacles: state.obstacles,
     activeWorkpieceId: state.activeWorkpieceId ?? '',
     target,
     startJoints,
+    homeJoints: robot.homeJointsDeg.map(degToRad),
   })
 }
 
-function assertSafe(state: WorkcellState, target: { position: Vec3; quaternion: Quat }, result: PlanResult): void {
+function assertSafe(
+  state: WorkcellState,
+  target: { position: Vec3; quaternion: Quat },
+  result: PlanResult,
+  robot: RobotDefinition = AXIS_6R,
+  cell: CellDefinition = WORKCELL,
+): void {
   expect(result.ok, result.ok ? '' : JSON.stringify(result.error)).toBe(true)
   if (!result.ok) return
   const failures = validateSequenceCollisions({
-    robot: AXIS_6R,
-    cell: WORKCELL,
+    robot,
+    cell,
     workpieces: state.workpieces,
     obstacles: state.obstacles,
     activeWorkpieceId: state.activeWorkpieceId ?? '',
@@ -50,6 +60,9 @@ function assertSafe(state: WorkcellState, target: { position: Vec3; quaternion: 
     sequence: result.sequence,
   })
   expect(failures).toEqual([])
+  expect(result.sequence.diagnostics.validated).toBe(true)
+  expect(result.sequence.diagnostics.validationSamples).toBe(result.sequence.samples.length)
+  expect(result.sequence.diagnostics.validationSubsteps).toBe(result.sequence.samples.length - 1)
 }
 
 describe('按当前场景动态求解抓取—放置轨迹', () => {
@@ -72,6 +85,9 @@ describe('按当前场景动态求解抓取—放置轨迹', () => {
     expect(result.sequence.workpieceId).toBe('P-01')
     expect(result.sequence.pickToolQuaternion).toBeDefined()
     expect(result.sequence.pickObjectQuaternion).toBeDefined()
+    expect(result.sequence.diagnostics.validated).toBe(true)
+    expect(result.sequence.diagnostics.validationSamples).toBe(result.sequence.samples.length)
+    expect(result.sequence.diagnostics.validationSubsteps).toBe(result.sequence.samples.length - 1)
   })
 
   it('从机械臂当前关节角出发，而不是硬编码回到安全位起步', () => {
@@ -182,5 +198,87 @@ describe('按当前场景动态求解抓取—放置轨迹', () => {
       (slab.gripWidth / 2 - AXIS_6R.gripper.closedHalfSpan + AXIS_6R.gripper.padInnerOffset) / AXIS_6R.gripper.openTravel,
       6,
     )
+  })
+
+  it('目标允许放在工作台面：台面落点生成有效序列且终点命中目标', () => {
+    const tableCases: Array<{ position: Vec3; yawDeg: number }> = [
+      { position: [-0.3, 0.806, 0.45], yawDeg: -19.8 },
+      { position: [-0.35, 0.806, 0.6], yawDeg: 0 },
+    ]
+    for (const item of tableCases) {
+      const target = { position: [...item.position] as Vec3, quaternion: yawQuaternion(degToRad(item.yawDeg)) }
+      const result = plan(initialState, target)
+      assertSafe(initialState, target, result)
+      if (!result.ok) continue
+      const placeEnd = forwardKinematics(AXIS_6R, result.sequence.steps[6].endJoint).tcp.position
+      const expected: Vec3 = [
+        item.position[0] - WORKCELL.robotBase[0],
+        item.position[1] - WORKCELL.robotBase[1],
+        item.position[2] - WORKCELL.robotBase[2],
+      ]
+      for (let axis = 0; axis < 3; axis += 1) expect(placeEnd[axis]).toBeCloseTo(expected[axis], 3)
+    }
+  })
+
+  it('工作台 Z 向加宽到 4.0 m 后默认带面目标仍可规划', () => {
+    const wideCell = getCellForWidth(WORKCELL, 4)
+    expect(wideCell.workbench.topSize[0]).toBe(WORKCELL.workbench.topSize[0])
+    expect(wideCell.workbench.topSize[2]).toBeCloseTo(4, 12)
+    const wideState = createInitialWorkcellState(wideCell)
+    const target = defaultTarget()
+    const result = plan(wideState, target, home, AXIS_6R, wideCell)
+    assertSafe(wideState, target, result, AXIS_6R, wideCell)
+    if (!result.ok) return
+    const placeEnd = forwardKinematics(AXIS_6R, result.sequence.steps[6].endJoint).tcp.position
+    expect(placeEnd[0]).toBeCloseTo(target.position[0] - wideCell.robotBase[0], 3)
+    expect(placeEnd[2]).toBeCloseTo(target.position[2] - wideCell.robotBase[2], 3)
+  })
+
+  it('料箱沿台面移动后，取件跟随新料箱位置且带面目标仍可规划', () => {
+    const movedCell = getCellForWidth(WORKCELL, 2.4, { binOffset: [-0.2, 0.2] })
+    const movedState = createInitialWorkcellState(movedCell)
+    const rest = getWorkpieceRestPose(movedCell)
+    expect(rest.bin[0]).toBeCloseTo(WORKCELL.bin.position[0] - 0.2, 12)
+    expect(rest.bin[2]).toBeCloseTo(WORKCELL.bin.position[2] + 0.2, 12)
+    const target = {
+      position: [0.2, 0.886, 0.36] as Vec3,
+      quaternion: yawQuaternion(degToRad(-19.8)),
+    }
+    const result = plan(movedState, target, home, AXIS_6R, movedCell)
+    assertSafe(movedState, target, result, AXIS_6R, movedCell)
+    if (!result.ok) return
+    const pickEnd = forwardKinematics(AXIS_6R, result.sequence.steps[1].endJoint).tcp.position
+    expect(pickEnd[0]).toBeCloseTo(rest.bin[0] - movedCell.robotBase[0], 3)
+    expect(pickEnd[2]).toBeCloseTo(rest.bin[2] - movedCell.robotBase[2], 3)
+  })
+
+  it('传送带沿台面移动：6R 在臂展边界外返回 place-unreachable，6RW/7R 可达', () => {
+    const movedCell = getCellForWidth(WORKCELL, 2.4, { conveyorOffset: [-0.08, 0.2] })
+    const movedState = createInitialWorkcellState(movedCell)
+    const movedTarget = {
+      position: [0.2, 0.886, 0.56] as Vec3,
+      quaternion: yawQuaternion(degToRad(-31.6)),
+    }
+    // 6R 工具朝下时水平可达约 0.88 m；该目标 r≈0.916 m 超出臂展，属物理边界而非种子/校验问题。
+    const narrow = plan(movedState, movedTarget, home, AXIS_6R, movedCell)
+    expect(narrow.ok).toBe(false)
+    if (!narrow.ok) expect(narrow.error.code).toBe('place-unreachable')
+
+    for (const robot of [AXIS_6RW, AXIS_7R]) {
+      const result = plan(movedState, movedTarget, robot.homeJointsDeg.map(degToRad), robot, movedCell)
+      assertSafe(movedState, movedTarget, result, robot, movedCell)
+      if (!result.ok) continue
+      const placeEnd = forwardKinematics(robot, result.sequence.steps[6].endJoint).tcp.position
+      expect(placeEnd[0]).toBeCloseTo(movedTarget.position[0] - movedCell.robotBase[0], 3)
+      expect(placeEnd[2]).toBeCloseTo(movedTarget.position[2] - movedCell.robotBase[2], 3)
+    }
+
+    // 若目标随传送带 X 偏移一起移动（x=0.12 → r≈0.849 m），6R 也能放到移动后的带面。
+    const reachableTarget = {
+      position: [0.12, 0.886, 0.56] as Vec3,
+      quaternion: yawQuaternion(Math.atan2(-0.48, 0.7)),
+    }
+    const reachable = plan(movedState, reachableTarget, home, AXIS_6R, movedCell)
+    assertSafe(movedState, reachableTarget, reachable, AXIS_6R, movedCell)
   })
 })

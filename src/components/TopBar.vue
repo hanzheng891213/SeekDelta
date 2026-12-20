@@ -1,19 +1,38 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { AXIS_6R, type RobotDefinition } from '../domain/robot'
 import { useI18n } from '../i18n/messages'
 import type { ThemeName } from '../rendering/palette'
 import UiIcon from './UiIcon.vue'
 
-const props = defineProps<{
-  theme: ThemeName
-  cellId: string
-}>()
+type RobotWithCatalog = RobotDefinition & { shortName?: string; dof?: number }
+
+const props = withDefaults(
+  defineProps<{
+    theme: ThemeName
+    cellId: string
+    robot?: RobotDefinition
+  }>(),
+  { robot: undefined },
+)
 
 const emit = defineEmits<{
   (event: 'update:theme', theme: ThemeName): void
 }>()
 
 const { t, locale, setLocale } = useI18n()
+
+const robot = computed<RobotWithCatalog>(() => (props.robot ?? AXIS_6R) as RobotWithCatalog)
+const brandName = computed(() => robot.value.shortName?.trim() || robot.value.name || 'ROBOT')
+const robotDof = computed(() => robot.value.dof ?? robot.value.joints.length)
+
+/** 品牌名按短横线拆成两段，保留原始字符拼回后与 robot.shortName 完全一致。 */
+const brandParts = computed(() => {
+  const raw = brandName.value
+  const index = raw.indexOf('-')
+  if (index <= 0 || index === raw.length - 1) return { head: raw, separator: '', tail: '' }
+  return { head: raw.slice(0, index), separator: raw.charAt(index), tail: raw.slice(index + 1) }
+})
 
 const nextTheme = computed<ThemeName>(() => (props.theme === 'paper' ? 'blueprint' : 'paper'))
 const themeAction = computed(() => (nextTheme.value === 'paper' ? t('topbar.themeToPaper') : t('topbar.themeToBlueprint')))
@@ -34,7 +53,7 @@ function toggleTheme(): void {
         <rect x="23.5" y="17.6" width="2.4" height="2.4" fill="currentColor" />
       </svg>
       <div class="brand-copy">
-        <div class="brand-name">AXIS<span>·</span>6R</div>
+        <div class="brand-name" data-testid="robot-brand">{{ brandParts.head }}<span v-if="brandParts.separator" class="brand-sep">{{ brandParts.separator }}</span>{{ brandParts.tail }}</div>
         <div class="brand-sub">KINEMATIC WORKBENCH</div>
       </div>
       <div class="topbar-rule" aria-hidden="true"></div>
@@ -47,7 +66,7 @@ function toggleTheme(): void {
     <div class="topbar-meta">
       <div class="meta-cell">
         <span class="meta-label">SOLVER</span>
-        <span class="meta-value">DLS · 6 DOF</span>
+        <span class="meta-value">DLS · {{ robotDof }} DOF</span>
       </div>
       <div class="meta-cell meta-cell--wide">
         <span class="meta-label">CELL</span>
@@ -55,7 +74,7 @@ function toggleTheme(): void {
       </div>
 
       <div class="topbar-controls">
-        <div class="lang-switch" :class="locale === 'en' ? 'is-en' : 'is-zh'" role="group" :aria-label="t('topbar.language')">
+        <div class="lang-switch" role="group" :aria-label="t('topbar.language')">
           <button
             type="button"
             class="lang-button"
@@ -83,31 +102,15 @@ function toggleTheme(): void {
         <button
           type="button"
           class="theme-switch"
+          :class="theme === 'paper' ? 'is-paper' : 'is-blueprint'"
           role="switch"
           :aria-checked="theme === 'paper'"
           :aria-label="themeAction"
           :title="themeAction"
-          :class="theme === 'paper' ? 'is-paper' : 'is-blueprint'"
           data-testid="theme-switch"
           @click="toggleTheme"
         >
-          <span class="theme-switch-track" aria-hidden="true">
-            <span class="theme-switch-mode theme-switch-mode--blueprint">
-              <UiIcon name="moon" :size="14" />
-            </span>
-            <span class="theme-switch-mode theme-switch-mode--paper">
-              <UiIcon name="sun" :size="14" />
-            </span>
-            <span class="theme-switch-rail"></span>
-            <span class="theme-switch-thumb">
-              <span :key="theme" class="theme-switch-cap">
-                <span class="theme-switch-ribs"></span>
-                <span class="theme-switch-glyph">
-                  <UiIcon :name="theme === 'paper' ? 'sun' : 'moon'" :size="14" />
-                </span>
-              </span>
-            </span>
-          </span>
+          <UiIcon class="theme-switch-icon" :name="theme === 'paper' ? 'sun' : 'moon'" :size="16" />
         </button>
       </div>
     </div>
@@ -124,7 +127,14 @@ function toggleTheme(): void {
   gap: 18px;
   height: 54px;
   padding: 0 18px;
-  background: var(--topbar-bg);
+  background:
+    repeating-radial-gradient(
+      ellipse 130% 260% at 92% -60%,
+      transparent 0 15px,
+      color-mix(in srgb, var(--color-accent) 7%, transparent) 15px 16px,
+      transparent 16px 29px
+    ),
+    var(--topbar-bg);
   color: var(--topbar-fg);
   border-bottom: 1px solid var(--color-border-subtle);
 }
@@ -133,24 +143,11 @@ function toggleTheme(): void {
   content: '';
   position: absolute;
   left: 0;
-  right: 0;
   bottom: -1px;
+  width: 76px;
   height: 1px;
-  background: linear-gradient(90deg, var(--color-accent) 0, var(--color-accent) 76px, transparent 76px);
+  background: var(--color-accent);
   opacity: 0.8;
-  transform-origin: left center;
-  animation: topbar-rule-in 520ms var(--ease-out) both;
-}
-
-@keyframes topbar-rule-in {
-  from {
-    opacity: 0;
-    transform: scaleX(0.25);
-  }
-  to {
-    opacity: 0.8;
-    transform: scaleX(1);
-  }
 }
 
 .brand {
@@ -165,11 +162,6 @@ function toggleTheme(): void {
   color: var(--color-accent);
   margin-right: 11px;
   flex: none;
-  transition: transform var(--motion-base) var(--ease-out);
-}
-
-.brand:hover .brand-mark {
-  transform: rotate(8deg) scale(1.04);
 }
 
 .brand-copy {
@@ -184,11 +176,12 @@ function toggleTheme(): void {
   font-size: 15px;
   line-height: 1;
   font-weight: 700;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.1em;
   color: var(--color-text-primary);
+  white-space: nowrap;
 }
 
-.brand-name span {
+.brand-sep {
   color: var(--color-accent);
 }
 
@@ -267,264 +260,116 @@ function toggleTheme(): void {
 .topbar-controls {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex: none;
 }
 
-/* 语言分段开关：选中底板在两个字格之间平移，文字本身不位移。 */
+/* 语言分段开关：极简两格，当前项用强调底与描边表示，不做滑动动画。 */
 .lang-switch {
-  --lang-cell: 29px;
-  position: relative;
   display: grid;
-  grid-template-columns: repeat(2, var(--lang-cell));
-  align-items: stretch;
+  grid-template-columns: repeat(2, 29px);
+  gap: 2px;
   height: 34px;
   padding: 2px;
-  overflow: hidden;
   border: 1px solid var(--color-border-subtle);
-  border-radius: 2px;
+  border-radius: 3px;
   background: var(--color-surface-sunken);
-  box-shadow: inset 0 1px 2px var(--color-surface-active);
-}
-
-.lang-switch::before {
-  content: '';
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: var(--lang-cell);
-  height: calc(100% - 4px);
-  border: 1px solid var(--color-accent-border);
-  border-radius: 1px;
-  background: var(--color-accent-subtle);
-  transition:
-    transform var(--motion-base) var(--ease-out),
-    background-color var(--motion-base) ease;
-}
-
-.lang-switch.is-en::before {
-  transform: translateX(var(--lang-cell));
 }
 
 .lang-button {
-  position: relative;
-  z-index: 1;
   display: grid;
   place-items: center;
-  width: var(--lang-cell);
+  width: 29px;
   height: 100%;
   padding: 0;
-  border: 0;
-  border-radius: 1px;
+  border: 1px solid transparent;
+  border-radius: 2px;
   background: transparent;
   color: var(--color-text-tertiary);
   font-family: var(--font-mono);
   font-size: 9px;
   font-weight: 600;
   letter-spacing: 0.04em;
-  opacity: 0.78;
   cursor: pointer;
   transition:
     color var(--motion-fast) ease,
-    opacity var(--motion-fast) ease,
-    transform var(--motion-base) var(--ease-out);
+    border-color var(--motion-fast) ease,
+    background-color var(--motion-fast) ease;
 }
 
 .lang-button:hover {
   color: var(--color-text-primary);
-  opacity: 1;
-  transform: translateY(-1px);
-}
-
-.lang-button:active {
-  transform: scale(0.94);
 }
 
 .lang-button[aria-pressed='true'] {
+  border-color: var(--color-accent-border);
+  background: var(--color-accent-subtle);
   color: var(--color-accent);
-  opacity: 1;
+}
+
+/* 极简主题按钮：34 px 方形，日 / 月图标 + 等高线径向纹理，禁用复杂拨块与回弹动画。 */
+.theme-switch {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--color-border-default);
+  border-radius: 3px;
+  background: var(--color-surface-sunken);
+  color: var(--color-accent);
+  cursor: pointer;
+  transition:
+    background-color var(--motion-fast) ease,
+    border-color var(--motion-fast) ease,
+    color var(--motion-fast) ease;
+}
+
+.theme-switch::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background:
+    repeating-radial-gradient(
+      circle at 82% 18%,
+      transparent 0 4px,
+      color-mix(in srgb, var(--color-accent) 26%, transparent) 4px 5px,
+      transparent 5px 8px
+    ),
+    repeating-radial-gradient(
+      circle at 14% 86%,
+      transparent 0 5px,
+      color-mix(in srgb, var(--color-accent) 18%, transparent) 5px 6px,
+      transparent 6px 9px
+    );
+  pointer-events: none;
+}
+
+.theme-switch:hover {
+  border-color: var(--color-accent-border);
+  background: var(--color-surface-hover);
+}
+
+.theme-switch:active {
+  background: var(--color-surface-active);
+}
+
+.theme-switch[aria-checked='true'] {
+  border-color: var(--color-accent-border);
+}
+
+.theme-switch-icon {
+  position: relative;
+  z-index: 1;
 }
 
 .lang-button:focus-visible,
 .theme-switch:focus-visible {
   outline: 2px solid var(--color-focus-ring);
   outline-offset: 2px;
-}
-
-/* 单个方形机械滑块：拨块在两端之间滑动，方形拨块内部再做一次短促的止回回弹。 */
-.theme-switch {
-  --switch-thumb-width: 38px;
-  --switch-travel: 54px;
-  position: relative;
-  flex: none;
-  width: 100px;
-  height: 38px;
-  padding: 0;
-  border: 1px solid var(--color-border-default);
-  border-radius: 2px;
-  background: linear-gradient(180deg, var(--color-surface-sunken), var(--color-surface));
-  color: var(--color-text-tertiary);
-  cursor: pointer;
-  box-shadow:
-    inset 0 1px 0 var(--color-border-subtle),
-    inset 0 -2px 4px var(--color-surface-active),
-    0 1px 0 var(--color-border-subtle);
-  transition:
-    transform var(--motion-base) var(--ease-out),
-    border-color var(--motion-fast) ease,
-    box-shadow var(--motion-base) ease,
-    background-color var(--motion-base) ease;
-}
-
-.theme-switch:hover {
-  border-color: var(--color-accent-border);
-  background: var(--color-surface-hover);
-  transform: translateY(-1px);
-  box-shadow:
-    inset 0 1px 0 var(--color-border-subtle),
-    inset 0 -2px 4px var(--color-surface-active),
-    0 5px 14px color-mix(in srgb, var(--color-accent) 18%, transparent);
-}
-
-.theme-switch:active {
-  transform: translateY(0) scale(0.985);
-}
-
-.theme-switch-track {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  height: 100%;
-  padding: 0 9px;
-  overflow: hidden;
-  pointer-events: none;
-}
-
-.theme-switch-mode {
-  position: relative;
-  z-index: 0;
-  opacity: 0.46;
-  transition:
-    opacity var(--motion-base) ease,
-    transform var(--motion-base) var(--ease-out);
-}
-
-.theme-switch:hover .theme-switch-mode {
-  opacity: 0.78;
-}
-
-.theme-switch:hover .theme-switch-mode--blueprint {
-  transform: translateX(-1px);
-}
-
-.theme-switch:hover .theme-switch-mode--paper {
-  transform: translateX(1px);
-}
-
-.theme-switch-rail {
-  position: absolute;
-  right: 10px;
-  bottom: 5px;
-  left: 10px;
-  height: 2px;
-  background: repeating-linear-gradient(
-    90deg,
-    var(--color-border-default) 0 1px,
-    transparent 1px 5px
-  );
-  opacity: 0.62;
-}
-
-.theme-switch-thumb {
-  position: absolute;
-  top: 3px;
-  left: 3px;
-  z-index: 1;
-  width: var(--switch-thumb-width);
-  height: calc(100% - 6px);
-  border: 1px solid var(--color-accent-border);
-  border-radius: 1px;
-  background: linear-gradient(180deg, var(--color-surface-raised) 0%, var(--color-surface-hover) 100%);
-  color: var(--color-accent);
-  box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--color-text-primary) 16%, transparent),
-    inset 0 -2px 4px color-mix(in srgb, var(--color-on-accent) 32%, transparent),
-    0 3px 8px color-mix(in srgb, var(--color-on-accent) 42%, transparent);
-  transform: translateX(0);
-  transition:
-    transform 440ms cubic-bezier(0.22, 0.86, 0.24, 1.08),
-    filter var(--motion-base) ease,
-    box-shadow var(--motion-base) ease;
-  will-change: transform;
-}
-
-.theme-switch:hover .theme-switch-thumb {
-  filter: brightness(1.06) saturate(1.06);
-  box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--color-text-primary) 18%, transparent),
-    inset 0 -2px 4px color-mix(in srgb, var(--color-on-accent) 32%, transparent),
-    0 5px 14px color-mix(in srgb, var(--color-accent) 32%, transparent);
-}
-
-.theme-switch.is-paper .theme-switch-thumb {
-  transform: translateX(var(--switch-travel));
-}
-
-.theme-switch-cap {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 7px 0 6px;
-  animation: theme-detent 360ms var(--ease-spring) both;
-}
-
-.theme-switch-cap::after {
-  content: '';
-  position: absolute;
-  right: 5px;
-  bottom: 3px;
-  left: 5px;
-  height: 1px;
-  background: var(--color-accent);
-  opacity: 0.45;
-}
-
-@keyframes theme-detent {
-  0% {
-    opacity: 0.55;
-    transform: scale(0.88) rotate(-2deg);
-  }
-  58% {
-    opacity: 1;
-    transform: scale(1.06) rotate(0.8deg);
-  }
-  100% {
-    opacity: 1;
-    transform: scale(1) rotate(0);
-  }
-}
-
-.theme-switch-ribs {
-  width: 10px;
-  height: 14px;
-  flex: none;
-  background: repeating-linear-gradient(
-    90deg,
-    currentColor 0 1px,
-    transparent 1px 3px
-  );
-  opacity: 0.6;
-}
-
-.theme-switch-glyph {
-  display: grid;
-  place-items: center;
-  flex: none;
-  margin-left: auto;
 }
 
 @media (max-width: 1280px) {
@@ -588,26 +433,21 @@ function toggleTheme(): void {
     justify-content: flex-end;
     gap: 6px;
   }
-
-  .theme-switch {
-    --switch-thumb-width: 34px;
-    --switch-travel: 50px;
-    width: 92px;
-    height: 36px;
-  }
 }
 
 @media (max-width: 480px) {
-  .theme-switch {
-    --switch-thumb-width: 32px;
-    --switch-travel: 42px;
-    width: 82px;
-    height: 32px;
+  .brand-name {
+    font-size: 13px;
+    letter-spacing: 0.06em;
   }
 
   .lang-switch {
-    --lang-cell: 26px;
+    grid-template-columns: repeat(2, 26px);
     height: 32px;
+  }
+
+  .lang-button {
+    width: 26px;
   }
 }
 </style>

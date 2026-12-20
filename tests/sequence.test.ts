@@ -3,8 +3,9 @@ import { describe, expect, it } from 'vitest'
 import { createInitialWorkcellState, yawQuaternion } from '../src/domain/assets'
 import { WORKCELL, getWorkpieceRestPose } from '../src/domain/cell'
 import { degToRad, type Pose } from '../src/domain/math'
-import { AXIS_6R, HOME_JOINTS_DEG, isWithinLimits } from '../src/domain/robot'
+import { AXIS_3R, AXIS_6R, HOME_JOINTS_DEG, isWithinLimits } from '../src/domain/robot'
 import { forwardKinematics } from '../src/simulation/kinematics'
+import { emptySequence, resolveTaskOrientations } from '../src/simulation/planner'
 import { buildDefaultSequence, sampleSequence } from '../src/simulation/sequence'
 import { validateSequenceCollisions } from './helpers/planCollision'
 
@@ -157,5 +158,59 @@ describe('动态编译的抓取—放置序列与时间采样', () => {
     const farCell = structuredClone(WORKCELL)
     farCell.target.position[0] = 1.7
     expect(() => buildDefaultSequence(AXIS_6R, farCell)).toThrow(/构建预设序列失败/)
+  })
+
+  it('编译后解后校验：默认序列带 validated 与样本/子步计数，空序列标记未校验', () => {
+    expect(sequence.diagnostics.validated).toBe(true)
+    expect(sequence.diagnostics.validationSamples).toBe(sequence.samples.length)
+    expect(sequence.diagnostics.validationSubsteps).toBe(sequence.samples.length - 1)
+    const empty = emptySequence(HOME_JOINTS_DEG.map(degToRad))
+    expect(empty.samples).toEqual([])
+    expect(empty.diagnostics.validated).toBe(false)
+    expect(empty.diagnostics.validationSamples).toBe(0)
+    expect(empty.diagnostics.validationSubsteps).toBe(0)
+    expect(empty.diagnostics.warnings).not.toEqual([])
+  })
+
+  it('3R 默认场景生成 10 步三关节序列，工具朝下放置且独立回放通过', () => {
+    const robot = AXIS_3R
+    const home = robot.homeJointsDeg.map(degToRad)
+    const threeSequence = buildDefaultSequence(robot, WORKCELL)
+    expect(threeSequence.steps).toHaveLength(10)
+    expect(threeSequence.diagnostics.validated).toBe(true)
+    expect(threeSequence.diagnostics.validationSamples).toBe(threeSequence.samples.length)
+    expect(threeSequence.samples.length).toBeGreaterThan(400)
+    for (const sample of threeSequence.samples) {
+      expect(sample.joints).toHaveLength(3)
+      expect(isWithinLimits(robot, sample.joints)).toBe(true)
+    }
+    for (let axis = 0; axis < 3; axis += 1) {
+      expect(threeSequence.samples[0].joints[axis]).toBeCloseTo(home[axis], 9)
+      expect(threeSequence.samples.at(-1)!.joints[axis]).toBeCloseTo(home[axis], 7)
+    }
+    const active = state.workpieces[0]
+    const orientations = resolveTaskOrientations(robot, WORKCELL, active, target.position, degToRad(WORKCELL.target.yawDeg))
+    const effectiveTarget = {
+      position: [...target.position] as [number, number, number],
+      quaternion: yawQuaternion(orientations.targetObjectYaw),
+    }
+    expect(
+      validateSequenceCollisions({
+        robot,
+        cell: WORKCELL,
+        workpieces: state.workpieces,
+        obstacles: state.obstacles,
+        activeWorkpieceId: 'P-01',
+        target: effectiveTarget,
+        sequence: threeSequence,
+      }),
+    ).toEqual([])
+    const placeTcp = forwardKinematics(robot, threeSequence.steps[6].endJoint).tcp
+    for (let axis = 0; axis < 3; axis += 1) {
+      expect(placeTcp.position[axis]).toBeCloseTo(
+        target.position[axis] - WORKCELL.robotBase[axis],
+        3,
+      )
+    }
   })
 })

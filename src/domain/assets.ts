@@ -50,8 +50,9 @@ const CATALOG_BY_KIND = new Map<AssetKind, AssetDefinition>(ASSET_CATALOG.map((i
 export const WORKPIECE_CATALOG = ASSET_CATALOG.filter((item) => item.category === 'workpiece')
 export const OBSTACLE_CATALOG = ASSET_CATALOG.filter((item) => item.category === 'obstacle')
 
-export const MIN_WORKBENCH_WIDTH = 2.8
-export const MAX_WORKBENCH_WIDTH = 5
+/** 工作台宽度为 Z 向深度；“变宽”沿前后对称扩展，X 长度保持 2.80 m。 */
+export const MIN_WORKBENCH_WIDTH = 1.5
+export const MAX_WORKBENCH_WIDTH = 4
 
 export interface AssetInstance {
   id: string
@@ -67,6 +68,13 @@ export interface AssetInstance {
 
 export interface WorkcellState {
   workbenchWidth: number
+  /** 传送带在台面 XZ 上的附加平移（m），容器随传送带一起移动。 */
+  conveyorOffset: [number, number]
+  /** 物料箱在台面 XZ 上的附加平移（m）。 */
+  binOffset: [number, number]
+  conveyorLocked: boolean
+  binLocked: boolean
+  containerCount: number
   workpieces: AssetInstance[]
   obstacles: AssetInstance[]
   activeWorkpieceId: string | null
@@ -81,6 +89,19 @@ export function assetDefinition(kind: AssetKind): AssetDefinition {
 /** 绕世界 Y 轴旋转的纯四元数；用于拖拽朝向与目标位姿。 */
 export function yawQuaternion(yawRad: number): Quat {
   return [0, Math.sin(yawRad / 2), 0, Math.cos(yawRad / 2)]
+}
+
+/**
+ * 世界 XZ 点相对机械臂基座的方位角（rad）：`atan2(-(z - bz), x - bx)`。
+ * 这是“工具朝下、夹爪正对目标”的取件/放置工具偏航；初始标准立方体与新增工件落点都按该方位角朝向。
+ */
+export function azimuthFromBase(cell: CellDefinition, x: number, z: number): number {
+  return Math.atan2(-(z - cell.robotBase[2]), x - cell.robotBase[0])
+}
+
+/** 默认料箱内工件的取件方位角（rad）；与初始 cube 偏航、3R 取件工具偏航一致。 */
+export function getPickAzimuthRad(cell: CellDefinition): number {
+  return azimuthFromBase(cell, cell.bin.position[0], cell.bin.position[2])
 }
 
 export function createAssetInstance(
@@ -106,9 +127,23 @@ export function createInitialWorkcellState(cell: CellDefinition): WorkcellState 
   const rest = getWorkpieceRestPose(cell).bin
   const cube = assetDefinition('cube')
   const bollard = assetDefinition('bollard')
+  // 初始 cube 偏航 = 取件方位角，使 3R 的取件工具偏航与工件朝向一致、6R 在取件位无需额外对向。
+  const pickYawRad = getPickAzimuthRad(cell)
   return {
-    workbenchWidth: cell.workbench.topSize[0],
-    workpieces: [createAssetInstance('cube', 1, [rest[0], cell.tableTopY + cell.bin.floor + cube.dims[1] / 2, rest[2]])],
+    workbenchWidth: cell.workbench.topSize[2],
+    conveyorOffset: [0, 0],
+    binOffset: [0, 0],
+    conveyorLocked: false,
+    binLocked: false,
+    containerCount: 0,
+    workpieces: [
+      createAssetInstance(
+        'cube',
+        1,
+        [rest[0], cell.tableTopY + cell.bin.floor + cube.dims[1] / 2, rest[2]],
+        yawQuaternion(pickYawRad),
+      ),
+    ],
     obstacles: [
       createAssetInstance('bollard', 1, [
         cell.obstacle.position[0],
@@ -129,19 +164,62 @@ export function findAsset(state: WorkcellState, id: string): AssetInstance | nul
 }
 
 /**
- * 工作台从左侧固定边向右加宽，避免机器人基座、料箱与传送带在改变宽度时相对漂移。
- * 作业区域随台面右边界延伸，左侧与后 / 前边界保持原值。
+ * 工作台“变宽”：X 向长度、台面中心与机器人基座保持 2.80 m 场景不变，
+ * Z 向宽度（`workbench.topSize[2]`）在 1.50–4.00 m 内以 Z=0 为中心向正负两侧对称扩展；
+ * 传送带与料箱只按各自偏移平移，不随宽度改变相对位置。
+ * 作业区域 X 边界保持原值，Z 边界对称扩展（至少比台面宽 0.27 m）。
  */
-export function getCellForWidth(base: CellDefinition, width: number): CellDefinition {
-  const clamped = Math.min(MAX_WORKBENCH_WIDTH, Math.max(MIN_WORKBENCH_WIDTH, width))
-  const baseWidth = base.workbench.topSize[0]
-  const leftEdge = base.workbench.centerX - baseWidth / 2
-  const rightEdge = leftEdge + clamped
+export type CellOffsets = {
+  conveyorOffset?: readonly [number, number]
+  binOffset?: readonly [number, number]
+}
+
+function clampWidth(base: CellDefinition, width: number): number {
+  const requested = Number.isFinite(width) ? width : base.workbench.topSize[2]
+  return Math.min(MAX_WORKBENCH_WIDTH, Math.max(MIN_WORKBENCH_WIDTH, requested))
+}
+
+export function getCellForWidth(
+  base: CellDefinition,
+  width: number,
+  offsets: CellOffsets = {},
+): CellDefinition {
+  const clamped = clampWidth(base, width)
   const cell = structuredClone(base)
-  cell.workbench.topSize[0] = clamped
-  cell.workbench.centerX = leftEdge + clamped / 2
-  cell.workArea.maxX = Math.max(base.workArea.maxX, rightEdge + 0.25)
+  // X 长度与中心保持 2.80 m 不变；Z 向（宽度）以台面中心对称扩展。
+  cell.workbench.topSize[2] = clamped
+  const workAreaHalfZ = Math.max(
+    Math.abs(base.workArea.minZ),
+    Math.abs(base.workArea.maxZ),
+    clamped / 2 + 0.27,
+  )
+  cell.workArea.minZ = -workAreaHalfZ
+  cell.workArea.maxZ = workAreaHalfZ
+  const [conveyorDx, conveyorDz] = offsets.conveyorOffset ?? [0, 0]
+  if (conveyorDx !== 0 || conveyorDz !== 0) {
+    cell.conveyor.startX += conveyorDx
+    cell.conveyor.endX += conveyorDx
+    cell.conveyor.centerZ += conveyorDz
+  }
+  const [binDx, binDz] = offsets.binOffset ?? [0, 0]
+  if (binDx !== 0 || binDz !== 0) {
+    cell.bin.position[0] += binDx
+    cell.bin.position[2] += binDz
+  }
   return cell
+}
+
+/** 兼容别名：带偏移地生成派生工作台。 */
+export const getCellForWidthWithOffsets = getCellForWidth
+
+export function getCellForState(
+  base: CellDefinition,
+  state: Pick<WorkcellState, 'workbenchWidth' | 'conveyorOffset' | 'binOffset'>,
+): CellDefinition {
+  return getCellForWidth(base, state.workbenchWidth, {
+    conveyorOffset: state.conveyorOffset,
+    binOffset: state.binOffset,
+  })
 }
 
 export function getWorkbenchLeftEdge(cell: CellDefinition): number {
@@ -150,6 +228,14 @@ export function getWorkbenchLeftEdge(cell: CellDefinition): number {
 
 export function getWorkbenchRightEdge(cell: CellDefinition): number {
   return cell.workbench.centerX + cell.workbench.topSize[0] / 2
+}
+
+export function getWorkbenchBackEdge(cell: CellDefinition): number {
+  return -cell.workbench.topSize[2] / 2
+}
+
+export function getWorkbenchFrontEdge(cell: CellDefinition): number {
+  return cell.workbench.topSize[2] / 2
 }
 
 export function getTargetWorldPose(positionBase: Vec3, yawDeg: number, cell: CellDefinition): { position: Vec3; quaternion: Quat } {

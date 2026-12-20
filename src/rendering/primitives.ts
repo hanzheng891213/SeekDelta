@@ -14,6 +14,7 @@ import {
   TubeGeometry,
   Vector3,
   type Material,
+  type Object3D,
 } from 'three'
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js'
 
@@ -183,4 +184,44 @@ export function disposeObjectTree(root: { traverse: (callback: (object: unknown)
   })
   geometries.forEach((geometry) => geometry.dispose())
   materials.forEach((material) => material.dispose())
+}
+
+export interface ShadowCasterPruneLimits {
+  /** 最大边长小于该值的零件不投影（螺栓、小饰条等）。 */
+  maxSize: number
+  /** 次长边小于该值且最短边小于 thinSmallest 的细长 / 薄片零件不投影（长饰条、线缆、薄包边）。 */
+  thinSecond: number
+  thinSmallest: number
+}
+
+/**
+ * 只影响阴影 pass 的轻量优化：把微小 / 细长装饰件的 castShadow 关掉，主体块体仍正常投影。
+ * 在 1024 阴影贴图（约 8.6 mm / texel）下，这些零件原本也投不出可辨识的阴影。
+ */
+export const SHADOW_CASTER_PRUNE_LIMITS: ShadowCasterPruneLimits = {
+  maxSize: 0.03,
+  thinSecond: 0.04,
+  thinSmallest: 0.03,
+}
+
+export function pruneSmallShadowCasters(root: Object3D, limits: ShadowCasterPruneLimits = SHADOW_CASTER_PRUNE_LIMITS): number {
+  let disabled = 0
+  const size = new Vector3()
+  root.traverse((object) => {
+    const mesh = object as Mesh
+    if (!mesh.isMesh || !mesh.castShadow) return
+    const geometry = mesh.geometry
+    if (!geometry) return
+    if (!geometry.boundingBox) geometry.computeBoundingBox()
+    const box = geometry.boundingBox
+    if (!box) return
+    box.getSize(size)
+    const dims = [size.x, size.y, size.z].sort((a, b) => b - a)
+    const [largest, second, smallest] = dims
+    if (largest < limits.maxSize || (second < limits.thinSecond && smallest < limits.thinSmallest)) {
+      mesh.castShadow = false
+      disabled += 1
+    }
+  })
+  return disabled
 }

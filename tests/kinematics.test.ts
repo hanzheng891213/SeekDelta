@@ -2,7 +2,15 @@ import { Quaternion, Vector3 } from 'three'
 import { describe, expect, it } from 'vitest'
 import { WORKCELL, getTaskPoints } from '../src/domain/cell'
 import { degToRad, radToDeg, type Vec3 } from '../src/domain/math'
-import { AXIS_6R, HOME_JOINTS_DEG, isWithinLimits, toolDownQuaternion } from '../src/domain/robot'
+import {
+  AXIS_3R,
+  AXIS_6R,
+  AXIS_6RW,
+  AXIS_7R,
+  HOME_JOINTS_DEG,
+  isWithinLimits,
+  toolDownQuaternion,
+} from '../src/domain/robot'
 import {
   evaluatePoseError,
   forwardKinematics,
@@ -189,5 +197,100 @@ describe('阻尼最小二乘位置 + 姿态联合 IK', () => {
     expect(result.iterations).toBe(0)
     expect(result.positionError).toBeGreaterThan(POSITION_TOLERANCE)
     expect(result.orientationError).toBeGreaterThan(ORIENTATION_TOLERANCE)
+  })
+})
+
+describe('3R / 6RW / 7R 的运动学扩展', () => {
+  it('零位 TCP 与完整链：3R 被动腕心、6RW/7R 零位解析值', () => {
+    const three = forwardKinematics(AXIS_3R, [0, 0, 0])
+    expectVecClose(three.tcp.position, [0.96, 0.24, 0], 1e-12)
+    expectQuatEquivalent(three.tcp.quaternion, toolDownQuaternion(0), 1e-12)
+    expect(three.joints).toHaveLength(3)
+    expect(three.chain).toHaveLength(4)
+    expectVecClose(three.chain[3].position, [0.96, 0.38, 0], 1e-12)
+    expectVecClose(three.chain[3].axis, [0, 0, 1], 1e-12)
+
+    const wide = forwardKinematics(AXIS_6RW, Array(6).fill(0))
+    expectVecClose(wide.tcp.position, [1.46, 0.4, 0], 1e-12)
+    expectQuatEquivalent(wide.tcp.quaternion, [0, 0, 0, 1], 1e-12)
+    expect(AXIS_6RW.reachRadius).toBeCloseTo(1.46, 12)
+
+    const seven = forwardKinematics(AXIS_7R, Array(7).fill(0))
+    expectVecClose(seven.tcp.position, [1.23, 0.38, 0], 1e-12)
+    expectQuatEquivalent(seven.tcp.quaternion, [0, 0, 0, 1], 1e-12)
+    expect(seven.joints).toHaveLength(7)
+    expect(seven.chain).toHaveLength(7)
+    expect(AXIS_7R.reachRadius).toBeCloseTo(1.23, 12)
+  })
+
+  it('3R 工具始终朝下且偏航 = J1；有限差分雅可比与中心差分一致', () => {
+    for (const degrees of [[0, -35, 100], [40, 6, -76], [-110, 40, 130]]) {
+      const joints = degrees.map(degToRad)
+      const fk = forwardKinematics(AXIS_3R, joints)
+      const toolAxis = new Vector3(1, 0, 0).applyQuaternion(new Quaternion(...fk.tcp.quaternion))
+      expectVecClose(toolAxis.toArray(), [0, -1, 0], 1e-12)
+      const down = new Quaternion(...toolDownQuaternion(joints[0]))
+      const angle = 2 * Math.acos(Math.min(1, Math.abs(down.dot(new Quaternion(...fk.tcp.quaternion)))))
+      expect(angle).toBeLessThan(1e-12)
+    }
+    const joints = [0.55, -0.6, 1.05]
+    const jacobian = geometricJacobian(AXIS_3R, joints)
+    expect(jacobian).toHaveLength(6)
+    expect(jacobian[0]).toHaveLength(3)
+    const epsilon = 1e-6
+    for (let index = 0; index < 3; index += 1) {
+      const plus = [...joints]
+      const minus = [...joints]
+      plus[index] += epsilon
+      minus[index] -= epsilon
+      const fkPlus = forwardKinematics(AXIS_3R, plus)
+      const fkMinus = forwardKinematics(AXIS_3R, minus)
+      const linear = new Vector3(...fkPlus.tcp.position).sub(new Vector3(...fkMinus.tcp.position)).divideScalar(2 * epsilon)
+      const angular = orientationErrorVector(fkPlus.tcp.quaternion, fkMinus.tcp.quaternion).map((value) => value / (2 * epsilon))
+      for (let row = 0; row < 3; row += 1) {
+        expect(Math.abs(jacobian[row][index] - linear.getComponent(row))).toBeLessThan(2e-6)
+        expect(Math.abs(jacobian[row + 3][index] - angular[row])).toBeLessThan(2e-5)
+      }
+    }
+  })
+
+  it('7R 解析雅可比与中心差分一致', () => {
+    const joints = [0.3, -0.5, 0.9, 0.35, 0.2, -0.8, 0.45]
+    const jacobian = geometricJacobian(AXIS_7R, joints)
+    expect(jacobian[0]).toHaveLength(7)
+    const epsilon = 1e-6
+    for (let index = 0; index < 7; index += 1) {
+      const plus = [...joints]
+      const minus = [...joints]
+      plus[index] += epsilon
+      minus[index] -= epsilon
+      const fkPlus = forwardKinematics(AXIS_7R, plus)
+      const fkMinus = forwardKinematics(AXIS_7R, minus)
+      const linear = new Vector3(...fkPlus.tcp.position).sub(new Vector3(...fkMinus.tcp.position)).divideScalar(2 * epsilon)
+      const angular = orientationErrorVector(fkPlus.tcp.quaternion, fkMinus.tcp.quaternion).map((value) => value / (2 * epsilon))
+      for (let row = 0; row < 3; row += 1) {
+        expect(Math.abs(jacobian[row][index] - linear.getComponent(row))).toBeLessThan(2e-6)
+        expect(Math.abs(jacobian[row + 3][index] - angular[row])).toBeLessThan(2e-5)
+      }
+    }
+  })
+
+  it('3R 的 reach 预判按肩→被动腕心计算：低位目标可解，超出 0.98 m 判为不可达', () => {
+    // 肩→TCP 距离 0.986 m（大于 0.98），但肩→腕心距离仅 0.918 m，应能求解。
+    const lowTarget = {
+      position: [0.78, -0.154, 0.28] as Vec3,
+      quaternion: toolDownQuaternion(Math.atan2(-0.28, 0.78)),
+    }
+    const solved = solveIK(AXIS_3R, lowTarget, { minY: MIN_Y })
+    expect(solved.status).toBe('solved')
+    expect(solved.joints).not.toBeNull()
+    const residual = evaluatePoseError(AXIS_3R, solved.joints as number[], lowTarget)
+    expect(residual.positionError).toBeLessThanOrEqual(POSITION_TOLERANCE)
+    expect(residual.orientationError).toBeLessThanOrEqual(ORIENTATION_TOLERANCE)
+
+    const far = solveIK(AXIS_3R, { position: [2.2, 1, 0], quaternion: toolDownQuaternion(0) }, { minY: MIN_Y })
+    expect(far.status).toBe('unreachable')
+    expect(far.reason).toBe('beyond-reach')
+    expect(far.joints).toBeNull()
   })
 })

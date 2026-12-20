@@ -3,33 +3,53 @@ import { computed } from 'vue'
 import type { IKFeedback } from '../composables/useWorkcell'
 import { useMobileDisclosure } from '../composables/useMobileDisclosure'
 import type { Vec3 } from '../domain/math'
+import type { RobotDefinition } from '../domain/robot'
 import { useI18n } from '../i18n/messages'
 import type { TargetField, TargetFieldDefinition, TargetFields, TargetPreset, TargetPresetKey } from '../simulation/preset'
 import UiIcon from './UiIcon.vue'
 
-const props = defineProps<{
-  tcpPosition: Vec3
-  tcpEulerDeg: [number, number, number]
-  target: TargetFields
-  targetFields: TargetFieldDefinition[]
-  targetPresets: TargetPreset[]
-  ikFeedback: IKFeedback
-  selectionInfo: {
-    code: string
-    name: string
-    kind: string
-    movable: boolean
-    isTarget: boolean
-    position: Vec3 | null
-  } | null
-  selectionInvalid: boolean
-}>()
+type RobotWithCatalog = RobotDefinition & {
+  shortName?: string
+  dof?: number
+  family?: string
+  orientationMode?: string
+}
+
+interface SelectionInfo {
+  code: string
+  name: string
+  kind: string
+  movable: boolean
+  isTarget: boolean
+  position: Vec3 | null
+  isAsset?: boolean
+  isConveyor?: boolean
+  rotatable?: boolean
+  lockState?: 'locked' | 'unlocked' | null
+  containerCount?: number | null
+  orientation?: [number, number, number] | null
+}
+
+const props = withDefaults(
+  defineProps<{
+    tcpPosition: Vec3
+    tcpEulerDeg: [number, number, number]
+    target: TargetFields
+    targetFields: TargetFieldDefinition[]
+    targetPresets: TargetPreset[]
+    ikFeedback: IKFeedback
+    selectionInfo: SelectionInfo | null
+    selectionInvalid: boolean
+    robot?: RobotDefinition
+    rotationMode?: boolean
+  }>(),
+  { robot: undefined, rotationMode: false },
+)
 
 const emit = defineEmits<{
   (event: 'update-target', field: TargetField, value: number): void
   (event: 'apply-preset', key: TargetPresetKey): void
   (event: 'solve'): void
-  (event: 'rotate-selected', deltaDeg: number): void
 }>()
 
 const { t } = useI18n()
@@ -40,6 +60,64 @@ const selectionToggleLabel = computed(() => t(selectionExpanded.value ? 'panel.c
 const poseToggleLabel = computed(() => t(poseExpanded.value ? 'panel.collapse' : 'panel.expand', { label: t('inspector.tcpHeading') }))
 const targetToggleLabel = computed(() => t(targetExpanded.value ? 'panel.collapse' : 'panel.expand', { label: t('inspector.targetHeading') }))
 const isTargetCompact = computed(() => isMobile.value && !targetExpanded.value)
+
+const robotDef = computed<RobotWithCatalog | null>(() => (props.robot ?? null) as RobotWithCatalog | null)
+const robotDof = computed(() => robotDef.value?.dof ?? robotDef.value?.joints.length ?? 6)
+/** 3R 的工具偏航与取放方位耦合：目标 YAW 自动对齐，手动 YAW 被忽略。 */
+const isYawCoupled = computed(
+  () =>
+    robotDef.value?.orientationMode === 'yaw-coupled' ||
+    robotDef.value?.family === '3r-level' ||
+    robotDef.value?.id === 'axis-3r' ||
+    robotDof.value === 3,
+)
+
+const selection = computed(() => props.selectionInfo)
+const canRotate = computed(() => Boolean(selection.value?.rotatable))
+const canDrag = computed(() => Boolean(selection.value?.movable))
+const selectionLocked = computed(() => selection.value?.lockState === 'locked')
+const showLockState = computed(() => selection.value?.lockState === 'locked' || selection.value?.lockState === 'unlocked')
+const showContainerCount = computed(() => {
+  const info = selection.value
+  if (!info) return false
+  if (info.isConveyor === true) return true
+  return info.isConveyor === undefined && info.containerCount != null
+})
+const containerValue = computed(() => {
+  const count = selection.value?.containerCount
+  return pad2(typeof count === 'number' && Number.isFinite(count) ? count : 0)
+})
+const isRotating = computed(() => props.rotationMode && canRotate.value)
+
+const selectionBadgeText = computed(() => {
+  const info = selection.value
+  if (!info) return ''
+  if (props.selectionInvalid) return t('selection.illegal')
+  if (info.lockState === 'locked') return t('objects.locked')
+  return info.movable ? t('selection.movable') : t('selection.fixed')
+})
+
+const orientationDisplay = computed(() => {
+  const info = selection.value
+  if (!info || info.isTarget) return null
+  const values = info.orientation
+  if (!values || values.length < 3) return null
+  return { rx: fmt(values[0], 1), ry: fmt(values[1], 1), rz: fmt(values[2], 1) }
+})
+const showOrientation = computed(() => Boolean(selection.value && (selection.value.isTarget || orientationDisplay.value)))
+
+const rotateHintText = computed(() => {
+  const info = selection.value
+  if (!info || !canRotate.value) return ''
+  if (isRotating.value) return t('selection.rotateModeHint')
+  return t(info.isTarget ? 'selection.rotateHintTarget' : 'selection.rotateHint')
+})
+const dragHintText = computed(() => {
+  const info = selection.value
+  if (!info || !canDrag.value) return ''
+  if (info.isTarget) return t('selection.targetHint')
+  return `${t('selection.dragHint')} ${t('selection.freeHint')}`
+})
 
 function presetLabel(preset: TargetPreset): string {
   return t(`presets.${preset.key}.label`)
@@ -61,6 +139,14 @@ const feedbackIcon = computed(() => {
   if (props.ikFeedback.tone === 'warning' || props.ikFeedback.tone === 'danger') return 'warn' as const
   return 'info' as const
 })
+
+const targetFootnoteTitle = computed(
+  () => `${t('inspector.targetFootnoteBefore')}Rz(-90°)${t('inspector.targetFootnoteAfter')}`,
+)
+
+function pad2(value: number): string {
+  return String(Math.max(0, Math.trunc(value))).padStart(2, '0')
+}
 
 function fmt(value: number, digits: number): string {
   const rounded = Math.abs(value) < 0.5 * 10 ** -digits ? 0 : value
@@ -92,196 +178,17 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 </script>
 
 <template>
-  <aside class="inspector" :aria-label="t('inspector.aria')">
-    <section
-      class="data-panel selection-panel"
-      :class="{ 'is-body-collapsed': isMobile && !selectionExpanded }"
-      aria-labelledby="selection-heading"
-    >
-      <header class="section-heading">
-        <div>
-          <span class="eyebrow">OBJECT / SELECTION</span>
-          <h2 id="selection-heading">{{ t('selection.heading') }}</h2>
-        </div>
-        <div class="heading-tools">
-          <span
-            v-if="selectionInfo"
-            class="selection-badge"
-            :class="{ 'is-movable': selectionInfo.movable, 'is-invalid': selectionInvalid }"
-            data-testid="selection-badge"
-          >
-            {{ selectionInvalid ? t('selection.illegal') : selectionInfo.movable ? t('selection.movable') : t('selection.fixed') }}
-          </span>
-          <button
-            type="button"
-            class="panel-toggle"
-            :aria-expanded="selectionExpanded"
-            aria-controls="selection-collapse"
-            :aria-label="selectionToggleLabel"
-            :title="selectionToggleLabel"
-            data-testid="selection-panel-toggle"
-            @click="toggleSelection"
-          >
-            <svg class="panel-toggle-chevron" viewBox="0 0 12 8" aria-hidden="true">
-              <path d="M1 1.5 6 6.5l5-5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" />
-            </svg>
-          </button>
-        </div>
-      </header>
-
-      <div
-        id="selection-collapse"
-        class="mobile-collapse"
-        :class="{ 'is-collapsed': isMobile && !selectionExpanded }"
-        :inert="isMobile && !selectionExpanded ? true : undefined"
-        :aria-hidden="isMobile && !selectionExpanded ? 'true' : undefined"
-      >
-        <div class="mobile-collapse-inner">
-          <div v-if="!selectionInfo" class="selection-empty">
-            <strong>{{ t('selection.emptyTitle') }}</strong>
-            <p>{{ t('selection.emptyDetail') }}</p>
-          </div>
-
-          <template v-else>
-            <div class="selection-identity">
-              <span class="selection-code">{{ selectionInfo.code }}</span>
-              <div>
-                <strong data-testid="selection-name">{{ selectionInfo.name }}</strong>
-                <small>{{ selectionInfo.kind }}</small>
-              </div>
-            </div>
-            <div v-if="selectionInfo.position" class="selection-coords">
-              <span class="coord-caption">{{ t('selection.worldPos') }}</span>
-              <div class="selection-coord-grid" data-testid="selection-position">
-                <span>X <b>{{ fmt(selectionInfo.position[0], 3) }}</b></span>
-                <span>Y <b>{{ fmt(selectionInfo.position[1], 3) }}</b></span>
-                <span>Z <b>{{ fmt(selectionInfo.position[2], 3) }}</b></span>
-              </div>
-            </div>
-            <div v-if="selectionInfo.movable" class="selection-actions">
-              <button
-                type="button"
-                class="selection-rotate"
-                :aria-label="t('selection.rotateAria', { action: t('selection.rotateLeft'), name: selectionInfo.name })"
-                :title="t('selection.rotateLeft')"
-                data-testid="rotate-selected-left"
-                @click="emit('rotate-selected', -15)"
-              >
-                <UiIcon name="rotateLeft" :size="13" />
-                {{ t('selection.rotateLeft') }}
-              </button>
-              <button
-                type="button"
-                class="selection-rotate"
-                :aria-label="t('selection.rotateAria', { action: t('selection.rotateRight'), name: selectionInfo.name })"
-                :title="t('selection.rotateRight')"
-                data-testid="rotate-selected-right"
-                @click="emit('rotate-selected', 15)"
-              >
-                <UiIcon name="rotateRight" :size="13" />
-                {{ t('selection.rotateRight') }}
-              </button>
-            </div>
-        <p v-if="selectionInfo.movable" class="selection-hint" data-testid="selection-hint">
-          {{ selectionInfo.isTarget ? t('selection.targetHint') : t('selection.dragHint') }}
-          <template v-if="!selectionInfo.isTarget"> {{ t('selection.freeHint') }}</template>
-        </p>
-          </template>
-        </div>
-      </div>
-    </section>
-
-    <section
-      class="data-panel pose-panel"
-      :class="{ 'is-body-collapsed': isMobile && !poseExpanded }"
-      aria-labelledby="tcp-heading"
-    >
-      <header class="section-heading">
-        <div>
-          <span class="eyebrow">END EFFECTOR · LIVE</span>
-          <h2 id="tcp-heading">{{ t('inspector.tcpHeading') }}</h2>
-        </div>
-        <div class="heading-tools">
-          <span class="frame-chip">BASE FRAME</span>
-          <button
-            type="button"
-            class="panel-toggle"
-            :aria-expanded="poseExpanded"
-            aria-controls="pose-collapse"
-            :aria-label="poseToggleLabel"
-            :title="poseToggleLabel"
-            data-testid="pose-panel-toggle"
-            @click="togglePose"
-          >
-            <svg class="panel-toggle-chevron" viewBox="0 0 12 8" aria-hidden="true">
-              <path d="M1 1.5 6 6.5l5-5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" />
-            </svg>
-          </button>
-        </div>
-      </header>
-
-      <div
-        id="pose-collapse"
-        class="mobile-collapse"
-        :class="{ 'is-collapsed': isMobile && !poseExpanded }"
-        :inert="isMobile && !poseExpanded ? true : undefined"
-        :aria-hidden="isMobile && !poseExpanded ? 'true' : undefined"
-      >
-        <div class="mobile-collapse-inner">
-          <div class="coord-group">
-            <div class="coord-caption">
-              <span>{{ t('inspector.positionCaption') }}</span>
-              <span class="coord-unit">m</span>
-            </div>
-            <div class="coord-grid">
-              <div class="coord-cell">
-                <span class="coord-axis">X</span>
-                <strong data-testid="tcp-x">{{ fmt(tcpPosition[0], 3) }}</strong>
-              </div>
-              <div class="coord-cell">
-                <span class="coord-axis">Y</span>
-                <strong data-testid="tcp-y">{{ fmt(tcpPosition[1], 3) }}</strong>
-              </div>
-              <div class="coord-cell">
-                <span class="coord-axis">Z</span>
-                <strong data-testid="tcp-z">{{ fmt(tcpPosition[2], 3) }}</strong>
-              </div>
-            </div>
-          </div>
-
-          <div class="coord-group">
-            <div class="coord-caption">
-              <span>{{ t('inspector.orientationCaption') }}</span>
-              <span class="coord-unit">° · XYZ EULER</span>
-            </div>
-            <div class="coord-grid">
-              <div class="coord-cell">
-                <span class="coord-axis">RX</span>
-                <strong data-testid="tcp-rx">{{ fmt(tcpEulerDeg[0], 1) }}</strong>
-              </div>
-              <div class="coord-cell">
-                <span class="coord-axis">RY</span>
-                <strong data-testid="tcp-ry">{{ fmt(tcpEulerDeg[1], 1) }}</strong>
-              </div>
-              <div class="coord-cell">
-                <span class="coord-axis">RZ</span>
-                <strong data-testid="tcp-rz">{{ fmt(tcpEulerDeg[2], 1) }}</strong>
-              </div>
-            </div>
-          </div>
-
-          <div class="frame-note">
-            <span class="frame-note-mark" aria-hidden="true"></span>
-            {{ t('inspector.frameNote') }}
-          </div>
-        </div>
-      </div>
-    </section>
-
+  <aside class="inspector" :aria-label="t('inspector.aria')" data-testid="inspector">
+    <!-- 1 · 目标位姿（置顶）：预设 / 字段 / 求解 / 反馈 -->
     <section
       class="data-panel target-panel"
-      :class="{ 'is-body-collapsed': isMobile && !targetExpanded }"
+      :class="{
+        'is-body-collapsed': isMobile && !targetExpanded,
+        'is-auto-yaw': isYawCoupled,
+      }"
       aria-labelledby="target-heading"
+      data-testid="target-panel"
+      :data-auto-yaw="isYawCoupled ? 'true' : 'false'"
     >
       <header class="section-heading">
         <div>
@@ -289,7 +196,7 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
           <h2 id="target-heading">{{ t('inspector.targetHeading') }}</h2>
         </div>
         <div class="heading-tools">
-          <span class="solver-chip">DLS</span>
+          <span class="solver-chip">DLS · {{ robotDof }} DOF</span>
           <button
             type="button"
             class="panel-toggle"
@@ -332,7 +239,10 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 
           <div class="target-fields">
             <div v-for="field in targetFields" :key="field.key" class="target-row">
-              <label class="target-label" :for="`target-${field.key}-number`">{{ field.label }}</label>
+              <label class="target-label" :for="`target-${field.key}-number`">
+                {{ field.label }}
+                <span v-if="field.key === 'yawDeg' && isYawCoupled" class="target-auto-tag" :title="t('selection.yawAutoHint')">{{ t('selection.yawAutoShort') }}</span>
+              </label>
               <input
                 class="range target-range"
                 type="range"
@@ -361,11 +271,16 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
               </span>
             </div>
           </div>
+
+          <p v-if="isYawCoupled" class="target-auto-hint" data-testid="target-auto-yaw">
+            <UiIcon name="info" :size="12" />
+            <span>{{ t('selection.yawAutoHint') }}</span>
+          </p>
         </div>
       </div>
 
       <button type="button" class="solve-button" data-testid="solve-ik" @click="emit('solve')">
-        <UiIcon name="target" :size="15" />
+        <UiIcon name="target" :size="14" />
         <span>{{ t('inspector.solve') }}</span>
         <span class="solve-button-code">SOLVE IK <i>→</i></span>
       </button>
@@ -378,16 +293,222 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
         data-testid="ik-status"
         :data-tone="ikFeedback.tone"
       >
-        <span class="feedback-icon"><UiIcon :name="feedbackIcon" :size="14" /></span>
+        <span class="feedback-icon"><UiIcon :name="feedbackIcon" :size="13" /></span>
         <div class="feedback-copy">
           <strong>{{ ikFeedback.title }}</strong>
-          <p v-if="!isTargetCompact">{{ ikFeedback.detail }}</p>
+          <p v-if="!isTargetCompact" :title="ikFeedback.detail">{{ ikFeedback.detail }}</p>
         </div>
       </div>
 
-      <p v-if="!isMobile || targetExpanded" class="target-footnote">
+      <p v-if="!isMobile || targetExpanded" class="target-footnote" :title="targetFootnoteTitle">
         {{ t('inspector.targetFootnoteBefore') }}<code>R<sub>z</sub>(-90°)</code>{{ t('inspector.targetFootnoteAfter') }}
       </p>
+    </section>
+
+    <!-- 2 · 选中对象 -->
+    <section
+      class="data-panel selection-panel"
+      :class="{
+        'is-body-collapsed': isMobile && !selectionExpanded,
+        'is-rotating': isRotating,
+      }"
+      aria-labelledby="selection-heading"
+      data-testid="selection-panel"
+      :data-rotating="isRotating ? 'true' : 'false'"
+      :data-rotation-mode="isRotating ? 'true' : 'false'"
+    >
+      <header class="section-heading">
+        <div>
+          <span class="eyebrow">OBJECT / SELECTION</span>
+          <h2 id="selection-heading">{{ t('selection.heading') }}</h2>
+        </div>
+        <div class="heading-tools">
+          <span v-if="isRotating" class="rotation-mode-tag" data-testid="selection-rotation-mode">{{ t('selection.rotationMode') }}</span>
+          <span
+            v-if="selectionInfo"
+            class="selection-badge"
+            :class="{
+              'is-movable': selectionInfo.movable && selectionInfo.lockState !== 'locked',
+              'is-locked': selectionInfo.lockState === 'locked',
+              'is-invalid': selectionInvalid,
+            }"
+            data-testid="selection-badge"
+          >
+            {{ selectionBadgeText }}
+          </span>
+          <button
+            type="button"
+            class="panel-toggle"
+            :aria-expanded="selectionExpanded"
+            aria-controls="selection-collapse"
+            :aria-label="selectionToggleLabel"
+            :title="selectionToggleLabel"
+            data-testid="selection-panel-toggle"
+            @click="toggleSelection"
+          >
+            <svg class="panel-toggle-chevron" viewBox="0 0 12 8" aria-hidden="true">
+              <path d="M1 1.5 6 6.5l5-5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <div
+        id="selection-collapse"
+        class="mobile-collapse"
+        :class="{ 'is-collapsed': isMobile && !selectionExpanded }"
+        :inert="isMobile && !selectionExpanded ? true : undefined"
+        :aria-hidden="isMobile && !selectionExpanded ? 'true' : undefined"
+      >
+        <div class="mobile-collapse-inner">
+          <div v-if="!selectionInfo" class="selection-empty">
+            <strong>{{ t('selection.emptyTitle') }}</strong>
+            <p>{{ t('selection.emptyDetail') }}</p>
+          </div>
+
+          <template v-else>
+            <div class="selection-identity">
+              <span class="selection-code">{{ selectionInfo.code }}</span>
+              <div>
+                <strong data-testid="selection-name">{{ selectionInfo.name }}</strong>
+                <small>{{ selectionInfo.kind }}</small>
+              </div>
+            </div>
+
+            <div v-if="selectionInfo.position" class="selection-coords">
+              <span class="coord-caption">{{ t('selection.worldPos') }}</span>
+              <div class="selection-coord-grid" data-testid="selection-position">
+                <span>X <b>{{ fmt(selectionInfo.position[0], 3) }}</b></span>
+                <span>Y <b>{{ fmt(selectionInfo.position[1], 3) }}</b></span>
+                <span>Z <b>{{ fmt(selectionInfo.position[2], 3) }}</b></span>
+              </div>
+            </div>
+
+            <div
+              v-if="showOrientation"
+              class="selection-orientation"
+              data-testid="selection-orientation"
+              :data-target="selectionInfo.isTarget ? 'true' : 'false'"
+            >
+              <span class="coord-caption">{{ t('selection.orientation') }}</span>
+              <div v-if="selectionInfo.isTarget" class="selection-orientation-values">
+                <span>YAW <b>{{ fmt(target.yawDeg, 1) }}°</b></span>
+                <span v-if="isYawCoupled" class="selection-auto-tag" :title="t('selection.yawAutoHint')">{{ t('selection.yawAutoShort') }}</span>
+              </div>
+              <div v-else class="selection-orientation-values">
+                <span>RX <b>{{ orientationDisplay?.rx ?? '0.0' }}°</b></span>
+                <span>RY <b>{{ orientationDisplay?.ry ?? '0.0' }}°</b></span>
+                <span>RZ <b>{{ orientationDisplay?.rz ?? '0.0' }}°</b></span>
+              </div>
+            </div>
+
+            <div v-if="showLockState || showContainerCount" class="selection-meta-row">
+              <span
+                v-if="showLockState"
+                class="selection-pill"
+                :class="{ 'is-locked': selectionLocked }"
+                data-testid="selection-lock-state"
+                :data-locked="selectionLocked ? 'true' : 'false'"
+                :title="t('selection.lockState')"
+              >
+                <UiIcon :name="selectionLocked ? 'lock' : 'unlock'" :size="11" />
+                <span>{{ selectionLocked ? t('selection.lockLocked') : t('selection.lockUnlocked') }}</span>
+              </span>
+              <span
+                v-if="showContainerCount"
+                class="selection-pill selection-pill--count"
+                data-testid="selection-container-count"
+                :data-count="selectionInfo.containerCount ?? 0"
+                :title="t('objects.containerCountTitle', { count: selectionInfo.containerCount ?? 0 })"
+              >
+                <span class="selection-pill-label">{{ t('selection.containerCount') }}</span>
+                <strong>OUT {{ containerValue }}</strong>
+              </span>
+            </div>
+
+            <div
+              v-if="canRotate || canDrag"
+              class="selection-hints"
+              data-testid="selection-hint"
+              :data-rotating="isRotating ? 'true' : 'false'"
+            >
+              <p
+                v-if="canRotate"
+                class="selection-hint selection-hint--rotate"
+                :class="{ 'is-rotating': isRotating }"
+              >
+                <UiIcon name="info" :size="12" />
+                <span>{{ rotateHintText }}</span>
+              </p>
+              <p v-if="canDrag" class="selection-hint selection-hint--drag">
+                {{ dragHintText }}
+              </p>
+            </div>
+          </template>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3 · 末端位姿（压缩为位置 / 姿态两行内联） -->
+    <section
+      class="data-panel pose-panel"
+      :class="{ 'is-body-collapsed': isMobile && !poseExpanded }"
+      aria-labelledby="tcp-heading"
+      data-testid="pose-panel"
+    >
+      <header class="section-heading">
+        <div>
+          <span class="eyebrow">END EFFECTOR · LIVE</span>
+          <h2 id="tcp-heading">{{ t('inspector.tcpHeading') }}</h2>
+        </div>
+        <div class="heading-tools">
+          <span class="frame-chip">BASE FRAME</span>
+          <button
+            type="button"
+            class="panel-toggle"
+            :aria-expanded="poseExpanded"
+            aria-controls="pose-collapse"
+            :aria-label="poseToggleLabel"
+            :title="poseToggleLabel"
+            data-testid="pose-panel-toggle"
+            @click="togglePose"
+          >
+            <svg class="panel-toggle-chevron" viewBox="0 0 12 8" aria-hidden="true">
+              <path d="M1 1.5 6 6.5l5-5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <div
+        id="pose-collapse"
+        class="mobile-collapse"
+        :class="{ 'is-collapsed': isMobile && !poseExpanded }"
+        :inert="isMobile && !poseExpanded ? true : undefined"
+        :aria-hidden="isMobile && !poseExpanded ? 'true' : undefined"
+      >
+        <div class="mobile-collapse-inner">
+          <div class="pose-rows">
+            <div class="pose-row">
+              <span class="pose-caption">{{ t('inspector.positionCaption') }}<i>m</i></span>
+              <div class="pose-values">
+                <span class="pose-value"><em>X</em><strong data-testid="tcp-x">{{ fmt(tcpPosition[0], 3) }}</strong></span>
+                <span class="pose-value"><em>Y</em><strong data-testid="tcp-y">{{ fmt(tcpPosition[1], 3) }}</strong></span>
+                <span class="pose-value"><em>Z</em><strong data-testid="tcp-z">{{ fmt(tcpPosition[2], 3) }}</strong></span>
+              </div>
+            </div>
+            <div class="pose-row">
+              <span class="pose-caption">{{ t('inspector.orientationCaption') }}<i>°</i></span>
+              <div class="pose-values">
+                <span class="pose-value"><em>RX</em><strong data-testid="tcp-rx">{{ fmt(tcpEulerDeg[0], 1) }}</strong></span>
+                <span class="pose-value"><em>RY</em><strong data-testid="tcp-ry">{{ fmt(tcpEulerDeg[1], 1) }}</strong></span>
+                <span class="pose-value"><em>RZ</em><strong data-testid="tcp-rz">{{ fmt(tcpEulerDeg[2], 1) }}</strong></span>
+              </div>
+            </div>
+          </div>
+          <p class="pose-note" :title="t('inspector.frameNote')">{{ t('inspector.frameNote') }}</p>
+        </div>
+      </div>
     </section>
   </aside>
 </template>
@@ -396,25 +517,29 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 .inspector {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 12px;
+  gap: 6px;
+  padding: 8px 10px;
   background: var(--color-surface);
   min-width: 0;
   overflow-y: auto;
 }
 
 .data-panel {
-  padding: 13px 13px 12px;
+  padding: 8px 10px 9px;
   background: var(--color-surface-sunken);
   border: 1px solid var(--color-border-subtle);
   border-radius: 1px;
   position: relative;
 }
 
+.data-panel .section-heading {
+  margin-bottom: 6px;
+}
+
 .heading-tools {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex: none;
 }
 
@@ -427,22 +552,27 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
   position: absolute;
   top: -1px;
   left: -1px;
-  width: 24px;
+  width: 22px;
   height: 1px;
   background: var(--color-accent);
+}
+
+.target-panel.is-auto-yaw::before {
+  width: 34px;
 }
 
 .frame-chip,
 .solver-chip {
   align-self: flex-start;
   flex: none;
-  padding: 3px 6px;
+  padding: 2px 5px;
   border: 1px solid var(--color-border-subtle);
   color: var(--color-text-tertiary);
   font-family: var(--font-mono);
-  font-size: 8.5px;
-  letter-spacing: 0.08em;
-  line-height: 1.1;
+  font-size: 8px;
+  letter-spacing: 0.06em;
+  line-height: 1.15;
+  white-space: nowrap;
 }
 
 .solver-chip {
@@ -451,93 +581,17 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
   background: var(--color-accent-subtle);
 }
 
-.coord-group + .coord-group {
-  margin-top: 12px;
-  padding-top: 11px;
-  border-top: 1px solid var(--color-border-subtle);
-}
-
-.coord-caption {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  margin-bottom: 6px;
-  color: var(--color-text-tertiary);
-  font-family: var(--font-mono);
-  font-size: 9px;
-  letter-spacing: 0.05em;
-}
-
-.coord-unit {
-  color: var(--color-text-tertiary);
-  font-size: 8.5px;
-  letter-spacing: 0.02em;
-}
-
-.coord-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 5px;
-}
-
-.coord-cell {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding: 7px 8px 8px;
-  background: var(--color-surface);
-  border: 1px solid var(--color-border-subtle);
-  min-width: 0;
-}
-
-.coord-axis {
-  color: var(--color-text-tertiary);
-  font-family: var(--font-mono);
-  font-size: 8.5px;
-  letter-spacing: 0.08em;
-}
-
-.coord-cell strong {
-  color: var(--color-text-primary);
-  font-family: var(--font-numeric);
-  font-size: 15px;
-  line-height: 1.1;
-  font-weight: 550;
-  letter-spacing: -0.035em;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.frame-note {
-  display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  margin-top: 11px;
-  padding-top: 9px;
-  border-top: 1px solid var(--color-border-subtle);
-  color: var(--color-text-tertiary);
-  font-size: 10px;
-  line-height: 1.55;
-}
-
-.frame-note-mark {
-  width: 4px;
-  height: 4px;
-  flex: none;
-  margin-top: 4px;
-  background: var(--color-accent);
-}
+/* ------------------------------------------------------------ target panel */
 
 .preset-row {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 5px;
-  margin-bottom: 12px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  margin-bottom: 7px;
 }
 
 .preset-button {
-  height: 28px;
+  height: 26px;
   border: 1px solid var(--color-border-subtle);
   border-radius: 1px;
   background: var(--color-surface);
@@ -549,27 +603,17 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
   transition:
     color var(--motion-fast) ease,
     border-color var(--motion-fast) ease,
-    background-color var(--motion-fast) ease,
-    transform var(--motion-base) var(--ease-spring),
-    box-shadow var(--motion-base) ease;
+    background-color var(--motion-fast) ease;
 }
 
 .preset-button:hover {
   border-color: var(--color-accent-border);
   color: var(--color-accent);
   background: var(--color-accent-subtle);
-  transform: translateY(-1px);
-  box-shadow: 0 3px 8px color-mix(in srgb, var(--color-accent) 14%, transparent);
 }
 
 .preset-button:active {
-  transform: scale(0.96);
-}
-
-.preset-button:focus-visible {
-  border-color: var(--color-accent-border);
-  color: var(--color-accent);
-  background: var(--color-accent-subtle);
+  background: var(--color-surface-active);
 }
 
 .preset-button.is-matching {
@@ -586,26 +630,40 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 .target-fields {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
 }
 
 .target-row {
   display: grid;
-  grid-template-columns: 31px minmax(0, 1fr) 77px;
+  grid-template-columns: 36px minmax(0, 1fr) 74px;
   align-items: center;
-  column-gap: 8px;
+  column-gap: 7px;
 }
 
 .target-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   color: var(--color-text-tertiary);
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: 9px;
   letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.target-auto-tag {
+  padding: 0 2px;
+  border: 1px solid var(--color-info-border);
+  color: var(--color-info);
+  font-family: var(--font-mono);
+  font-size: 7px;
+  line-height: 1.25;
+  letter-spacing: 0.02em;
 }
 
 .target-range {
   width: 100%;
-  height: 17px;
+  height: 16px;
   margin: 0;
   padding: 0;
   appearance: none;
@@ -679,15 +737,15 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 }
 
 .target-number {
-  width: 55px;
-  height: 27px;
+  width: 52px;
+  height: 24px;
   padding: 0 4px;
   border: 1px solid var(--color-border-subtle);
   border-radius: 1px;
   background: var(--color-surface);
   color: var(--color-text-primary);
   font-family: var(--font-numeric);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 550;
   text-align: right;
   font-variant-numeric: tabular-nums;
@@ -703,59 +761,61 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 }
 
 .target-unit {
-  width: 15px;
+  width: 14px;
   color: var(--color-text-tertiary);
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 8.5px;
   text-align: right;
+}
+
+.target-auto-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin: 6px 0 0;
+  padding: 4px 6px;
+  border: 1px solid var(--color-info-border);
+  background: var(--color-info-surface);
+  color: var(--color-text-secondary);
+  font-size: 9.5px;
+  line-height: 1.45;
+}
+
+.target-auto-hint .ui-icon {
+  flex: none;
+  margin-top: 1px;
+  color: var(--color-info);
 }
 
 .solve-button {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   width: 100%;
-  height: 38px;
-  margin-top: 13px;
-  padding: 0 10px 0 12px;
+  height: 32px;
+  margin-top: 8px;
+  padding: 0 9px 0 10px;
   border: 1px solid var(--color-accent);
   border-radius: 1px;
   background: var(--color-accent);
   color: var(--color-on-accent);
   font-family: inherit;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 650;
   letter-spacing: 0.03em;
   cursor: pointer;
   transition:
     background-color var(--motion-fast) ease,
-    border-color var(--motion-fast) ease,
-    transform var(--motion-base) var(--ease-spring),
-    box-shadow var(--motion-base) ease;
+    border-color var(--motion-fast) ease;
 }
 
 .solve-button:hover {
   background: var(--color-accent-hover);
   border-color: var(--color-accent-hover);
-  transform: translateY(-1px);
-  box-shadow: 0 5px 14px color-mix(in srgb, var(--color-accent) 24%, transparent);
 }
 
 .solve-button:active {
   background: var(--color-accent-active);
-  transform: translateY(0) scale(0.985);
-}
-
-.solve-button .ui-icon {
-  transition: transform var(--motion-base) var(--ease-spring);
-}
-
-.solve-button:hover .ui-icon {
-  transform: rotate(10deg) scale(1.08);
-}
-
-.solve-button:hover .solve-button-code i {
-  transform: translateX(3px);
 }
 
 .solve-button:focus-visible {
@@ -766,7 +826,7 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 .solve-button-code {
   margin-left: auto;
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 8.5px;
   font-weight: 600;
   letter-spacing: 0.06em;
   opacity: 0.78;
@@ -776,25 +836,24 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
   display: inline-block;
   font-style: normal;
   margin-left: 3px;
-  transition: transform var(--motion-base) var(--ease-out);
 }
 
 .ik-feedback {
   display: flex;
-  gap: 8px;
-  margin-top: 10px;
-  padding: 8px 9px;
+  gap: 7px;
+  margin-top: 7px;
+  padding: 6px 8px;
   border: 1px solid var(--color-border-subtle);
   border-left-width: 2px;
   background: var(--color-surface);
   transition:
-    background-color var(--motion-base) ease,
-    border-color var(--motion-base) ease;
+    background-color var(--motion-fast) ease,
+    border-color var(--motion-fast) ease;
 }
 
 .ik-feedback.is-compact {
-  margin-top: 8px;
-  padding: 7px 9px;
+  margin-top: 6px;
+  padding: 5px 7px;
 }
 
 .ik-feedback.is-compact .feedback-icon {
@@ -812,16 +871,16 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 
 .feedback-copy strong {
   display: block;
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 1.3;
   font-weight: 650;
   letter-spacing: 0.01em;
 }
 
 .feedback-copy p {
-  margin: 4px 0 0;
-  font-size: 10px;
-  line-height: 1.55;
+  margin: 2px 0 0;
+  font-size: 9.5px;
+  line-height: 1.45;
   color: var(--color-text-tertiary);
 }
 
@@ -876,19 +935,102 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 }
 
 .target-footnote {
-  margin: 8px 0 0;
+  margin: 5px 0 0;
+  overflow: hidden;
   color: var(--color-text-tertiary);
-  font-size: 9.5px;
-  line-height: 1.6;
+  font-size: 8.5px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .target-footnote code {
-  padding: 1px 3px;
+  padding: 0 2px;
   background: var(--color-surface);
   border: 1px solid var(--color-border-subtle);
   color: var(--color-text-secondary);
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 8px;
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------ pose panel */
+
+.pose-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pose-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pose-caption {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  flex: none;
+  width: 88px;
+  color: var(--color-text-tertiary);
+  font-family: var(--font-mono);
+  font-size: 7.5px;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+}
+
+.pose-caption i {
+  font-style: normal;
+  font-size: 7px;
+  opacity: 0.8;
+}
+
+.pose-values {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.pose-value {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  min-width: 0;
+}
+
+.pose-value em {
+  color: var(--color-text-tertiary);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  font-style: normal;
+  letter-spacing: 0.04em;
+}
+
+.pose-value strong {
+  color: var(--color-text-primary);
+  font-family: var(--font-numeric);
+  font-size: 11.5px;
+  line-height: 1.1;
+  font-weight: 550;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pose-note {
+  margin: 5px 0 0;
+  overflow: hidden;
+  color: var(--color-text-tertiary);
+  font-size: 8.5px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -900,12 +1042,8 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
     border-top: 1px solid var(--color-border-subtle);
   }
 
-  .target-panel {
-    order: -1;
-  }
-
   .data-panel {
-    padding: 12px 13px;
+    padding: 10px 12px;
   }
 
   .data-panel.is-body-collapsed .section-heading {
@@ -921,33 +1059,236 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
   }
 
   .solve-button {
+    height: 40px;
     margin-top: 8px;
+    font-size: 12.5px;
   }
 
   .preset-button {
-    height: 36px;
+    height: 34px;
     font-size: 12px;
   }
 
+  .target-row {
+    grid-template-columns: 40px minmax(0, 1fr) 82px;
+    column-gap: 8px;
+  }
+
+  .target-label {
+    font-size: 10px;
+  }
+
   .target-number {
-    height: 34px;
-    font-size: 12.5px;
+    width: 58px;
+    height: 32px;
+    font-size: 12px;
   }
 
   .target-range {
-    height: 24px;
-  }
-
-  .solve-button {
-    height: 42px;
+    height: 22px;
   }
 
   .feedback-copy strong {
-    font-size: 12.5px;
+    font-size: 12px;
   }
 
   .feedback-copy p {
+    font-size: 10.5px;
+  }
+
+  .target-footnote {
+    overflow: visible;
+    white-space: normal;
+    font-size: 9.5px;
+  }
+
+  .pose-caption {
+    width: 98px;
+    font-size: 8.5px;
+  }
+
+  .pose-value strong {
+    font-size: 12.5px;
+  }
+
+  .pose-note {
+    overflow: visible;
+    white-space: normal;
+    font-size: 9.5px;
+  }
+}
+
+/* 1366×768 等矮视口：进一步压缩右栏，让目标 / 选中 / 末端三块尽量一屏看全。 */
+@media (min-width: 1025px) and (max-height: 820px) {
+  .inspector {
+    gap: 4px;
+    padding: 6px 9px;
+  }
+
+  .data-panel {
+    padding: 6px 9px 7px;
+  }
+
+  .data-panel .section-heading {
+    margin-bottom: 4px;
+  }
+
+  .data-panel .section-heading h2 {
+    margin-top: 2px;
+    font-size: 13px;
+  }
+
+  .data-panel .eyebrow {
+    font-size: 8px;
+  }
+
+  .frame-chip,
+  .solver-chip {
+    padding: 1px 4px;
+    font-size: 7.5px;
+  }
+
+  .preset-row {
+    gap: 3px;
+    margin-bottom: 5px;
+  }
+
+  .preset-button {
+    height: 22px;
+    font-size: 10.5px;
+  }
+
+  .target-fields {
+    gap: 2px;
+  }
+
+  .target-row {
+    grid-template-columns: 32px minmax(0, 1fr) 70px;
+    column-gap: 6px;
+  }
+
+  .target-label {
+    font-size: 8.5px;
+  }
+
+  .target-range {
+    height: 13px;
+  }
+
+  .target-number {
+    width: 49px;
+    height: 21px;
+    font-size: 10.5px;
+  }
+
+  .target-auto-hint {
+    margin-top: 4px;
+    padding: 3px 5px;
+    font-size: 9px;
+    line-height: 1.35;
+  }
+
+  .solve-button {
+    height: 27px;
+    margin-top: 5px;
     font-size: 11px;
+  }
+
+  .solve-button-code {
+    font-size: 8px;
+  }
+
+  .ik-feedback {
+    gap: 6px;
+    margin-top: 5px;
+    padding: 4px 7px;
+  }
+
+  .feedback-copy strong {
+    font-size: 10.5px;
+  }
+
+  .feedback-copy p {
+    font-size: 9px;
+    line-height: 1.35;
+  }
+
+  .target-footnote {
+    display: none;
+  }
+
+  .selection-identity {
+    padding: 3px 6px;
+  }
+
+  .selection-identity strong {
+    font-size: 11px;
+  }
+
+  .selection-coords {
+    margin-top: 4px;
+  }
+
+  .selection-panel .coord-caption {
+    margin-bottom: 2px;
+  }
+
+  .selection-coord-grid span {
+    padding: 2px 5px;
+  }
+
+  .selection-orientation {
+    margin-top: 4px;
+    padding-top: 4px;
+  }
+
+  .selection-meta-row {
+    margin-top: 4px;
+  }
+
+  .selection-hints {
+    gap: 2px;
+    margin-top: 4px;
+  }
+
+  .selection-hint {
+    font-size: 9px;
+    line-height: 1.4;
+  }
+
+  .pose-rows {
+    gap: 2px;
+  }
+
+  .pose-caption {
+    width: 82px;
+    font-size: 7px;
+  }
+
+  .pose-value strong {
+    font-size: 11px;
+  }
+
+  .pose-note {
+    margin-top: 3px;
+    font-size: 8px;
+  }
+}
+
+@media (min-width: 1025px) and (max-height: 750px) {
+  .feedback-copy p {
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 1;
+  }
+
+  .target-auto-hint {
+    padding: 2px 5px;
+  }
+
+  .pose-note {
+    display: none;
   }
 }
 </style>

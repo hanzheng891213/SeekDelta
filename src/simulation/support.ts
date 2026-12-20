@@ -1,4 +1,11 @@
-import { assetDefinition, getWorkbenchLeftEdge, getWorkbenchRightEdge, type AssetInstance } from '../domain/assets'
+import {
+  assetDefinition,
+  getWorkbenchBackEdge,
+  getWorkbenchFrontEdge,
+  getWorkbenchLeftEdge,
+  getWorkbenchRightEdge,
+  type AssetInstance,
+} from '../domain/assets'
 import type { CellDefinition } from '../domain/cell'
 import type { Quat, Vec3 } from '../domain/math'
 import { obbAxes, type OBB } from './collision'
@@ -18,7 +25,11 @@ export interface WorldRay {
   direction: Vec3
 }
 
-/** 所有可承托物体的水平顶面；传送带位于台面上方，料箱只取内底。 */
+/**
+ * 所有可承托物体的水平顶面：台面（随 Z 向宽度）、传送带（随传送带偏移）、料箱内底（随料箱偏移）
+ * 与场景中其余物体的顶面。容器只参与碰撞、不参与支撑，因此不在列表中。
+ * 传入派生 cell（`getCellForWidth` / `getCellForState`）即可让移动后的传送带/料箱与加宽台面生效。
+ */
 export function getSupportSurfaces(
   cell: CellDefinition,
   assets: readonly AssetInstance[],
@@ -31,8 +42,8 @@ export function getSupportSurfaces(
       topY: cell.tableTopY,
       minX: getWorkbenchLeftEdge(cell),
       maxX: getWorkbenchRightEdge(cell),
-      minZ: -cell.workbench.topSize[2] / 2,
-      maxZ: cell.workbench.topSize[2] / 2,
+      minZ: getWorkbenchBackEdge(cell),
+      maxZ: getWorkbenchFrontEdge(cell),
     },
     {
       id: 'conveyor',

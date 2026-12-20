@@ -4,7 +4,7 @@
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
-  "description": "SeekDelta：面向机械臂运动方案变更影响分析与回归验证的系统；首版 AXIS-6R 为 6R 运动学 3D 仿真工作台",
+  "description": "SeekDelta：面向机械臂运动方案变更影响分析与回归验证的系统；支持 AXIS-3R / 6R / 6R WIDE / 7R 的运动学、避障与体积物理仿真工作台",
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
@@ -13,7 +13,9 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:browser": "node scripts/browser-walkthrough.mjs",
+    "test:cua": "node scripts/cua-walkthrough.mjs",
     "bench:compute": "tsx scripts/benchmark-compute.ts",
+    "bench:multi-robot": "tsx scripts/benchmark-multi-robot.ts",
     "notices": "node scripts/generate-third-party-notices.mjs",
     "verify": "npm run test && npm run build"
   },

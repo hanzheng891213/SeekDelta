@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
@@ -117,7 +117,8 @@ describe('统一主题色源', () => {
         files.push(relative.replaceAll('\\', '/'))
       }
     }
-    for (const target of targets) walk(target)
+    // 静态资源目录可能不存在（例如 favicon 改为运行时生成），跳过缺失目标但仍检查其余源码。
+    for (const target of targets) if (existsSync(join(root, target))) walk(target)
     const allowed = new Set(['css/theme.css'])
     const literal = /#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(|0x[0-9a-fA-F]{6}\b/g
     const offenders = files

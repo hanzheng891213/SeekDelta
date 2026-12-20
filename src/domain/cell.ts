@@ -62,6 +62,8 @@ export interface CellDefinition {
     width: number
     beltTopY: number
     height: number
+    /** 传送带末端固定容器：属于传送带的一部分，随传送带平移。 */
+    container: ConveyorContainerDefinition
   }
   obstacle: {
     position: Vec3
@@ -79,6 +81,58 @@ export interface CellDefinition {
   }
 }
 
+/** 传送带末端收集容器尺寸（m）。中心位于 endX + offsetX，贴台面放置。 */
+export interface ConveyorContainerDefinition {
+  offsetX: number
+  length: number
+  width: number
+  height: number
+  wall: number
+}
+
+/** 传送带末端容器几何常量；随传送带整体平移，贴在工作台面上（baseY = tableTopY）。 */
+export const CONVEYOR_CONTAINER = {
+  offsetX: 0.12,
+  length: 0.24,
+  width: 0.38,
+  height: 0.3,
+  wall: 0.016,
+} as const satisfies ConveyorContainerDefinition
+
+export interface ConveyorContainerLayout {
+  center: Vec3
+  size: Vec3
+  inletX: number
+  inletY: number
+  topY: number
+  baseY: number
+  wall: number
+}
+
+/**
+ * 容器世界几何；渲染、碰撞、支撑与收集判定共用。
+ * 容器中心位于传送带末端外侧 `endX + offsetX`，与传送带同中心 Z，随传送带偏移一起移动；
+ * `inletX`/`inletY` 是皮带把工件送进容器的入口位置，`topY` 为容器顶面（不参与支撑面）。
+ */
+export function getConveyorContainerLayout(cell: CellDefinition): ConveyorContainerLayout {
+  const container = cell.conveyor.container
+  const baseY = cell.tableTopY
+  const centerX = cell.conveyor.endX + container.offsetX
+  const centerZ = cell.conveyor.centerZ
+  return {
+    center: [centerX, baseY + container.height / 2, centerZ],
+    size: [container.length, container.height, container.width],
+    inletX: cell.conveyor.endX,
+    inletY: cell.conveyor.beltTopY,
+    topY: baseY + container.height,
+    baseY,
+    wall: container.wall,
+  }
+}
+
+/** 工作台台面 X 向长度固定 2.80 m；“变宽”只沿 Z 向前后对称扩展。 */
+export const WORKBENCH_LENGTH_X = 2.8
+
 /** 全部长度单位 m，方位为世界 Y-up，基座位于工作台面左后侧。 */
 export const WORKCELL: CellDefinition = {
   id: 'A-01',
@@ -88,7 +142,7 @@ export const WORKCELL: CellDefinition = {
   tableTopY: 0.78,
   workbench: {
     centerX: 0.25,
-    topSize: [2.8, 0.06, 1.5],
+    topSize: [WORKBENCH_LENGTH_X, 0.06, 1.5],
     thickness: 0.065,
     topY: 0.78,
   },
@@ -108,6 +162,7 @@ export const WORKCELL: CellDefinition = {
     width: 0.34,
     beltTopY: 0.86,
     height: 0.055,
+    container: CONVEYOR_CONTAINER,
   },
   obstacle: {
     position: [0.36, 0.78, 0.035],
@@ -125,6 +180,10 @@ export const WORKCELL: CellDefinition = {
   },
 }
 
+/**
+ * 兼容默认场景的工件静止位置：料箱内底与默认目标（传送带带面）中心。
+ * 目标允许放在台面后，实际规划以调用方传入的目标位姿为准，这里仅用于默认场景与旧入口。
+ */
 export function getWorkpieceRestPose(cell: CellDefinition): { bin: Vec3; placed: Vec3 } {
   const bin = [
     cell.bin.position[0],

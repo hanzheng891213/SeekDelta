@@ -1,10 +1,14 @@
 import {
   assetDefinition,
+  azimuthFromBase,
+  getWorkbenchBackEdge,
+  getWorkbenchFrontEdge,
   getWorkbenchLeftEdge,
   getWorkbenchRightEdge,
   yawQuaternion,
   type AssetCategory,
   type AssetDefinition,
+  type AssetInstance,
 } from '../domain/assets'
 import type { CellDefinition } from '../domain/cell'
 import type { Quat, Vec3 } from '../domain/math'
@@ -23,10 +27,13 @@ import {
   type SupportSurface,
   type WorldRay,
 } from './support'
-import type { AssetInstance } from '../domain/assets'
 
 export const DRAG_HOVER_LIFT = 0.025
 export const SPAWN_DROP_LIFT = 0.055
+/** 掉台判定：中心越出台面 XZ 边界的外扩容差（m）。 */
+export const OFF_WORKBENCH_EDGE_MARGIN = 0.02
+/** 掉台判定：底面低于台面的容差（m）；超过即视为跌落。 */
+export const OFF_WORKBENCH_DROP_TOLERANCE = 0.03
 
 function pointOnPlaneY(ray: WorldRay, planeY: number): Vec3 | null {
   if (Math.abs(ray.direction[1]) < 1e-8) return null
@@ -69,6 +76,27 @@ export function resolveAssetDragPosition(
 
 function surfaceYFallback(surfaces: readonly SupportSurface[], fallbackY: number): number {
   return surfaces.find((surface) => surface.kind === 'table')?.topY ?? fallbackY
+}
+
+/**
+ * 物体是否已掉出工作台：
+ * - 中心越出台面 XZ 边界外扩 0.02 m；或
+ * - 底面低于 `tableTopY - 0.03 m`（从边缘翻落或已落到地面）。
+ * 料箱内底、传送带带面与容器都位于台面范围内且高于/贴近台面，正常放置不会误判。
+ */
+export function isAssetOffWorkbench(asset: AssetInstance, cell: CellDefinition): boolean {
+  const definition = assetDefinition(asset.kind)
+  const [x, , z] = asset.position
+  if (
+    x < getWorkbenchLeftEdge(cell) - OFF_WORKBENCH_EDGE_MARGIN ||
+    x > getWorkbenchRightEdge(cell) + OFF_WORKBENCH_EDGE_MARGIN ||
+    z < getWorkbenchBackEdge(cell) - OFF_WORKBENCH_EDGE_MARGIN ||
+    z > getWorkbenchFrontEdge(cell) + OFF_WORKBENCH_EDGE_MARGIN
+  ) {
+    return true
+  }
+  const bottom = asset.position[1] - worldHalfHeight(definition.dims, asset.quaternion)
+  return bottom < cell.tableTopY - OFF_WORKBENCH_DROP_TOLERANCE
 }
 
 export interface TargetDragResult {
@@ -115,11 +143,19 @@ export function resolveTargetDragPosition(
   return { hoverPosition, restPosition, yawQuaternion: quat, surfaceY, onSupport: hit !== null, supported }
 }
 
+export interface SpawnPose {
+  /** 落点中心（含 SPAWN_DROP_LIFT 的投放高度，松手后由物理沉降落到台面）。 */
+  position: Vec3
+  /** 落点相对机械臂基座的方位角（rad）：`atan2(-(z - bz), x - bx)`，作为新增实体的初始偏航。 */
+  yawRad: number
+}
+
 /**
  * 在工作台上寻找一个确定性的空闲落点。工件优先放在机械臂较易到达的左侧空区，
  * 障碍物优先放在远离夹爪作业线的右侧空区；只接受台面单独承托且不碰撞固定环境/其他物体的位置。
+ * 返回落点与初始偏航（落点相对基座方位角），使 3R 取件工具偏航与工件朝向一致。
  */
-export function findSpawnPosition(
+export function findSpawnPose(
   definition: AssetDefinition,
   cell: CellDefinition,
   assets: readonly AssetInstance[],
@@ -127,7 +163,7 @@ export function findSpawnPosition(
   robot: RobotDefinition,
   joints: readonly number[],
   category: AssetCategory,
-): Vec3 | null {
+): SpawnPose | null {
   const left = getWorkbenchLeftEdge(cell) + 0.15
   const right = getWorkbenchRightEdge(cell) - 0.15
   const depthHalf = cell.workbench.topSize[2] / 2 - 0.13
@@ -168,8 +204,10 @@ export function findSpawnPosition(
   candidates.sort((a, b) => a.score - b.score || b.x - a.x || b.z - a.z)
 
   const surfaces = getSupportSurfaces(cell, assets)
-  const quat = yawQuaternion(0)
   for (const candidate of candidates) {
+    // 实际投放时实体会按落点方位角偏航，因此用同样的朝向做支撑与碰撞校验。
+    const yawRad = azimuthFromBase(cell, candidate.x, candidate.z)
+    const quat = yawQuaternion(yawRad)
     const restCenter = findStableRestCenter(candidate.x, candidate.z, definition.dims, quat, surfaces)
     if (!restCenter) continue
     if (Math.abs(restCenter[1] - definition.dims[1] / 2 - cell.tableTopY) > 0.001) continue
@@ -184,7 +222,23 @@ export function findSpawnPosition(
       staticColliders,
     })
     if (blockers.length > 0) continue
-    return [restCenter[0], restCenter[1] + SPAWN_DROP_LIFT, restCenter[2]]
+    return {
+      position: [restCenter[0], restCenter[1] + SPAWN_DROP_LIFT, restCenter[2]],
+      yawRad,
+    }
   }
   return null
+}
+
+/** 兼容旧调用：仅返回落点位置；新代码应使用 `findSpawnPose` 并应用其 `yawRad`。 */
+export function findSpawnPosition(
+  definition: AssetDefinition,
+  cell: CellDefinition,
+  assets: readonly AssetInstance[],
+  staticColliders: readonly StaticCollider[],
+  robot: RobotDefinition,
+  joints: readonly number[],
+  category: AssetCategory,
+): Vec3 | null {
+  return findSpawnPose(definition, cell, assets, staticColliders, robot, joints, category)?.position ?? null
 }

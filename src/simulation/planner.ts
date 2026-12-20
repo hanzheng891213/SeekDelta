@@ -6,7 +6,7 @@ import {
   type AssetInstance,
 } from '../domain/assets'
 import { getWorkpieceRestPose, type CellDefinition } from '../domain/cell'
-import { clamp, degToRad, type Pose, type Quat, type Vec3 } from '../domain/math'
+import { clamp, degToRad, wrapAngle, type Pose, type Quat, type Vec3 } from '../domain/math'
 import type {
   CompiledSequence,
   CompiledStep,
@@ -16,7 +16,6 @@ import type {
   WorkpieceState,
 } from '../domain/motion'
 import {
-  HOME_JOINTS_DEG,
   clampToLimits,
   gripperApertureForWidth,
   isWithinLimits,
@@ -53,6 +52,9 @@ export type PlanFailureCode =
   | 'path-blocked'
   | 'moveL-failed'
   | 'joint-limit'
+  | 'validation-failed'
+  | 'scene-changed'
+  | 'workpiece-collected'
 
 export interface PlanFailure {
   code: PlanFailureCode
@@ -72,6 +74,7 @@ export interface PlanRequest {
   /** 本次规划从机械臂当前关节角出发。 */
   startJoints: readonly number[]
   sampleInterval?: number
+  /** 安全位；缺省使用 robot.homeJointsDeg。 */
   homeJoints?: readonly number[]
 }
 
@@ -109,10 +112,15 @@ const MOVEL_LINEAR_SPEED_M_S = 0.16
 const GRIPPER_STEP_SECONDS = 0.4
 const APPROACH_CLEARANCES = [0.14, 0.2, 0.26, 0.34, 0.42] as const
 const SEED_LIMIT = 56
-const HOME = HOME_JOINTS_DEG.map(degToRad)
 
 function smoothStep(u: number): number {
   return u * u * (3 - 2 * u)
+}
+
+/** smoothStep 的反函数：给定归一化路程 s∈[0,1]，求对应的时间进度 u。 */
+function inverseSmoothStep(s: number): number {
+  const value = Math.min(1, Math.max(0, s))
+  return 0.5 - Math.sin(Math.asin(1 - 2 * value) / 3)
 }
 
 function maxJointDelta(a: readonly number[], b: readonly number[]): number {
@@ -155,7 +163,8 @@ function basePose(worldPosition: Vec3, quaternion: Quat, cell: CellDefinition): 
   }
 }
 
-function yawOfQuaternion(quaternion: Quat): number {
+/** 从绕 Y 朝向的四元数提取偏航（YXZ 欧拉 y）。 */
+export function yawOfQuaternion(quaternion: Quat): number {
   const euler = new Euler().setFromQuaternion(quatFromTuple(quaternion), 'YXZ')
   return euler.y
 }
@@ -423,7 +432,7 @@ function simplifyPath(
 
 /**
  * 确定性 RRT-Connect：先在 C 空间尝试直线 / 经安全位的确定性路线，失败后用固定随机种子采样，
- * 并用连续碰撞检查与捷径平滑返回无碰撞关节路点。
+ * 并用连续碰撞检查与捷径平滑返回无碰撞关节路点。关节维数、限位与腕部滚转轴按 robot 通用处理。
  */
 function planJointPath(
   start: readonly number[],
@@ -462,7 +471,9 @@ function planJointPath(
     const wideWrist = rng() < 0.14
     for (let index = 0; index < robot.joints.length; index += 1) {
       const joint = robot.joints[index]
-      if ((index === 3 || index === 5) && !wideWrist) {
+      // 滚转轴（X）在大多数采样中收窄范围，俯仰/回转轴全范围采样；3R/7R 同样适用。
+      const isRoll = Math.abs(joint.axis[0]) > 0.5
+      if (isRoll && !wideWrist) {
         q[index] = clamp((rng() * 2 - 1) * 0.85, joint.min + 0.01, joint.max - 0.01)
       } else {
         q[index] = joint.min + rng() * (joint.max - joint.min)
@@ -563,13 +574,243 @@ export function emptySequence(homeJoints: readonly number[], sampleInterval = 0.
       moveLMaxPositionError: 0,
       moveLMaxOrientationError: 0,
       warnings: ['尚未生成轨迹'],
+      validated: false,
+      validationSamples: 0,
+      validationSubsteps: 0,
     },
+  }
+}
+
+/** 3R 任务朝向解析结果（弧度）：取件/放置工具偏航与目标物体最终偏航。 */
+export interface TaskOrientations {
+  pickToolYaw: number
+  placeToolYaw: number
+  objectYaw: number
+  targetObjectYaw: number
+}
+
+/**
+ * 统一计算取放朝向：
+ * - 3R（yaw-coupled）：取件工具偏航 = 取件方位角；放置工具偏航 = 目标方位角；
+ *   目标物体最终偏航 = 放置方位角 + 工件当前偏航 - 取件方位角（忽略请求的目标偏航）。
+ * - 其余机械臂：取件工具偏航 = 工件偏航；放置工具偏航 = 目标请求偏航；物体最终偏航 = 目标请求偏航。
+ * 方位角定义为 atan2(-(z - baseZ), x - baseX)，与 toolDownQuaternion 的偏航约定一致。
+ */
+export function resolveTaskOrientations(
+  robot: RobotDefinition,
+  cell: CellDefinition,
+  active: AssetInstance,
+  targetWorldPosition: Vec3,
+  requestedTargetYawRad: number,
+): TaskOrientations {
+  const objectYaw = yawOfQuaternion(active.quaternion)
+  if (robot.orientationMode === 'yaw-coupled') {
+    const pickAzimuth = Math.atan2(
+      -(active.position[2] - cell.robotBase[2]),
+      active.position[0] - cell.robotBase[0],
+    )
+    const placeAzimuth = Math.atan2(
+      -(targetWorldPosition[2] - cell.robotBase[2]),
+      targetWorldPosition[0] - cell.robotBase[0],
+    )
+    return {
+      pickToolYaw: pickAzimuth,
+      placeToolYaw: placeAzimuth,
+      objectYaw,
+      targetObjectYaw: wrapAngle(placeAzimuth + objectYaw - pickAzimuth),
+    }
+  }
+  const requested = wrapAngle(requestedTargetYawRad)
+  return {
+    pickToolYaw: objectYaw,
+    placeToolYaw: requested,
+    objectYaw,
+    targetObjectYaw: requested,
+  }
+}
+
+export interface SequenceValidationOptions {
+  robot: RobotDefinition
+  cell: CellDefinition
+  workpieces: readonly AssetInstance[]
+  obstacles: readonly AssetInstance[]
+  activeWorkpieceId: string
+  /** 放置目标；3R 应传入由 targetObjectYaw 构造的有效目标姿态。 */
+  target: { position: Vec3; quaternion: Quat }
+  sequence: CompiledSequence
+  staticColliders?: readonly StaticCollider[]
+}
+
+export interface SequenceValidationResult {
+  ok: boolean
+  failures: string[]
+  /** 校验的离散样本数。 */
+  samples: number
+  /** 校验的相邻样本中点（子步）数。 */
+  substeps: number
+  detail: string
+}
+
+type ValidationPhase = 'beforeGrip' | 'carry' | 'afterRelease' | 'final'
+
+const VALIDATION_FAILURE_LIMIT = 15
+
+/**
+ * 编译后解后校验：逐样本 + 相邻样本中点检查关节限位、自碰撞、机械臂/夹爪/夹持物
+ * 与静态环境（台面/传送带/容器/料箱/基座）及其他资产；按抓取前/夹持/释放后/最终阶段选择忽略项。
+ * 阶段语义与 tests/helpers/planCollision.ts 的独立回放一致：抓取前忽略夹爪对活动工件，
+ * 夹持段忽略机械臂对活动工件并独立检查夹持物，释放与抬升段忽略夹爪对已放置工件。
+ */
+export function validateCompiledSequence(options: SequenceValidationOptions): SequenceValidationResult {
+  const { robot, cell, sequence } = options
+  const empty = (failures: string[]): SequenceValidationResult => ({
+    ok: false,
+    failures,
+    samples: 0,
+    substeps: 0,
+    detail: failures.join('; '),
+  })
+  if (sequence.samples.length === 0) return empty(['序列不含可校验样本'])
+  const all = [...options.workpieces, ...options.obstacles]
+  const active = all.find((asset) => asset.id === options.activeWorkpieceId && asset.category === 'workpiece')
+  if (!active) return empty([`缺少活动工件 ${options.activeWorkpieceId}`])
+  const otherAssets = all.filter((asset) => asset.id !== active.id)
+  const placedActive: AssetInstance = {
+    ...active,
+    position: [...options.target.position] as Vec3,
+    quaternion: [...options.target.quaternion] as Quat,
+  }
+  const staticColliders = options.staticColliders ?? buildStaticColliders(cell)
+  const attachment: CarriedAttachment | undefined =
+    sequence.pickToolQuaternion && sequence.pickObjectQuaternion
+      ? {
+          instance: active,
+          pickToolQuaternion: sequence.pickToolQuaternion,
+          pickObjectQuaternion: sequence.pickObjectQuaternion,
+        }
+      : undefined
+
+  const gripStepIndex = sequence.steps.findIndex(
+    (step) => step.spec.kind === 'Gripper' && step.spec.endWorkpieceState === 'gripped',
+  )
+  const releaseStepIndex = sequence.steps.findIndex(
+    (step) => step.spec.kind === 'Gripper' && step.spec.endWorkpieceState === 'placed',
+  )
+  const classify = (stepIndex: number, workpiece: WorkpieceState): ValidationPhase => {
+    if (gripStepIndex >= 0 && stepIndex <= gripStepIndex) return 'beforeGrip'
+    if (releaseStepIndex >= 0 && stepIndex < releaseStepIndex) return 'carry'
+    if (releaseStepIndex >= 0 && stepIndex <= releaseStepIndex + 1) return 'afterRelease'
+    if (releaseStepIndex >= 0) return 'final'
+    // 未找到夹爪步时按样本的工件状态回退分类。
+    if (workpiece === 'bin') return 'beforeGrip'
+    if (workpiece === 'gripped') return 'carry'
+    return 'final'
+  }
+
+  const failures: string[] = []
+  const record = (message: string): void => {
+    if (failures.length < VALIDATION_FAILURE_LIMIT) failures.push(message)
+  }
+  const checkPose = (
+    label: string,
+    stepIndex: number,
+    workpiece: WorkpieceState,
+    joints: readonly number[],
+    aperture: number,
+  ): void => {
+    if (joints.length !== robot.joints.length || joints.some((value) => !Number.isFinite(value))) {
+      record(`${label} 关节角数量或数值非法`)
+      return
+    }
+    if (!isWithinLimits(robot, joints)) {
+      record(`${label} joint-limits`)
+      return
+    }
+    const phase = classify(stepIndex, workpiece)
+    const base = { robot, cell, staticColliders, ignoreStaticIds: ['robot-base'] as const }
+    let check: ArmCollisionOptions
+    if (phase === 'beforeGrip') {
+      check = {
+        ...base,
+        joints,
+        aperture,
+        assets: [active, ...otherAssets],
+        ignoreGripperAssetIds: [active.id],
+      }
+    } else if (phase === 'carry') {
+      if (!attachment) {
+        record(`${label} 缺少夹持姿态定义，无法校验夹持物`)
+        return
+      }
+      check = {
+        ...base,
+        joints,
+        aperture,
+        assets: otherAssets,
+        ignoreArmAssetIds: [active.id],
+        carried: attachment,
+      }
+    } else if (phase === 'afterRelease') {
+      check = {
+        ...base,
+        joints,
+        aperture,
+        assets: [placedActive, ...otherAssets],
+        ignoreGripperAssetIds: [active.id],
+      }
+    } else {
+      check = { ...base, joints, aperture, assets: [placedActive, ...otherAssets] }
+    }
+    for (const hit of inspectArmCollisions(check)) {
+      record(`${label} ${hit.source}×${hit.targetId} (${hit.targetKind})`)
+    }
+  }
+
+  let substeps = 0
+  const samples = sequence.samples
+  for (let index = 0; index < samples.length; index += 1) {
+    const sample = samples[index]
+    checkPose(
+      `sample step=${sample.stepIndex} t=${sample.time.toFixed(3)}`,
+      sample.stepIndex,
+      sample.workpiece,
+      sample.joints,
+      sample.aperture,
+    )
+    if (failures.length >= VALIDATION_FAILURE_LIMIT) break
+    const next = samples[index + 1]
+    if (!next) continue
+    const midJoints = sample.joints.map((value, axis) => value + ((next.joints[axis] ?? value) - value) * 0.5)
+    const midStepIndex = next.stepIndex >= sample.stepIndex ? next.stepIndex : sample.stepIndex
+    const midWorkpiece = next.stepIndex >= sample.stepIndex ? next.workpiece : sample.workpiece
+    const midAperture = (sample.aperture + next.aperture) / 2
+    substeps += 1
+    checkPose(
+      `midpoint step=${sample.stepIndex}→${next.stepIndex} t=${((sample.time + next.time) / 2).toFixed(3)}`,
+      midStepIndex,
+      midWorkpiece,
+      midJoints,
+      midAperture,
+    )
+    if (failures.length >= VALIDATION_FAILURE_LIMIT) break
+  }
+
+  const ok = failures.length === 0
+  return {
+    ok,
+    failures,
+    samples: samples.length,
+    substeps,
+    detail: ok
+      ? `校验通过：${samples.length} 样本 + ${substeps} 子步`
+      : failures.slice(0, 5).join('; '),
   }
 }
 
 /**
  * 从当前关节状态出发，根据工件初始位姿、目标位姿与障碍物生成 10 步抓取—放置轨迹。
- * 失败时返回结构化诊断，不产生可播放的旧轨迹。
+ * 3R 以 resolveTaskOrientations 的有效目标偏航构造放置目标；编译后执行解后碰撞校验，
+ * 校验失败返回 validation-failed 且不产生可播放轨迹。
  */
 export function planWorkcellMotion(request: PlanRequest): PlanResult {
   const { robot, cell } = request
@@ -583,7 +824,7 @@ export function planWorkcellMotion(request: PlanRequest): PlanResult {
   if (!isWithinLimits(robot, request.startJoints)) {
     return { ok: false, error: { code: 'joint-limit', detail: '起始关节角超出关节限位' } }
   }
-  const home = clampToLimits(robot, request.homeJoints ?? HOME)
+  const home = clampToLimits(robot, request.homeJoints ?? robot.homeJointsDeg.map(degToRad))
   if (!isWithinLimits(robot, home)) {
     return { ok: false, error: { code: 'invalid-start', detail: '安全位超出关节限位' } }
   }
@@ -619,13 +860,24 @@ export function planWorkcellMotion(request: PlanRequest): PlanResult {
     }
   }
 
+  const requestedTargetYaw = yawOfQuaternion(request.target.quaternion)
+  const orientations = resolveTaskOrientations(robot, cell, active, request.target.position, requestedTargetYaw)
+  // 3R：目标物体最终偏航由取放方位与工件当前偏航决定，忽略请求中不一致的目标偏航。
+  const targetQuaternion: Quat =
+    robot.orientationMode === 'yaw-coupled'
+      ? yawQuaternion(orientations.targetObjectYaw)
+      : quatToTuple(quatFromTuple(request.target.quaternion))
+  const qToolPick = toolDownQuaternion(orientations.pickToolYaw)
+  const qToolPlace = toolDownQuaternion(orientations.placeToolYaw)
+  const qObjectPick = quatToTuple(quatFromTuple(active.quaternion))
+
   const otherAssets = stateAssets.filter((item) => item.id !== active.id)
   const placedActive: AssetInstance = {
     ...active,
     position: [...request.target.position] as Vec3,
-    quaternion: [...request.target.quaternion] as Quat,
+    quaternion: [...targetQuaternion] as Quat,
   }
-  const targetObb: OBB = makeOBB(request.target.position, definition.dims, request.target.quaternion)
+  const targetObb: OBB = makeOBB(request.target.position, definition.dims, targetQuaternion)
   const supportsAtTarget = getSupportSurfaces(cell, otherAssets)
   if (!isSupportedRestPose(targetObb, supportsAtTarget)) {
     return {
@@ -658,11 +910,6 @@ export function planWorkcellMotion(request: PlanRequest): PlanResult {
   }
 
   const staticColliders = buildStaticColliders(cell)
-  const pickYaw = yawOfQuaternion(active.quaternion)
-  const placeYaw = yawOfQuaternion(request.target.quaternion)
-  const qToolPick = toolDownQuaternion(pickYaw)
-  const qToolPlace = toolDownQuaternion(placeYaw)
-  const qObjectPick = quatToTuple(quatFromTuple(active.quaternion))
   const attachment: CarriedAttachment = {
     instance: active,
     pickToolQuaternion: qToolPick,
@@ -842,6 +1089,31 @@ export function planWorkcellMotion(request: PlanRequest): PlanResult {
       transitB,
       returnPath,
     })
+    const effectiveTarget = { position: request.target.position, quaternion: targetQuaternion }
+    const validation = validateCompiledSequence({
+      robot,
+      cell,
+      workpieces: request.workpieces,
+      obstacles: request.obstacles,
+      activeWorkpieceId: request.activeWorkpieceId,
+      target: effectiveTarget,
+      sequence,
+      staticColliders,
+    })
+    if (!validation.ok) {
+      return {
+        ok: false,
+        error: {
+          code: 'validation-failed',
+          stage: 'validation',
+          objectId: active.id,
+          detail: `解后碰撞校验失败：${validation.detail}`,
+        },
+      }
+    }
+    sequence.diagnostics.validated = true
+    sequence.diagnostics.validationSamples = validation.samples
+    sequence.diagnostics.validationSubsteps = validation.substeps
     return { ok: true, sequence }
   } catch (error) {
     if (error instanceof PlanCompileError) return { ok: false, error: error.failure }
@@ -928,11 +1200,29 @@ function compilePlannedSequence(input: {
       phase: meta.phase,
     }
     const frames = Math.max(1, Math.ceil(duration / sampleInterval))
+    const timeline: { time: number; joints: number[] }[] = []
     for (let k = 0; k <= frames; k += 1) {
       const u = k / frames
       const s = smoothStep(u)
       const joints = k === frames ? cloneJoints(goal) : pointAtPathDistance(points, s * totalLength)
-      pushSample(spec, compSteps.length, startTime, duration, u, joints, cursorAperture, cursorWorkpiece)
+      timeline.push({ time: startTime + u * duration, joints })
+    }
+    // 在折线拐点处插入精确采样：相邻样本（含中点）始终落在同一路径段上，解后子步校验不会因弦切角误报。
+    if (totalLength > 1e-9 && points.length > 2) {
+      let cumulative = 0
+      for (let index = 1; index < points.length - 1; index += 1) {
+        cumulative += jointDistance(points[index - 1], points[index])
+        const s = Math.min(1, Math.max(0, cumulative / totalLength))
+        if (s <= 1e-6 || s >= 1 - 1e-6) continue
+        const time = startTime + inverseSmoothStep(s) * duration
+        if (timeline.some((item) => Math.abs(item.time - time) <= 1e-6)) continue
+        timeline.push({ time, joints: cloneJoints(points[index]) })
+      }
+      timeline.sort((a, b) => a.time - b.time || a.joints[0] - b.joints[0])
+    }
+    for (const item of timeline) {
+      const progress = duration <= 1e-12 ? 1 : Math.min(1, Math.max(0, (item.time - startTime) / duration))
+      pushSample(spec, compSteps.length, startTime, duration, progress, item.joints, cursorAperture, cursorWorkpiece)
     }
     compSteps.push({
       spec,
@@ -1069,11 +1359,12 @@ function compilePlannedSequence(input: {
       moveLMaxPositionError: maxPositionError,
       moveLMaxOrientationError: maxOrientationError,
       warnings: [],
+      validated: false,
     },
   }
 }
 
-/** 兼容旧入口：用默认场景与安全位构建动态避障序列；失败时抛出明确诊断。 */
+/** 兼容旧入口：用默认场景与机械臂安全位构建动态避障序列；失败时抛出明确诊断。 */
 export function buildDefaultSequence(
   robot: RobotDefinition,
   cell: CellDefinition,
@@ -1082,6 +1373,7 @@ export function buildDefaultSequence(
   const state = createInitialWorkcellState(cell)
   const placed = getWorkpieceRestPose(cell).placed
   const active = state.workpieces[0]
+  const startJoints = robot.homeJointsDeg.map(degToRad)
   const result = planWorkcellMotion({
     robot,
     cell,
@@ -1089,7 +1381,8 @@ export function buildDefaultSequence(
     obstacles: state.obstacles,
     activeWorkpieceId: active.id,
     target: { position: [...placed] as Vec3, quaternion: yawQuaternion(degToRad(cell.target.yawDeg)) },
-    startJoints: HOME_JOINTS_DEG.map(degToRad),
+    startJoints,
+    homeJoints: startJoints,
     sampleInterval: options.sampleInterval,
   })
   if (!result.ok) {
@@ -1125,7 +1418,7 @@ export function planManualJointPath(options: {
   const others = assets.filter((asset) => asset.id !== active.id)
   const staticColliders = buildStaticColliders(cell)
   const checker = createPhaseChecker('manual', robot, cell, staticColliders, others, active, active, 1)
-  const home = clampToLimits(robot, options.homeJoints ?? HOME)
+  const home = clampToLimits(robot, options.homeJoints ?? robot.homeJointsDeg.map(degToRad))
   return planJointPath(options.start, options.goal, checker, robot, {
     viaHome: home,
     maxIterations: 900,

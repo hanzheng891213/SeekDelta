@@ -64,6 +64,10 @@ export interface CompiledSequence {
     moveLMaxPositionError: number
     moveLMaxOrientationError: number
     warnings: string[]
+    /** 编译后逐样本 + 子步碰撞校验是否通过；旧静态序列为 false。 */
+    validated?: boolean
+    validationSamples?: number
+    validationSubsteps?: number
   }
 }
 

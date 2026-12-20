@@ -1,21 +1,23 @@
 import {
   CanvasTexture,
+  ConeGeometry,
+  CylinderGeometry,
   DoubleSide,
   Group,
   MeshBasicMaterial,
   MeshStandardMaterial,
-  OctahedronGeometry,
   PlaneGeometry,
   RingGeometry,
   type Material,
   type Object3D,
+  type Sprite,
 } from 'three'
 import {
   assetDefinition,
   type AssetDefinition,
   type AssetInstance,
 } from '../domain/assets'
-import type { CellDefinition } from '../domain/cell'
+import { getConveyorContainerLayout, type CellDefinition } from '../domain/cell'
 import type { Quat, Vec3 } from '../domain/math'
 import { quatFromTuple } from '../simulation/math'
 import {
@@ -25,13 +27,16 @@ import {
   cylinderY,
   extrudeProfile,
   mesh,
+  pruneSmallShadowCasters,
   roundedBox,
   torusAlong,
 } from './primitives'
 import {
   createBeltTexture,
+  createContainerCountTexture,
   createHazardTexture,
   createLabelSprite,
+  type ContainerCountTexture,
   type SceneMaterials,
 } from './sceneMaterials'
 
@@ -50,9 +55,192 @@ export interface WorkcellObjects {
   setCell(cell: CellDefinition, assets: readonly AssetInstance[]): void
   setAssets(assets: readonly AssetInstance[]): void
   setTargetPose(worldPosition: Vec3, quaternion: Quat, supportHalfHeight: number): void
+  /** 机械臂运动期间隐藏除目标标签 / 容器计数牌外的全部标签；目标标签不受影响。 */
+  setLabelsVisible(visible: boolean): void
+  /** 场景对象显隐（workbench/bin/conveyor/target/workArea/资产 id）→ 几何体与其标签同步。 */
+  setObjectVisibility(visibility: Record<string, boolean>): void
+  /** 更新传送带末端容器的 `OUT NN` 计数牌（初始 0；主题切换自动重绘）。 */
+  setContainerCount(count: number): void
   getAssetGroup(id: string): Group | undefined
   dispose(): void
 }
+
+/* ------------------------------------------------------------------ 公开纯函数（供契约测试与场景复用） */
+
+/** 世界标签相对资产 AABB 顶面的抬升量（m）。 */
+export const LABEL_TOP_CLEARANCE = 0.075
+/** 目标圆环相对承托面的抬升量（m）。 */
+export const TARGET_RING_CLEARANCE = 0.004
+/** 目标箭头基准点相对被放置工件顶面的抬升量（m）。 */
+export const TARGET_ARROW_CLEARANCE = 0.2
+/** 目标标签中心相对被放置工件顶面的抬升量（m）。 */
+export const TARGET_LABEL_CLEARANCE = 0.4
+/** 箭头锥尖相对箭头基准点向下的距离（m）；锥体高 0.09、中心在基准点。 */
+export const TARGET_ARROW_TIP_OFFSET = 0.045
+/** 箭杆顶端相对箭头基准点向上的距离（m）。 */
+export const TARGET_ARROW_TOP_OFFSET = 0.125
+/** `T-01 / TARGET` Sprite 半高（标签宽 0.4 m，宽高比 4:1）。 */
+export const TARGET_LABEL_HALF_HEIGHT = 0.05
+/** 目标箭头闪烁周期（s）与透明度范围。 */
+export const TARGET_ARROW_PERIOD = 1.05
+export const TARGET_ARROW_MIN_OPACITY = 0.2
+export const TARGET_ARROW_MAX_OPACITY = 1
+/** 目标箭头与标签的水平坐标固定在目标局部 X=Z=0（即圆环正中心正上方）。 */
+export const TARGET_ARROW_X = 0
+export const TARGET_ARROW_Z = 0
+
+export interface TargetMarkerLayout {
+  /** 圆环所在局部 Y（相对目标中心；目标中心即被放置工件中心）。 */
+  ringY: number
+  /** 箭头基准点局部 Y。 */
+  arrowY: number
+  arrowTipY: number
+  arrowTopY: number
+  /** 标签中心 / 下缘局部 Y。 */
+  labelY: number
+  labelBottomY: number
+  arrow: Vec3
+  label: Vec3
+}
+
+/**
+ * 目标图标布局（相对目标世界位置 = 被放置工件中心；X/Z 即圆环中心）。
+ * 圆环中心严格在局部 (0, ringY, 0)；箭头与标签在圆环正上方 X=Z=0，随支持半高整体平移。
+ */
+export function targetMarkerLayout(supportHalfHeight: number): TargetMarkerLayout {
+  const h = Math.max(0, supportHalfHeight)
+  const arrowY = h + TARGET_ARROW_CLEARANCE
+  const labelY = h + TARGET_LABEL_CLEARANCE
+  return {
+    ringY: -h + TARGET_RING_CLEARANCE,
+    arrowY,
+    arrowTipY: arrowY - TARGET_ARROW_TIP_OFFSET,
+    arrowTopY: arrowY + TARGET_ARROW_TOP_OFFSET,
+    labelY,
+    labelBottomY: labelY - TARGET_LABEL_HALF_HEIGHT,
+    arrow: [TARGET_ARROW_X, arrowY, TARGET_ARROW_Z],
+    label: [0, labelY, 0],
+  }
+}
+
+/** 箭头闪烁透明度：0.2–1.0，正弦周期 TARGET_ARROW_PERIOD（1.05 s）。 */
+export function targetArrowOpacity(elapsed: number): number {
+  const phase = (elapsed / TARGET_ARROW_PERIOD) * Math.PI * 2 - Math.PI / 2
+  const unit = 0.5 + 0.5 * Math.sin(phase)
+  return TARGET_ARROW_MIN_OPACITY + (TARGET_ARROW_MAX_OPACITY - TARGET_ARROW_MIN_OPACITY) * unit
+}
+
+/**
+ * 旋转后 OBB 在世界 Y 轴上的外包络半高。
+ * 对四元数 [x,y,z,w] 取旋转矩阵第二行 (R10, R11, R12) 与尺寸半轴做绝对值加权。
+ */
+export function rotatedAabbHalfHeight(dims: Vec3, quaternion: Quat): number {
+  const [x, y, z, w] = quaternion
+  const r10 = 2 * (x * y + w * z)
+  const r11 = 1 - 2 * (x * x + z * z)
+  const r12 = 2 * (y * z - w * x)
+  return Math.abs(r10) * (dims[0] / 2) + Math.abs(r11) * (dims[1] / 2) + Math.abs(r12) * (dims[2] / 2)
+}
+
+/**
+ * 障碍物世界标签锚点：资产世界 AABB 顶面 maxY + 0.075，水平居中于资产中心。
+ * 标签挂在 root 的世界标签层，不随资产翻转 / 倾斜，因此倒置时也不会穿入台面。
+ */
+export function obstacleLabelAnchor(position: Vec3, quaternion: Quat, dims: Vec3): Vec3 {
+  return [position[0], position[1] + rotatedAabbHalfHeight(dims, quaternion) + LABEL_TOP_CLEARANCE, position[2]]
+}
+
+export interface TargetMarkerWorld {
+  /** 圆环中心世界坐标（XZ = 目标 XZ；Y = 承托面 + 间隙）。 */
+  ringCenter: Vec3
+  /** 悬浮向下箭头基准点世界坐标（XZ = 目标 XZ；位于被放置工件上方）。 */
+  arrow: Vec3
+  /** `T-01 / TARGET` 世界标签中心（XZ = 目标 XZ，位于箭头上方）。 */
+  label: Vec3
+}
+
+/** 目标图标的世界坐标锚点；与目标偏航 / 倾斜无关（水平方向永远是目标 XZ）。 */
+export function targetMarkerWorld(targetPosition: Vec3, supportHalfHeight: number): TargetMarkerWorld {
+  const layout = targetMarkerLayout(supportHalfHeight)
+  return {
+    ringCenter: [targetPosition[0], targetPosition[1] + layout.ringY, targetPosition[2]],
+    arrow: [targetPosition[0] + layout.arrow[0], targetPosition[1] + layout.arrow[1], targetPosition[2] + layout.arrow[2]],
+    label: [targetPosition[0] + layout.label[0], targetPosition[1] + layout.label[1], targetPosition[2] + layout.label[2]],
+  }
+}
+
+/**
+ * 料箱底板 / 内衬 / 侧壁的 Y 向分层（相对箱体原点）。
+ * 底板顶面 = floor - 0.002，内衬顶面 = floor（箱底），侧壁从底板顶面起：
+ * 三者不再有共面顶面，消除箱内底 z-fighting 横条纹；内衬向下包住底板 4 mm 遮住接缝。
+ */
+export interface BinFloorLayers {
+  baseTop: number
+  baseHeight: number
+  linerTop: number
+  linerBottom: number
+  linerHeight: number
+  wallBottom: number
+  wallHeight: number
+}
+
+export function binFloorLayers(floor: number, height: number): BinFloorLayers {
+  const safeFloor = Math.max(0.004, floor)
+  const baseTop = safeFloor - 0.002
+  const linerHeight = 0.006
+  return {
+    baseTop,
+    baseHeight: baseTop,
+    linerTop: safeFloor,
+    linerBottom: safeFloor - linerHeight,
+    linerHeight,
+    wallBottom: baseTop,
+    wallHeight: Math.max(0.002, height - baseTop),
+  }
+}
+
+/** 容器计数牌（+Z 外表面）的世界布局；尺寸来自 `getConveyorContainerLayout(cell)`。 */
+export const CONTAINER_COUNT_PLATE = {
+  width: 0.2,
+  height: 0.125,
+  /** 牌面相对容器 +Z 外壁的凸出量（含底板）。 */
+  surfaceOffset: 0.0086,
+  /** 牌面中心在容器高度上的比例。 */
+  heightRatio: 0.52,
+  face: '+z' as const,
+} as const
+
+export interface ContainerCountPlateLayout {
+  center: Vec3
+  width: number
+  height: number
+  face: '+z'
+  /** 牌面位于容器外壁之外（z > 容器最大 z）。 */
+  outsideFrontFace: boolean
+  /** 牌面完全落在容器顶面以下、底面以上（不遮住 / 不被顶沿遮挡）。 */
+  withinHeight: boolean
+}
+
+export function containerCountPlateLayout(cell: CellDefinition): ContainerCountPlateLayout {
+  const layout = getConveyorContainerLayout(cell)
+  const center: Vec3 = [
+    layout.center[0],
+    layout.baseY + layout.size[1] * CONTAINER_COUNT_PLATE.heightRatio,
+    layout.center[2] + layout.size[2] / 2 + CONTAINER_COUNT_PLATE.surfaceOffset,
+  ]
+  const top = center[1] + CONTAINER_COUNT_PLATE.height / 2
+  const bottom = center[1] - CONTAINER_COUNT_PLATE.height / 2
+  return {
+    center,
+    width: CONTAINER_COUNT_PLATE.width,
+    height: CONTAINER_COUNT_PLATE.height,
+    face: CONTAINER_COUNT_PLATE.face,
+    outsideFrontFace: center[2] > layout.center[2] + layout.size[2] / 2,
+    withinHeight: bottom >= layout.baseY && top <= layout.baseY + layout.size[1],
+  }
+}
+
+/* ------------------------------------------------------------------ 材质与节点工具 */
 
 interface CellMaterials {
   benchTop: MeshStandardMaterial
@@ -96,14 +284,16 @@ function createCellMaterials(materials: SceneMaterials): CellMaterials {
   }
 }
 
+interface DisposableNode extends Object3D {
+  geometry?: { dispose(): void }
+  material?: Material | Material[]
+  isSprite?: boolean
+  userData: { disposeRefresh?: () => void; [key: string]: unknown }
+}
+
 function disposeNode(node: Object3D): void {
   node.traverse((object) => {
-    const entry = object as Object3D & {
-      geometry?: { dispose(): void }
-      material?: Material | Material[]
-      isSprite?: boolean
-      userData: { disposeRefresh?: () => void }
-    }
+    const entry = object as DisposableNode
     entry.geometry?.dispose()
     if (entry.isSprite) {
       entry.userData.disposeRefresh?.()
@@ -124,11 +314,18 @@ function clearGroup(group: Group): void {
   }
 }
 
+/* ------------------------------------------------------------------ 场景对象 */
+
 export function createWorkcellObjects(materials: SceneMaterials, initialCell: CellDefinition): WorkcellObjects {
   const m = createCellMaterials(materials)
   const root = new Group()
   root.name = 'Workcell A-01'
   let cell = initialCell
+  let labelsVisible = true
+  let objectVisibility: Record<string, boolean> = {}
+  let currentAssets: readonly AssetInstance[] = []
+  let targetPoseReady = false
+  let targetSupportHalfHeight = 0
 
   const workbench = new Group()
   workbench.name = 'Workbench'
@@ -136,24 +333,14 @@ export function createWorkcellObjects(materials: SceneMaterials, initialCell: Ce
 
   const bin = new Group()
   bin.name = 'Material bin'
-  buildBin(bin, m, cell)
   root.add(bin)
 
   const conveyor = new Group()
   conveyor.name = 'Conveyor'
-  const beltTexture = buildConveyor(conveyor, m, materials, cell)
   root.add(conveyor)
-
-  const hazardTexture = createHazardTexture(materials)
-  const hazardMaterial = materials.standard('white', {
-    map: hazardTexture,
-    roughness: 0.58,
-    metalness: 0.18,
-  })
 
   const target = new Group()
   target.name = 'Place target'
-  const targetRig = buildTarget(target, m, materials)
   root.add(target)
 
   const workArea = new Group()
@@ -163,17 +350,120 @@ export function createWorkcellObjects(materials: SceneMaterials, initialCell: Ce
   const assetRoot = new Group()
   assetRoot.name = 'Movable assets'
   root.add(assetRoot)
-  let assetSignature = ''
-  const assetGroups = new Map<string, Group>()
 
-  function rebuildCellGeometry(): void {
+  // 世界标签层：位于 root 下（无旋转、无缩放），Sprite 始终世界轴朝上 / 朝向相机。
+  // 障碍物、目标、传送带、作业区标签都在这一层，不再挂在会旋转的资产 / 目标组内。
+  const labelRoot = new Group()
+  labelRoot.name = 'World labels'
+  root.add(labelRoot)
+
+  const hazardTexture = createHazardTexture(materials)
+  const hazardMaterial = materials.standard('white', {
+    map: hazardTexture,
+    roughness: 0.58,
+    metalness: 0.18,
+  })
+
+  // 固定几何只按初始 cell 构建一次；后续 cell 变化只做平移 / 宽度重建。
+  buildBin(bin, m, initialCell)
+  bin.position.set(initialCell.bin.position[0], initialCell.bin.position[1], initialCell.bin.position[2])
+
+  const conveyorRig = buildConveyor(conveyor, m, materials, initialCell)
+  conveyor.position.set(initialCell.conveyor.startX, 0, initialCell.conveyor.centerZ)
+
+  const targetRig = buildTarget(target, m, materials)
+
+  const conveyorLabel = createLabelSprite(materials, 'C-01 / OUTFEED', { width: 0.5, role: 'labelMuted' })
+  const workAreaLabel = createLabelSprite(materials, 'SAFE WORK ENVELOPE / A-01', { width: 0.9, role: 'labelMuted', panel: false })
+  const targetLabel = createLabelSprite(materials, 'T-01 / TARGET', {
+    width: 0.4,
+    role: 'label',
+    depthTest: false,
+    renderOrder: 6,
+  })
+  labelRoot.add(conveyorLabel, workAreaLabel, targetLabel)
+
+  const assetGroups = new Map<string, Group>()
+  const obstacleLabels = new Map<string, Sprite>()
+  let assetSignature = ''
+  let workbenchKey = ''
+  let workAreaKey = ''
+
+  const workbenchCellKey = (value: CellDefinition): string =>
+    [value.workbench.centerX, ...value.workbench.topSize, value.workbench.thickness, value.workbench.topY, ...value.robotBase].join('|')
+  const workAreaCellKey = (value: CellDefinition): string =>
+    [value.workArea.minX, value.workArea.maxX, value.workArea.minZ, value.workArea.maxZ].join('|')
+
+  function ensureWorkbench(): void {
+    const key = workbenchCellKey(cell)
+    if (key === workbenchKey) return
+    workbenchKey = key
     clearGroup(workbench)
     buildWorkbench(workbench, m, cell)
+  }
+
+  function ensureWorkArea(): void {
+    const key = workAreaCellKey(cell)
+    if (key === workAreaKey) return
+    workAreaKey = key
     clearGroup(workArea)
-    buildWorkArea(workArea, m, materials, cell)
+    buildWorkArea(workArea, m, cell)
+    updateWorkAreaLabel()
+  }
+
+  function updateWorkAreaLabel(): void {
+    // 与旧版一致：贴在作业区前缘外侧地面附近，不随目标偏航旋转。
+    workAreaLabel.position.set(cell.workArea.minX + 0.86, 0.14, cell.workArea.maxZ - 0.13)
+  }
+
+  function updateStaticLabelAnchors(): void {
+    conveyorLabel.position.set(
+      conveyor.position.x + conveyorRig.labelLocal[0],
+      conveyorRig.labelLocal[1],
+      conveyor.position.z + conveyorRig.labelLocal[2],
+    )
+    const marker = targetMarkerWorld([target.position.x, target.position.y, target.position.z], targetSupportHalfHeight)
+    targetLabel.position.set(marker.label[0], marker.label[1], marker.label[2])
+  }
+
+  function updateObstacleLabelAnchors(): void {
+    for (const asset of currentAssets) {
+      if (asset.category !== 'obstacle') continue
+      const sprite = obstacleLabels.get(asset.id)
+      if (!sprite) continue
+      const anchor = obstacleLabelAnchor(asset.position, asset.quaternion, assetDefinition(asset.kind).dims)
+      sprite.position.set(anchor[0], anchor[1], anchor[2])
+    }
+  }
+
+  function applyLabelVisibility(): void {
+    const vis = objectVisibility
+    // 目标标签始终可见（除非目标本身被隐藏）；容器计数牌是网格，不在此处控制。
+    targetLabel.visible = targetPoseReady && (vis.target ?? true)
+    conveyorLabel.visible = labelsVisible && (vis.conveyor ?? true)
+    workAreaLabel.visible = labelsVisible && (vis.workArea ?? true)
+    for (const [id, sprite] of obstacleLabels) {
+      sprite.visible = labelsVisible && (vis[id] ?? true)
+    }
+  }
+
+  function applyObjectVisibility(): void {
+    const vis = objectVisibility
+    workbench.visible = vis.workbench ?? true
+    bin.visible = vis.bin ?? true
+    conveyor.visible = vis.conveyor ?? true
+    target.visible = targetPoseReady && (vis.target ?? true)
+    workArea.visible = vis.workArea ?? true
+    for (const [id, group] of assetGroups) group.visible = vis[id] ?? true
+    applyLabelVisibility()
   }
 
   function rebuildAssets(assets: readonly AssetInstance[]): void {
+    for (const sprite of obstacleLabels.values()) {
+      labelRoot.remove(sprite)
+      disposeNode(sprite)
+    }
+    obstacleLabels.clear()
     clearGroup(assetRoot)
     assetGroups.clear()
     for (const asset of assets) {
@@ -184,10 +474,18 @@ export function createWorkcellObjects(materials: SceneMaterials, initialCell: Ce
       if (asset.category === 'workpiece') {
         buildWorkpiece(group, m, definition)
       } else {
-        buildObstacle(group, m, materials, hazardMaterial, definition, asset.code)
+        buildObstacle(group, m, hazardMaterial, definition)
+        // 障碍物标签只挂在世界标签层，不放进会翻转 / 倾斜的资产组。
+        const label = createLabelSprite(materials, `${asset.code} / OBSTACLE`, {
+          width: Math.max(0.32, Math.min(0.48, definition.dims[0] * 1.5)),
+          role: 'labelMuted',
+        })
+        labelRoot.add(label)
+        obstacleLabels.set(asset.id, label)
       }
       group.position.set(asset.position[0], asset.position[1], asset.position[2])
       group.quaternion.copy(quatFromTuple(asset.quaternion))
+      group.visible = objectVisibility[asset.id] ?? true
       assetRoot.add(group)
       assetGroups.set(asset.id, group)
     }
@@ -195,6 +493,7 @@ export function createWorkcellObjects(materials: SceneMaterials, initialCell: Ce
   }
 
   function applyAssetPoses(assets: readonly AssetInstance[]): void {
+    currentAssets = assets
     const signature = assets.map((asset) => `${asset.id}:${asset.kind}`).join('|')
     if (signature !== assetSignature) rebuildAssets(assets)
     for (const asset of assets) {
@@ -202,40 +501,73 @@ export function createWorkcellObjects(materials: SceneMaterials, initialCell: Ce
       if (!group) continue
       group.position.set(asset.position[0], asset.position[1], asset.position[2])
       group.quaternion.copy(quatFromTuple(asset.quaternion))
+      group.visible = objectVisibility[asset.id] ?? true
     }
+    updateObstacleLabelAnchors()
+    applyLabelVisibility()
   }
 
-  rebuildCellGeometry()
+  ensureWorkbench()
+  ensureWorkArea()
+  updateStaticLabelAnchors()
+  applyObjectVisibility()
 
   return {
     root,
     groups: { workbench, bin, conveyor, target, workArea },
     update(elapsed: number): void {
-      beltTexture.offset.x = -((elapsed * 0.06) % 1)
+      conveyorRig.beltTexture.offset.x = -((elapsed * 0.06) % 1)
       targetRig.update(elapsed)
+      updateObstacleLabelAnchors()
     },
     setCell(nextCell: CellDefinition, assets: readonly AssetInstance[]): void {
       cell = nextCell
-      rebuildCellGeometry()
+      // 料箱 / 传送带（含容器）只更新 group 平移，不重建几何。
+      bin.position.set(cell.bin.position[0], cell.bin.position[1], cell.bin.position[2])
+      conveyor.position.set(cell.conveyor.startX, 0, cell.conveyor.centerZ)
+      ensureWorkbench()
+      ensureWorkArea()
       applyAssetPoses(assets)
+      applyObjectVisibility()
+      updateStaticLabelAnchors()
     },
     setAssets(assets: readonly AssetInstance[]): void {
       applyAssetPoses(assets)
     },
-    setTargetPose(worldPosition: Vec3, quaternion: Quat, supportHalfHeight: number): void {
+    setTargetPose(worldPosition: Vec3, _quaternion: Quat, supportHalfHeight: number): void {
+      // 目标图标（圆环 / 箭头 / 标签）保持世界轴对齐：圆环中心 = 目标 XZ，不随目标偏航 / 倾斜旋转。
       target.position.set(worldPosition[0], worldPosition[1], worldPosition[2])
-      targetRig.setPose(quaternion, supportHalfHeight)
+      targetSupportHalfHeight = Math.max(0, supportHalfHeight)
+      targetPoseReady = true
+      targetRig.setPose(targetSupportHalfHeight)
+      target.visible = objectVisibility.target ?? true
+      updateStaticLabelAnchors()
+      applyLabelVisibility()
+    },
+    setLabelsVisible(visible: boolean): void {
+      labelsVisible = visible
+      applyLabelVisibility()
+    },
+    setObjectVisibility(visibility: Record<string, boolean>): void {
+      objectVisibility = { ...visibility }
+      applyObjectVisibility()
+    },
+    setContainerCount(count: number): void {
+      conveyorRig.countRig.setCount(count)
     },
     getAssetGroup(id: string): Group | undefined {
       return assetGroups.get(id)
     },
     dispose(): void {
       disposeNode(root)
-      beltTexture.dispose()
+      conveyorRig.beltTexture.dispose()
+      conveyorRig.countRig.dispose()
       hazardTexture.dispose()
     },
   }
 }
+
+/* ------------------------------------------------------------------ 固定结构与标签 */
 
 function buildWorkbench(group: Group, m: CellMaterials, cell: CellDefinition): void {
   const { centerX, topSize, thickness, topY } = cell.workbench
@@ -292,6 +624,8 @@ function buildWorkbench(group: Group, m: CellMaterials, cell: CellDefinition): v
   for (const side of [-1, 1]) {
     group.add(roundedBox(0.012, 0.09, 0.1, 0.004, m.joint, [pedestalX + side * 0.126, baseY + 0.09, pedestalZ]))
   }
+  // 阴影 pass 优化：螺栓 / 细饰条 / 薄包边等微小件不投影，主体结构（台面、支腿、柜体）保留。
+  pruneSmallShadowCasters(group)
 }
 
 function buildBin(group: Group, m: CellMaterials, cell: CellDefinition): void {
@@ -300,14 +634,34 @@ function buildBin(group: Group, m: CellMaterials, cell: CellDefinition): void {
   const floor = cell.bin.floor
   group.position.set(cell.bin.position[0], cell.bin.position[1], cell.bin.position[2])
 
-  group.add(roundedBox(outerWidth, floor, outerDepth, 0.007, m.joint, [0, floor / 2, 0]))
-  // 内底衬板顶面与碰撞体 / 工件静止高度使用同一 floor 值，避免旧的 3 mm 嵌入。
-  const liner = roundedBox(outerWidth - wall * 2 - 0.008, 0.002, outerDepth - wall * 2 - 0.008, 0.001, m.binInside, [0, floor - 0.001, 0], false, true)
-  group.add(liner)
+  // 阴影修复核心：底板顶面下移 2 mm，内衬顶面 = 箱底（floor），两者不再共面 → 内底不再出现 z-fighting 横条纹 / 闪烁。
+  // 侧壁同样从底板顶面起，避免与底板外侧面共面。
+  const layers = binFloorLayers(floor, height)
+  const baseTop = layers.baseTop
+  const baseHeight = Math.max(0.004, layers.baseHeight)
+  group.add(roundedBox(outerWidth, baseHeight, outerDepth, 0.007, m.joint, [0, baseHeight / 2, 0]))
+
+  // 内衬顶面 = 碰撞体 / 工件静止高度使用的 floor；向下伸入底板 4 mm 以遮住接缝。
+  const linerHeight = layers.linerHeight
+  group.add(
+    roundedBox(
+      outerWidth - wall * 2 + 0.004,
+      linerHeight,
+      outerDepth - wall * 2 + 0.004,
+      0.0015,
+      m.binInside,
+      [0, floor - linerHeight / 2, 0],
+      false,
+      true,
+    ),
+  )
+
+  const wallHeight = layers.wallHeight
+  const wallCenterY = baseTop + wallHeight / 2
   for (const side of [-1, 1]) {
-    group.add(roundedBox(outerWidth, height, wall, 0.0035, m.bin, [0, height / 2, side * (outerDepth / 2 - wall / 2)]))
+    group.add(roundedBox(outerWidth, wallHeight, wall, 0.0035, m.bin, [0, wallCenterY, side * (outerDepth / 2 - wall / 2)]))
     group.add(roundedBox(outerWidth + 0.008, 0.007, wall + 0.012, 0.003, m.benchEdge, [0, height - 0.002, side * (outerDepth / 2 - wall / 2)]))
-    group.add(roundedBox(wall, height, outerDepth - wall * 2, 0.0035, m.bin, [side * (outerWidth / 2 - wall / 2), height / 2, 0]))
+    group.add(roundedBox(wall, wallHeight, outerDepth - wall * 2, 0.0035, m.bin, [side * (outerWidth / 2 - wall / 2), wallCenterY, 0]))
     group.add(roundedBox(wall + 0.012, 0.007, outerDepth - wall * 2 + 0.008, 0.003, m.benchEdge, [side * (outerWidth / 2 - wall / 2), height - 0.002, 0]))
     group.add(roundedBox(0.018, 0.025, 0.118, 0.007, m.joint, [side * (outerWidth / 2 + 0.006), height * 0.58, 0]))
     group.add(box(0.004, 0.008, 0.07, m.accent, [side * (outerWidth / 2 + 0.017), height * 0.58, 0]))
@@ -315,9 +669,18 @@ function buildBin(group: Group, m: CellMaterials, cell: CellDefinition): void {
       group.add(roundedBox(0.022, 0.03, 0.02, 0.005, m.benchEdge, [side * (outerWidth / 2 - wall / 2), height + 0.008, z]))
     }
   }
-  const crossA = box(0.12, 0.001, 0.003, m.targetSoft, [0, floor + 0.0008, 0], false, false)
-  const crossB = box(0.003, 0.001, 0.12, m.targetSoft, [0, floor + 0.0008, 0], false, false)
+  // 箱底中心十字提示：悬浮在衬板上方约 1.4 mm，不参与深度写入，避免与内底共面。
+  const crossA = box(0.12, 0.001, 0.003, m.targetSoft, [0, floor + 0.0014, 0], false, false)
+  const crossB = box(0.003, 0.001, 0.12, m.targetSoft, [0, floor + 0.0014, 0], false, false)
   group.add(crossA, crossB)
+  pruneSmallShadowCasters(group)
+}
+
+interface ConveyorRig {
+  beltTexture: CanvasTexture
+  countRig: ContainerCountTexture
+  /** `C-01 / OUTFEED` 标签相对传送带组的局部坐标。 */
+  labelLocal: Vec3
 }
 
 function buildConveyor(
@@ -325,11 +688,11 @@ function buildConveyor(
   m: CellMaterials,
   materials: SceneMaterials,
   cell: CellDefinition,
-): CanvasTexture {
+): ConveyorRig {
   const { startX, endX, centerZ, width, beltTopY } = cell.conveyor
   const length = endX - startX
-  const centerX = (startX + endX) / 2
-  group.position.set(0, 0, centerZ)
+  const centerX = length / 2
+  group.position.set(startX, 0, centerZ)
 
   const railZ = width / 2 - 0.02
   const beltWidth = width - 0.075
@@ -350,43 +713,154 @@ function buildConveyor(
     group.add(roundedBox(length + 0.06, railHeight, 0.04, 0.012, m.benchEdge, [centerX, railCenterY, side * railZ]))
     group.add(box(length - 0.16, 0.007, 0.004, m.accent, [centerX, beltTopY - 0.013, side * (railZ + 0.022)]))
     group.add(roundedBox(length - 0.12, 0.008, 0.008, 0.003, m.joint, [centerX, beltTopY + 0.016, side * (railZ + 0.022)]))
-    for (const x of [startX + 0.11, endX - 0.11]) {
+    for (const x of [0.11, length - 0.11]) {
       group.add(cylinderY(0.008, 0.008, 0.007, m.steel, [x, beltTopY + 0.022, side * railZ], 12))
     }
-    for (const x of [startX + 0.13, centerX, endX - 0.13]) {
+    for (const x of [0.13, centerX, length - 0.13]) {
       group.add(roundedBox(0.085, 0.022, 0.07, 0.007, m.joint, [x, 0.791, side * railZ]))
     }
   }
 
-  for (const x of [startX + 0.025, endX - 0.025]) {
+  for (const x of [0.025, length - 0.025]) {
     group.add(cylinderAlong(0.046, 0.046, width - 0.09, 'z', m.steel, [x, beltTopY - 0.046, 0]))
   }
   for (const x of [centerX - 0.42, centerX, centerX + 0.42]) {
     group.add(box(0.04, 0.022, beltWidth, m.benchFrame, [x, beltTopY - 0.057, 0]))
   }
 
-  group.add(roundedBox(0.13, 0.14, 0.115, 0.016, m.joint, [endX + 0.055, 0.838, -railZ - 0.038]))
-  group.add(cylinderAlong(0.056, 0.056, 0.105, 'z', m.steel, [endX + 0.055, 0.838, -railZ - 0.112]))
-  group.add(cylinderAlong(0.024, 0.024, 0.016, 'z', m.accent, [endX + 0.055, 0.838, -railZ - 0.172], 24))
-  for (const x of [endX + 0.02, endX + 0.09]) {
-    group.add(roundedBox(0.012, 0.11, 0.07, 0.006, m.benchFrame, [x, 0.836, -railZ - 0.04]))
+  // 驱动 / 张紧单元移到容器之前的带侧，避免与末端收集容器穿插。
+  const driveX = length - 0.28
+  const driveZ = -railZ - 0.075
+  group.add(roundedBox(0.13, 0.14, 0.115, 0.016, m.joint, [driveX, 0.838, driveZ]))
+  group.add(cylinderAlong(0.056, 0.056, 0.105, 'z', m.steel, [driveX, 0.838, driveZ - 0.07]))
+  group.add(cylinderAlong(0.024, 0.024, 0.016, 'z', m.accent, [driveX, 0.838, driveZ - 0.13], 24))
+  for (const x of [driveX - 0.035, driveX + 0.035]) {
+    group.add(roundedBox(0.012, 0.11, 0.07, 0.006, m.benchFrame, [x, 0.836, driveZ - 0.005]))
   }
   group.add(
     cableTube(
       [
-        [endX + 0.055, 0.897, -railZ - 0.08],
-        [endX - 0.02, 0.916, -railZ - 0.06],
-        [endX - 0.16, 0.92, -railZ - 0.027],
+        [driveX, 0.897, driveZ - 0.03],
+        [driveX + 0.08, 0.916, driveZ + 0.01],
+        [driveX + 0.22, 0.92, -railZ - 0.027],
       ],
       0.008,
       m.rubber,
     ),
   )
 
-  const label = createLabelSprite(materials, 'C-01 / OUTFEED', { width: 0.5, role: 'labelMuted' })
-  label.position.set(centerX + 0.44, 0.995, -0.045)
-  group.add(label)
-  return beltTexture
+  const container = buildConveyorContainer(group, m, materials, cell)
+  pruneSmallShadowCasters(group)
+  return {
+    beltTexture,
+    countRig: container.countRig,
+    labelLocal: [centerX + 0.34, 1.0, -0.05],
+  }
+}
+
+/**
+ * 传送带末端固定收集容器：尺寸 / 位置来自 `getConveyorContainerLayout(cell)`，
+ * 属于传送带组（随 group 平移）；+Z 外表面嵌 `OUT NN` 计数牌。
+ */
+function buildConveyorContainer(
+  group: Group,
+  m: CellMaterials,
+  materials: SceneMaterials,
+  cell: CellDefinition,
+): { countRig: ContainerCountTexture } {
+  const layout = getConveyorContainerLayout(cell)
+  const plateLayout = containerCountPlateLayout(cell)
+  const centerX = layout.center[0] - cell.conveyor.startX
+  const baseY = layout.baseY
+  const [length, height, width] = layout.size
+  const wall = layout.wall
+  const topY = baseY + height
+
+  // 底座 + 内底衬板。
+  group.add(roundedBox(length + 0.028, 0.024, width + 0.028, 0.008, m.benchFrame, [centerX, baseY + 0.012, 0]))
+  group.add(
+    roundedBox(length - wall * 2 + 0.004, 0.012, width - wall * 2 + 0.004, 0.003, m.binInside, [centerX, baseY + 0.03, 0], false, true),
+  )
+
+  // 前 / 后 / 右三面外壁 + 左侧入口低挡边（入口在带面高度之上敞开，承接皮带末端）。
+  for (const side of [-1, 1]) {
+    group.add(roundedBox(length, height, wall, 0.004, m.bin, [centerX, baseY + height / 2, side * (width / 2 - wall / 2)]))
+  }
+  group.add(roundedBox(wall, height, width - wall * 2, 0.004, m.bin, [centerX + length / 2 - wall / 2, baseY + height / 2, 0]))
+  group.add(roundedBox(wall, 0.06, width - wall * 2, 0.004, m.bin, [centerX - length / 2 + wall / 2, baseY + 0.03, 0]))
+
+  // 内衬面板：让料斗内部有层次，不会直接看到外壁背面。
+  const innerHeight = height - 0.075
+  const innerCenterY = baseY + 0.036 + innerHeight / 2
+  for (const side of [-1, 1]) {
+    group.add(
+      box(
+        length - wall * 2 - 0.01,
+        innerHeight,
+        0.004,
+        m.binInside,
+        [centerX, innerCenterY, side * (width / 2 - wall - 0.004)],
+        false,
+        true,
+      ),
+    )
+  }
+  group.add(
+    box(
+      0.004,
+      innerHeight,
+      width - wall * 2 - 0.01,
+      m.binInside,
+      [centerX + length / 2 - wall - 0.004, innerCenterY, 0],
+      false,
+      true,
+    ),
+  )
+
+  // 四角立柱。
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) {
+      group.add(
+        roundedBox(
+          0.024,
+          height + 0.016,
+          0.024,
+          0.005,
+          m.joint,
+          [centerX + sx * (length / 2 - 0.012), baseY + (height + 0.016) / 2, sz * (width / 2 - 0.012)],
+        ),
+      )
+    }
+  }
+
+  // 顶部包边与入口挡板（挡板悬在入口上方，不遮挡计数牌）。
+  for (const side of [-1, 1]) {
+    group.add(roundedBox(length + 0.024, 0.014, 0.03, 0.005, m.benchEdge, [centerX, topY + 0.003, side * (width / 2 - 0.014)]))
+  }
+  group.add(roundedBox(0.03, 0.014, width + 0.024, 0.005, m.benchEdge, [centerX + length / 2 - 0.014, topY + 0.003, 0]))
+  group.add(roundedBox(0.07, 0.014, width - 0.05, 0.005, m.benchEdge, [centerX - length / 2 - 0.015, topY + 0.003, 0]))
+
+  // +Z 外表面计数牌：深色底板 + `OUT NN` 画布贴图平面（始终可见，不随标签显隐）。
+  const countRig = createContainerCountTexture(materials, 0)
+  const countMaterial = materials.basic('white', { map: countRig.texture, toneMapped: false })
+  const plateLocalX = plateLayout.center[0] - cell.conveyor.startX
+  const plateY = plateLayout.center[1]
+  const plateLocalZ = plateLayout.center[2] - cell.conveyor.centerZ
+  group.add(roundedBox(plateLayout.width + 0.012, plateLayout.height + 0.017, 0.008, 0.004, m.joint, [plateLocalX, plateY, plateLocalZ - 0.0046]))
+  const plate = mesh(
+    new PlaneGeometry(plateLayout.width, plateLayout.height),
+    countMaterial,
+    [plateLocalX, plateY, plateLocalZ],
+    [0, 0, 0],
+    false,
+    false,
+  )
+  plate.name = 'Container count plate'
+  // 计数牌不叠加选中外壳，保证选中传送带时数字仍清晰可读。
+  plate.userData.skipSelectionOverlay = true
+  group.add(plate)
+
+  return { countRig }
 }
 
 function buildWorkpiece(group: Group, m: CellMaterials, definition: AssetDefinition): void {
@@ -421,15 +895,14 @@ function buildWorkpiece(group: Group, m: CellMaterials, definition: AssetDefinit
     group.add(box(Math.max(0.003, w * 0.055), 0.0018, d * 0.24, m.accent, [0, topY + 0.0026, 0], false, false))
     group.add(box(w * 0.2, Math.max(0.003, h * 0.1), 0.002, m.accent, [0, -h * 0.05, d * 0.481], false, false))
   }
+  pruneSmallShadowCasters(group)
 }
 
 function buildObstacle(
   group: Group,
   m: CellMaterials,
-  materials: SceneMaterials,
   hazardMaterial: MeshStandardMaterial,
   definition: AssetDefinition,
-  code: string,
 ): void {
   const [w, h, d] = definition.dims
   const baseH = Math.min(0.022, h * 0.16)
@@ -461,22 +934,23 @@ function buildObstacle(
       }
     }
   }
-  const label = createLabelSprite(materials, `${code} / OBSTACLE`, { width: Math.max(0.32, Math.min(0.48, w * 1.5)), role: 'labelMuted' })
-  label.position.set(0, h / 2 + 0.075, 0)
-  group.add(label)
+  pruneSmallShadowCasters(group)
 }
 
 interface TargetRig {
-  setPose(quaternion: Quat, supportHalfHeight: number): void
+  setPose(supportHalfHeight: number): void
   update(elapsed: number): void
 }
 
+/**
+ * 目标图标：圆环中心严格位于目标 XZ（局部 0,0），悬浮向下箭头位于圆心正上方（局部 X=Z=0）。
+ * 整个图标不继承目标偏航 / 倾斜；箭头使用独立材质按 0.2–1.0 透明度持续闪烁。
+ */
 function buildTarget(group: Group, m: CellMaterials, materials: SceneMaterials): TargetRig {
-  const marker = new Group()
-  group.add(marker)
-
   const pulse = new Group()
-  marker.add(pulse)
+  pulse.name = 'Target ring'
+  group.add(pulse)
+
   pulse.add(mesh(new RingGeometry(0.068, 0.074, 64), m.targetBasic, [0, 0.002, 0], [-Math.PI / 2, 0, 0], false, false))
   for (let index = 0; index < 4; index += 1) {
     const arc = Math.PI / 2 - 0.36
@@ -492,41 +966,48 @@ function buildTarget(group: Group, m: CellMaterials, materials: SceneMaterials):
     pulse.add(box(0.012, 0.002, 0.003, m.targetBasic, [dx, 0.003, dz], false, false))
     pulse.add(box(0.003, 0.002, 0.012, m.targetBasic, [dx, 0.003, dz], false, false))
   }
-  // 信标柱位于目标占地半径之外，避免旧版光柱与光柱内部工件发生穿插。
-  pulse.add(cylinderY(0.0017, 0.0017, 0.084, m.targetSoft, [0.091, 0.043, 0], 8))
-  const beacon = mesh(new OctahedronGeometry(0.011, 0), m.targetBasic, [0.091, 0.097, 0], [0, 0, 0], false, false)
-  pulse.add(beacon)
+  pulse.add(mesh(new PlaneGeometry(0.057, 0.004), m.targetSoft, [0, 0.003, 0.082], [-Math.PI / 2, 0, 0], false, false))
+  pulse.add(mesh(new PlaneGeometry(0.057, 0.004), m.targetSoft, [0, 0.003, -0.082], [-Math.PI / 2, 0, 0], false, false))
+  pulse.add(box(0.004, 0.002, 0.057, m.targetSoft, [0.082, 0.003, 0], false, false))
+  pulse.add(box(0.004, 0.002, 0.057, m.targetSoft, [-0.082, 0.003, 0], false, false))
 
-  const axisA = mesh(new PlaneGeometry(0.057, 0.004), m.targetSoft, [0, 0.002, 0.082], [-Math.PI / 2, 0, 0], false, false)
-  const axisB = mesh(new PlaneGeometry(0.057, 0.004), m.targetSoft, [0, 0.002, -0.082], [-Math.PI / 2, 0, 0], false, false)
-  pulse.add(axisA, axisB)
+  // 独立闪烁材质：与圆环 / 其它目标元素共享主题色，但透明度由 update(elapsed) 单独驱动。
+  const arrowMaterial = materials.basic('target', {
+    transparent: true,
+    opacity: TARGET_ARROW_MAX_OPACITY,
+    depthWrite: false,
+    side: DoubleSide,
+    toneMapped: false,
+  })
+  const arrow = new Group()
+  arrow.name = 'Target arrow'
+  group.add(arrow)
 
-  const label = createLabelSprite(materials, 'T-01 / TARGET', { width: 0.4, role: 'label' })
-  label.position.set(0.19, 0.105, 0)
-  marker.add(label)
+  // 锥体高 0.09，中心在箭头基准点 → 锥尖在基准点下方 0.045；箭杆从 +0.045 到 +0.125。
+  const head = mesh(new ConeGeometry(0.036, 0.09, 28), arrowMaterial, [0, 0, 0], [Math.PI, 0, 0], false, false)
+  const shaft = mesh(new CylinderGeometry(0.011, 0.011, 0.08, 20), arrowMaterial, [0, 0.085, 0], [0, 0, 0], false, false)
+  head.userData.skipSelectionOverlay = true
+  shaft.userData.skipSelectionOverlay = true
+  head.renderOrder = 2
+  shaft.renderOrder = 2
+  arrow.add(head, shaft)
+  pruneSmallShadowCasters(group)
 
-  let markerBaseY = 0
   return {
-    setPose(quaternion: Quat, supportHalfHeight: number): void {
-      marker.quaternion.copy(quatFromTuple(quaternion))
-      // group 原点仍是目标工件中心；标记面下移到承托面，避免穿入被放置的工件。
-      markerBaseY = -supportHalfHeight + 0.004
-      marker.position.y = markerBaseY
+    setPose(supportHalfHeight: number): void {
+      const layout = targetMarkerLayout(supportHalfHeight)
+      pulse.position.y = layout.ringY
+      arrow.position.set(layout.arrow[0], layout.arrow[1], layout.arrow[2])
     },
     update(elapsed: number): void {
       const scale = 1 + 0.035 * Math.sin(elapsed * 2.4)
       pulse.scale.setScalar(scale)
-      beacon.rotation.y = elapsed * 0.8
+      arrowMaterial.opacity = targetArrowOpacity(elapsed)
     },
   }
 }
 
-function buildWorkArea(
-  group: Group,
-  m: CellMaterials,
-  materials: SceneMaterials,
-  cell: CellDefinition,
-): void {
+function buildWorkArea(group: Group, m: CellMaterials, cell: CellDefinition): void {
   const { minX, maxX, minZ, maxZ } = cell.workArea
   const centerX = (minX + maxX) / 2
   const centerZ = (minZ + maxZ) / 2
@@ -560,8 +1041,5 @@ function buildWorkArea(
     group.add(box(0.045, 0.0015, 0.007, m.targetSoft, [minX + 0.035, 0.006, z], false, false))
     group.add(box(0.045, 0.0015, 0.007, m.targetSoft, [maxX - 0.035, 0.006, z], false, false))
   }
-
-  const label = createLabelSprite(materials, 'SAFE WORK ENVELOPE / A-01', { width: 0.9, role: 'labelMuted', panel: false })
-  label.position.set(minX + 0.86, 0.14, maxZ - 0.13)
-  group.add(label)
+  pruneSmallShadowCasters(group)
 }

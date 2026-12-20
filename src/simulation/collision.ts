@@ -1,6 +1,6 @@
 import { Vector3 } from 'three'
 import { assetDefinition, type AssetInstance } from '../domain/assets'
-import type { CellDefinition } from '../domain/cell'
+import { getConveyorContainerLayout, type CellDefinition } from '../domain/cell'
 import type { Quat, Vec3 } from '../domain/math'
 import {
   gripperOuterHalfSpan,
@@ -17,12 +17,12 @@ export interface OBB {
 
 export interface StaticCollider extends OBB {
   id: string
-  kind: 'table' | 'conveyor' | 'bin' | 'pedestal' | 'robotBase'
+  kind: 'table' | 'conveyor' | 'container' | 'bin' | 'pedestal' | 'robotBase'
 }
 
 export type ArmVolume =
-  | { id: 'upperArm' | 'forearm' | 'wrist'; type: 'capsule'; a: Vec3; b: Vec3; radius: number }
-  | { id: 'gripper'; type: 'obb'; obb: OBB }
+  | { id: string; type: 'capsule'; a: Vec3; b: Vec3; radius: number }
+  | { id: string; type: 'obb'; obb: OBB }
 
 export interface ArmCollisionHit {
   source: string
@@ -249,22 +249,17 @@ function closestSegmentDistance(a: Vec3, b: Vec3, c: Vec3, d: Vec3): number {
   return Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2])
 }
 
-/** 作业单元的固定碰撞体：台面、传送带、料箱底/壁与机器人安装座。 */
-export function buildStaticColliders(cell: CellDefinition): StaticCollider[] {
-  const colliders: StaticCollider[] = []
-  const addCollider = (id: string, kind: StaticCollider['kind'], center: Vec3, size: Vec3): void => {
-    colliders.push({ id, kind, ...makeOBB(center, size) })
-  }
+function collider(id: string, kind: StaticCollider['kind'], center: Vec3, size: Vec3): StaticCollider {
+  return { id, kind, ...makeOBB(center, size) }
+}
 
-  addCollider(
-    'table',
-    'table',
-    [cell.workbench.centerX, cell.tableTopY - cell.workbench.thickness / 2, 0],
-    [cell.workbench.topSize[0], cell.workbench.thickness, cell.workbench.topSize[2]],
-  )
-
+/**
+ * 传送带组碰撞体：皮带本体（台面→带面）与末端固定容器（台面→容器顶）。
+ * 均从 cell 的 conveyor 字段读取，因此随传送带平移与宽度派生自动生效。
+ */
+export function buildConveyorColliders(cell: CellDefinition): StaticCollider[] {
   const conveyorBottom = cell.tableTopY
-  addCollider(
+  const conveyor = collider(
     'conveyor',
     'conveyor',
     [
@@ -274,40 +269,63 @@ export function buildStaticColliders(cell: CellDefinition): StaticCollider[] {
     ],
     [cell.conveyor.endX - cell.conveyor.startX, cell.conveyor.beltTopY - conveyorBottom, cell.conveyor.width],
   )
+  const layout = getConveyorContainerLayout(cell)
+  const container = collider('container', 'container', layout.center, layout.size)
+  return [conveyor, container]
+}
 
+/** 料箱碰撞体：内底与四面箱壁（随 bin.position 平移）。 */
+export function buildBinColliders(cell: CellDefinition): StaticCollider[] {
   const [binW, binH, binD] = cell.bin.outer
   const wall = cell.bin.wall
   const floor = cell.bin.floor
-  addCollider(
-    'bin-floor',
-    'bin',
-    [cell.bin.position[0], cell.tableTopY + floor / 2, cell.bin.position[2]],
-    [binW, floor, binD],
-  )
+  const baseX = cell.bin.position[0]
+  const baseZ = cell.bin.position[2]
+  const colliders: StaticCollider[] = [
+    collider('bin-floor', 'bin', [baseX, cell.tableTopY + floor / 2, baseZ], [binW, floor, binD]),
+  ]
   for (const side of [-1, 1]) {
-    addCollider(
-      `bin-wall-z-${side}`,
-      'bin',
-      [cell.bin.position[0], cell.tableTopY + binH / 2, cell.bin.position[2] + side * (binD / 2 - wall / 2)],
-      [binW, binH, wall],
-    )
-    addCollider(
-      `bin-wall-x-${side}`,
-      'bin',
-      [cell.bin.position[0] + side * (binW / 2 - wall / 2), cell.tableTopY + binH / 2, cell.bin.position[2]],
-      [wall, binH, binD],
+    colliders.push(
+      collider(
+        `bin-wall-z-${side}`,
+        'bin',
+        [baseX, cell.tableTopY + binH / 2, baseZ + side * (binD / 2 - wall / 2)],
+        [binW, binH, wall],
+      ),
+      collider(
+        `bin-wall-x-${side}`,
+        'bin',
+        [baseX + side * (binW / 2 - wall / 2), cell.tableTopY + binH / 2, baseZ],
+        [wall, binH, binD],
+      ),
     )
   }
+  return colliders
+}
 
+/** 作业单元的固定碰撞体：台面、传送带+容器、料箱、机器人安装座。 */
+export function buildStaticColliders(cell: CellDefinition): StaticCollider[] {
+  const colliders: StaticCollider[] = [
+    collider(
+      'table',
+      'table',
+      [cell.workbench.centerX, cell.tableTopY - cell.workbench.thickness / 2, 0],
+      [cell.workbench.topSize[0], cell.workbench.thickness, cell.workbench.topSize[2]],
+    ),
+    ...buildConveyorColliders(cell),
+    ...buildBinColliders(cell),
+  ]
   const base = cell.robotBase
-  addCollider('pedestal-foot', 'pedestal', [base[0], cell.tableTopY + 0.014, base[2]], [0.43, 0.028, 0.43])
-  addCollider(
-    'pedestal-column',
-    'pedestal',
-    [base[0], (cell.tableTopY + base[1]) / 2, base[2]],
-    [0.25, Math.max(0.02, base[1] - cell.tableTopY), 0.25],
+  colliders.push(
+    collider('pedestal-foot', 'pedestal', [base[0], cell.tableTopY + 0.014, base[2]], [0.43, 0.028, 0.43]),
+    collider(
+      'pedestal-column',
+      'pedestal',
+      [base[0], (cell.tableTopY + base[1]) / 2, base[2]],
+      [0.25, Math.max(0.02, base[1] - cell.tableTopY), 0.25],
+    ),
+    collider('robot-base', 'robotBase', [base[0], base[1] + 0.18, base[2]], [0.36, 0.36, 0.36]),
   )
-  addCollider('robot-base', 'robotBase', [base[0], base[1] + 0.18, base[2]], [0.36, 0.36, 0.36])
   return colliders
 }
 
@@ -322,7 +340,10 @@ export function robotBaseTcp(frame: ReturnType<typeof forwardKinematics>, robotB
   }
 }
 
-/** 当前关节角下的 3 个连杆胶囊体与 1 个随开度变化的夹爪 OBB（世界系）。 */
+/**
+ * 当前关节角下的连杆胶囊体（按 robot.linkVolumes 从 fk.chain 生成）与 1 个随开度变化的夹爪 OBB（世界系）。
+ * 胶囊数量与半径完全由 robot.linkVolumes 决定：6R/6RW 为 3 段，3R 为 2 段 + 被动腕球，7R 为 4 段。
+ */
 export function robotArmVolumes(
   robot: RobotDefinition,
   cell: CellDefinition,
@@ -330,20 +351,33 @@ export function robotArmVolumes(
   aperture: number,
 ): ArmVolume[] {
   const fk = forwardKinematics(robot, joints)
-  const p = fk.joints.map((joint) => worldPoint(cell.robotBase, joint.position))
+  const chain = fk.chain
+  const volumes: ArmVolume[] = []
+  for (const link of robot.linkVolumes) {
+    const from = chain[Math.min(Math.max(0, link.from), chain.length - 1)]
+    const to = chain[Math.min(Math.max(0, link.to), chain.length - 1)]
+    if (!from || !to) continue
+    volumes.push({
+      id: link.id,
+      type: 'capsule',
+      a: worldPoint(cell.robotBase, from.position),
+      b: worldPoint(cell.robotBase, to.position),
+      radius: link.radius,
+    })
+  }
   const tcp = robotBaseTcp(fk, cell.robotBase)
   const center = add(tcp.position, rotateVec([robot.gripper.envelopeCenterX, 0, 0], tcp.quaternion))
   const outer = gripperOuterHalfSpan(robot, aperture)
-  return [
-    { id: 'upperArm', type: 'capsule', a: p[1], b: p[2], radius: 0.078 },
-    { id: 'forearm', type: 'capsule', a: p[2], b: p[3], radius: 0.057 },
-    { id: 'wrist', type: 'capsule', a: p[3], b: p[5], radius: 0.047 },
-    {
-      id: 'gripper',
-      type: 'obb',
-      obb: makeOBB(center, [robot.gripper.envelopeHalfLength * 2, robot.gripper.envelopeHalfHeight * 2, outer * 2], tcp.quaternion),
-    },
-  ]
+  volumes.push({
+    id: 'gripper',
+    type: 'obb',
+    obb: makeOBB(
+      center,
+      [robot.gripper.envelopeHalfLength * 2, robot.gripper.envelopeHalfHeight * 2, outer * 2],
+      tcp.quaternion,
+    ),
+  })
+  return volumes
 }
 
 function volumeHitsOBB(volume: ArmVolume, obb: OBB): boolean {
@@ -365,26 +399,72 @@ export function carriedOBB(
   return makeOBB(tcp.position, assetDefinition(attachment.instance.kind).dims, quatToTuple(current))
 }
 
-function armSelfHits(volumes: ArmVolume[]): ArmCollisionHit[] {
-  const hits: ArmCollisionHit[] = []
-  const byId = Object.fromEntries(volumes.map((volume) => [volume.id, volume])) as Record<ArmVolume['id'], ArmVolume>
-  const check = (first: ArmVolume, second: ArmVolume): void => {
-    let collision = false
-    if (first.type === 'capsule' && second.type === 'capsule') {
-      collision = closestSegmentDistance(first.a, first.b, second.a, second.b) <= first.radius + second.radius - 0.002
-    } else if (first.type === 'capsule' && second.type === 'obb') {
-      collision = capsuleOverlapsOBB(first.a, first.b, first.radius, second.obb)
-    } else if (first.type === 'obb' && second.type === 'capsule') {
-      collision = capsuleOverlapsOBB(second.a, second.b, second.radius, first.obb)
-    } else if (first.type === 'obb' && second.type === 'obb') {
-      collision = obbOverlaps(first.obb, second.obb)
-    }
-    if (collision) hits.push({ source: first.id, targetId: second.id, targetKind: 'self' })
+function volumeCollision(first: ArmVolume, second: ArmVolume): boolean {
+  if (first.type === 'capsule' && second.type === 'capsule') {
+    return closestSegmentDistance(first.a, first.b, second.a, second.b) <= first.radius + second.radius - 0.002
   }
-  // 相邻连杆在关节处按设计接触，不做自碰撞；腕部在默认安全位会折回靠近小臂末端，
-  // 因此不把由腕壳连接的 forearm / gripper 对列为自碰撞，而保留上臂对腕部与夹爪的检测。
-  if (byId.upperArm && byId.wrist) check(byId.upperArm, byId.wrist)
-  if (byId.upperArm && byId.gripper) check(byId.upperArm, byId.gripper)
+  if (first.type === 'capsule' && second.type === 'obb') {
+    return capsuleOverlapsOBB(first.a, first.b, first.radius, second.obb)
+  }
+  if (first.type === 'obb' && second.type === 'capsule') {
+    return capsuleOverlapsOBB(second.a, second.b, second.radius, first.obb)
+  }
+  if (first.type === 'obb' && second.type === 'obb') {
+    return obbOverlaps(first.obb, second.obb)
+  }
+  return false
+}
+
+/**
+ * 自碰撞对：按 linkVolumes 的相邻关系跳过直接相连的连杆。
+ * - 两个胶囊的链上区间相交/相接（如 J2→J3 与 J3→J4）视为直接相连；
+ * - 夹爪视为装在链末端，与末端胶囊及其上游胶囊（腕壳连接）相连；
+ * - 其余非相邻对全部检查：6R/6RW 为 上臂×腕、上臂×夹爪；3R 为 上臂×腕、上臂×夹爪；
+ *   7R 额外检查 前臂×toolLink、前臂×夹爪 等折叠风险。
+ * 这样既保留 6R 原有的上臂×腕/上臂×夹爪检查，又不会把默认安全位下折回的腕部/夹爪误报为自碰撞。
+ */
+export function armSelfHits(volumes: ArmVolume[], robot?: RobotDefinition): ArmCollisionHit[] {
+  const hits: ArmCollisionHit[] = []
+  const capsules = volumes.filter((volume): volume is Extract<ArmVolume, { type: 'capsule' }> => volume.type === 'capsule')
+  const gripper = volumes.find((volume) => volume.type === 'obb')
+  const linkById = new Map((robot?.linkVolumes ?? []).map((link) => [link.id, link]))
+
+  const linkConnected = (first: ArmVolume, second: ArmVolume): boolean => {
+    const a = linkById.get(first.id)
+    const b = linkById.get(second.id)
+    if (!a || !b) return false
+    return a.to >= b.from && b.to >= a.from
+  }
+  const gripperConnected = (volume: ArmVolume): boolean => {
+    const links = robot?.linkVolumes ?? []
+    const last = links[links.length - 1]
+    if (!last) return false
+    if (volume.id === last.id) return true
+    // 腕壳把夹爪与末端胶囊的上游连杆连成一体（6R/6RW 的 forearm、3R 的 forearm、7R 的 wrist）。
+    return links.some((link) => link.id === volume.id && link.to === last.from)
+  }
+
+  const check = (first: ArmVolume, second: ArmVolume): void => {
+    if (volumeCollision(first, second)) hits.push({ source: first.id, targetId: second.id, targetKind: 'self' })
+  }
+
+  if (!robot || robot.linkVolumes.length === 0) {
+    // 无机器人定义时的兼容兜底：检查上臂对腕部与夹爪。
+    const byId = new Map(volumes.map((volume) => [volume.id, volume]))
+    const upper = byId.get('upperArm')
+    const wrist = byId.get('wrist')
+    if (upper && wrist) check(upper, wrist)
+    if (upper && gripper) check(upper, gripper)
+    return hits
+  }
+
+  for (let i = 0; i < capsules.length; i += 1) {
+    for (let j = i + 1; j < capsules.length; j += 1) {
+      if (linkConnected(capsules[i], capsules[j])) continue
+      check(capsules[i], capsules[j])
+    }
+    if (gripper && !gripperConnected(capsules[i])) check(capsules[i], gripper)
+  }
   return hits
 }
 
@@ -415,7 +495,7 @@ export function inspectArmCollisions(options: ArmCollisionOptions): ArmCollision
       }
     }
   }
-  hits.push(...armSelfHits(volumes))
+  hits.push(...armSelfHits(volumes, options.robot))
 
   if (options.carried) {
     const carried = carriedOBB(options.robot, options.cell, options.joints, options.carried)

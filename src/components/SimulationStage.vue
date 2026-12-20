@@ -1,41 +1,79 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { AssetInstance } from '../domain/assets'
 import type { CellDefinition } from '../domain/cell'
 import type { Quat, Vec3 } from '../domain/math'
-import { AXIS_6R } from '../domain/robot'
+import { AXIS_6R, type RobotDefinition } from '../domain/robot'
 import { useI18n } from '../i18n/messages'
 import type { ThemeName } from '../rendering/palette'
-import { WorkcellScene, type CameraView, type SceneRay } from '../rendering/WorkcellScene'
+import {
+  WorkcellScene,
+  type CameraView,
+  type SceneRay,
+  type WorkcellSceneCallbacks,
+  type WorkcellSceneOptions,
+} from '../rendering/WorkcellScene'
 
-const props = defineProps<{
-  theme: ThemeName
-  cell: CellDefinition
-  joints: number[]
-  aperture: number
-  assets: AssetInstance[]
-  targetWorldPosition: Vec3
-  targetQuaternion: Quat
-  targetSupportHalfHeight: number
-  visibility: Record<string, boolean>
-  trajectoryWorldPoints: Vec3[]
-  selectionId: string | null
-  selectionInvalid: boolean
-  movableIds: string[]
-}>()
+type RotateAxis = 'yaw' | 'pitch' | 'roll'
+
+/** 场景新增回调；渲染层实现后保持同一签名即可。 */
+type StageCallbacks = WorkcellSceneCallbacks & {
+  onRotate?: (axis: RotateAxis, deltaDeg: number) => void
+}
+
+/** 场景新增方法；渲染层落地前用可选调用保持组件可独立编译。 */
+type StageScene = WorkcellScene & {
+  setRobot?: (robot: RobotDefinition) => void
+  setLabelsVisible?: (visible: boolean) => void
+  setContainerCount?: (count: number) => void
+}
+
+type StageOptions = WorkcellSceneOptions & {
+  labelsVisible?: boolean
+  containerCount?: number
+}
+
+const props = withDefaults(
+  defineProps<{
+    theme: ThemeName
+    cell: CellDefinition
+    joints: number[]
+    aperture: number
+    assets: AssetInstance[]
+    targetWorldPosition: Vec3
+    targetQuaternion: Quat
+    targetSupportHalfHeight: number
+    visibility: Record<string, boolean>
+    trajectoryWorldPoints: Vec3[]
+    selectionId: string | null
+    selectionInvalid: boolean
+    movableIds: string[]
+    robot?: RobotDefinition
+    labelsVisible?: boolean
+    containerCount?: number
+  }>(),
+  {
+    robot: undefined,
+    labelsVisible: true,
+    containerCount: 0,
+  },
+)
 
 const emit = defineEmits<{
   (event: 'select', id: string | null): void
   (event: 'drag-start', id: string, ray: SceneRay): void
   (event: 'drag-move', ray: SceneRay): void
   (event: 'drag-end'): void
+  (event: 'rotate', axis: RotateAxis, deltaDeg: number): void
 }>()
 
 const containerRef = ref<HTMLDivElement | null>(null)
 const canvasRef = ref<HTMLCanvasElement | null>(null)
 const renderFailed = ref(false)
 const { t } = useI18n()
-let scene: WorkcellScene | null = null
+let scene: StageScene | null = null
+
+const activeRobot = computed<RobotDefinition>(() => props.robot ?? AXIS_6R)
 
 function applySceneState(): void {
   if (!scene) return
@@ -43,6 +81,8 @@ function applySceneState(): void {
   scene.setRobotState(props.joints, props.aperture)
   scene.setTargetPose(props.targetWorldPosition, props.targetQuaternion, props.targetSupportHalfHeight)
   scene.setInteractivity(props.selectionId, props.selectionInvalid, props.movableIds)
+  scene.setLabelsVisible?.(props.labelsVisible)
+  scene.setContainerCount?.(props.containerCount)
 }
 
 onMounted(() => {
@@ -50,9 +90,16 @@ onMounted(() => {
   const container = containerRef.value
   if (!canvas || !container) return
   try {
-    scene = new WorkcellScene(canvas, container, {
+    const callbacks: StageCallbacks = {
+      onSelect: (id) => emit('select', id),
+      onDragStart: (id, ray) => emit('drag-start', id, ray),
+      onDragMove: (ray) => emit('drag-move', ray),
+      onDragEnd: () => emit('drag-end'),
+      onRotate: (axis, deltaDeg) => emit('rotate', axis, deltaDeg),
+    }
+    const options: StageOptions = {
       theme: props.theme,
-      robot: AXIS_6R,
+      robot: activeRobot.value,
       cell: props.cell,
       assets: props.assets,
       visibility: { ...props.visibility },
@@ -60,13 +107,11 @@ onMounted(() => {
       selectionInvalid: props.selectionInvalid,
       movableIds: props.movableIds,
       trajectoryWorldPoints: props.trajectoryWorldPoints.map((point) => [...point] as Vec3),
-      callbacks: {
-        onSelect: (id) => emit('select', id),
-        onDragStart: (id, ray) => emit('drag-start', id, ray),
-        onDragMove: (ray) => emit('drag-move', ray),
-        onDragEnd: () => emit('drag-end'),
-      },
-    })
+      labelsVisible: props.labelsVisible,
+      containerCount: props.containerCount,
+      callbacks,
+    }
+    scene = new WorkcellScene(canvas, container, options) as StageScene
     applySceneState()
   } catch (error) {
     console.error('WebGL scene init failed', error)
@@ -74,6 +119,11 @@ onMounted(() => {
     scene = null
   }
 })
+
+watch(
+  () => props.robot,
+  (robot) => scene?.setRobot?.(robot ?? AXIS_6R),
+)
 
 watch(
   () => [props.joints, props.aperture] as const,
@@ -119,6 +169,16 @@ watch(
   { deep: true },
 )
 
+watch(
+  () => props.labelsVisible,
+  (visible) => scene?.setLabelsVisible?.(visible),
+)
+
+watch(
+  () => props.containerCount,
+  (count) => scene?.setContainerCount?.(count),
+)
+
 function setView(view: CameraView): void {
   scene?.setView(view)
 }
@@ -140,7 +200,12 @@ defineExpose({ setView, setAxesVisible, setTrajectoryVisible })
 </script>
 
 <template>
-  <div ref="containerRef" class="simulation-stage">
+  <div
+    ref="containerRef"
+    class="simulation-stage"
+    :data-labels-visible="labelsVisible"
+    :data-robot-id="activeRobot.id"
+  >
     <canvas
       ref="canvasRef"
       class="simulation-canvas"

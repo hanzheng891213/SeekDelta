@@ -19,6 +19,9 @@ type IconName =
   | 'trash'
   | 'rotateLeft'
   | 'rotateRight'
+  | 'lock'
+  | 'unlock'
+  | 'chevronDown'
 
 const props = withDefaults(defineProps<{ name: IconName; size?: number }>(), { size: 16 })
 
@@ -40,6 +43,9 @@ const ICONS: Record<IconName, { path: string; filled?: boolean }> = {
   trash: { path: 'M4.5 7h15 M9.2 7V4.5h5.6V7 M6.7 7l.8 12.2h9l.8-12.2 M10 10.5v5.5 M14 10.5v5.5' },
   rotateLeft: { path: 'M5 10a7.5 7.5 0 1 1 1.4 6.8 M5 5v5h5 M12 8.5l-3 3.5 3 3.5 M9 12h7' },
   rotateRight: { path: 'M19 10a7.5 7.5 0 1 0-1.4 6.8 M19 5v5h-5 M12 8.5l3 3.5-3 3.5 M15 12H8' },
+  lock: { path: 'M7.5 10.5V8a4.5 4.5 0 0 1 9 0v2.5 M5.5 10.5h13v9.5h-13z M12 14.2v2.6' },
+  unlock: { path: 'M7.5 10.5V8a4.5 4.5 0 0 1 8.6-2 M5.5 10.5h13v9.5h-13z M12 14.2v2.6' },
+  chevronDown: { path: 'M6 9.5 12 15.5 18 9.5' },
 }
 
 const icon = computed(() => ICONS[props.name])

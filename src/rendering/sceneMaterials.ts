@@ -100,6 +100,9 @@ export interface LabelOptions {
   role?: PaletteKey
   width?: number
   panel?: boolean
+  /** 目标标签永远显示在最上层：关闭深度测试，避免被夹爪 / 工件遮挡。 */
+  depthTest?: boolean
+  renderOrder?: number
 }
 
 /** 3D 标签：Canvas 2D 生成，不依赖外部字体或图片资源。 */
@@ -118,12 +121,12 @@ export function createLabelSprite(materials: SceneMaterials, text: string, optio
     map: texture,
     transparent: true,
     depthWrite: false,
-    depthTest: true,
+    depthTest: options.depthTest ?? true,
   })
   const sprite = new Sprite(material)
   const width = options.width ?? 0.74
   sprite.scale.set(width, width / 4, 1)
-  sprite.renderOrder = 4
+  sprite.renderOrder = options.renderOrder ?? 4
   const role = options.role ?? 'label'
   const showPanel = options.panel ?? true
 
@@ -195,6 +198,107 @@ export function createHazardTexture(materials: SceneMaterials): CanvasTexture {
   })
 
   return texture
+}
+
+/** 容器计数牌上大号数字的规范化：非负整数；非法值按 0 处理。 */
+export function normalizeContainerCount(count: number): number {
+  if (!Number.isFinite(count)) return 0
+  return Math.max(0, Math.trunc(count))
+}
+
+/** 计数牌语义文本：`OUT 00`、`OUT 07`、`OUT 123`。 */
+export function formatContainerCount(count: number): string {
+  return `OUT ${String(normalizeContainerCount(count)).padStart(2, '0')}`
+}
+
+export interface ContainerCountTexture {
+  texture: CanvasTexture
+  /** 更新计数并重绘；主题切换时通过 SceneMaterials.onRefresh 自动重绘。 */
+  setCount(count: number): void
+  dispose(): void
+}
+
+/**
+ * 传送带末端容器 +Z 外表面的计数牌：`OUT` + 大号两位数字。
+ * 颜色只读取当前主题 palette；主题切换时重绘，计数变化时由 setCount 重绘。
+ */
+export function createContainerCountTexture(materials: SceneMaterials, initialCount = 0): ContainerCountTexture {
+  const canvas = document.createElement('canvas')
+  canvas.width = 640
+  canvas.height = 400
+  const context = canvas.getContext('2d')
+  if (!context) throw new Error('无法创建容器计数牌画布')
+  const texture = new CanvasTexture(canvas)
+  texture.colorSpace = SRGBColorSpace
+  texture.minFilter = LinearFilter
+  texture.generateMipmaps = false
+  texture.anisotropy = 4
+  let count = normalizeContainerCount(initialCount)
+  const fontFamily = "'Cascadia Code', 'JetBrains Mono', 'Consolas', 'Microsoft YaHei', monospace"
+
+  const draw = (palette: ScenePalette): void => {
+    const width = canvas.width
+    const height = canvas.height
+    context.clearRect(0, 0, width, height)
+    // 面板底色 + 双重边框，保证在蓝图 / 纸面主题下都有足够对比度。
+    context.fillStyle = palette.stageBg
+    context.fillRect(0, 0, width, height)
+    context.strokeStyle = palette.stageAccent
+    context.lineWidth = 12
+    context.strokeRect(6, 6, width - 12, height - 12)
+    context.strokeStyle = palette.labelMuted
+    context.lineWidth = 2
+    context.strokeRect(26, 26, width - 52, height - 52)
+    context.fillStyle = palette.stageAccent
+    context.fillRect(26, 26, 16, height - 52)
+
+    context.textBaseline = 'middle'
+    context.textAlign = 'left'
+    context.fillStyle = palette.labelMuted
+    context.font = `700 76px ${fontFamily}`
+    context.fillText('OUT', 64, 100)
+
+    context.textAlign = 'right'
+    context.font = `600 36px ${fontFamily}`
+    context.fillText('C-01', width - 52, 100)
+
+    const digits = String(count).padStart(2, '0')
+    context.textAlign = 'center'
+    context.fillStyle = palette.label
+    let fontSize = 210
+    do {
+      context.font = `700 ${fontSize}px ${fontFamily}`
+      if (context.measureText(digits).width <= width - 136) break
+      fontSize -= 8
+    } while (fontSize > 88)
+    context.fillText(digits, width / 2 + 10, height / 2 + 62)
+
+    context.fillStyle = palette.stageAccent
+    for (let index = 0; index < 8; index += 1) {
+      context.fillRect(64 + index * 22, height - 58, 11, 9)
+    }
+    context.fillStyle = palette.labelMuted
+    for (let index = 0; index < 4; index += 1) {
+      context.fillRect(width - 64 - index * 22, height - 58, 11, 9)
+    }
+    texture.needsUpdate = true
+  }
+
+  const unsubscribe = materials.onRefresh(draw)
+
+  return {
+    texture,
+    setCount(next: number): void {
+      const normalized = normalizeContainerCount(next)
+      if (normalized === count) return
+      count = normalized
+      draw(materials.palette)
+    },
+    dispose(): void {
+      unsubscribe()
+      texture.dispose()
+    },
+  }
 }
 
 /** 传送带表面纹路；纹理偏移即带面的视觉运动。 */

@@ -18,11 +18,11 @@ html[data-theme="blueprint"] {
   color-scheme: dark;
 
   /* 01 · 表面 ------------------------------------------------------------- */
-  --color-canvas: #000000;             /* 应用外画布底色 */
-  --color-surface: #0b0e0e;            /* 顶栏、侧栏、底栏等常规面板 */
-  --color-surface-raised: #344446;     /* 浮层、菜单、抬起的卡片 */
-  --color-surface-sunken: #000000;     /* 内嵌区、输入槽、场景树底 */
-  --color-surface-hover: #0C1E2F;      /* 悬停底色 */
+  --color-canvas: #243b3b;             /* 应用外画布底色 */
+  --color-surface: #1f2d30;            /* 顶栏、侧栏、底栏等常规面板 */
+  --color-surface-raised: #1e3b3e;     /* 浮层、菜单、抬起的卡片 */
+  --color-surface-sunken: #030303;     /* 内嵌区、输入槽、场景树底 */
+  --color-surface-hover: #16303b;      /* 悬停底色 */
   --color-surface-active: #124048;     /* 按下、当前项底色 */
   --color-overlay: rgba(1, 4, 8, 0.72);/* 模态遮罩 */
 
@@ -179,9 +179,9 @@ html[data-theme="blueprint"] {
   --scene-area: #a2e6d5;               /* 作业区域边框、角标与刻线 */
   --scene-area-fill: #3e4b4a;          /* 作业区域半透明填充 */
   --scene-obstacle: #646f6f;           /* 障碍物块体 */
-  --scene-axis-x: #a2e6d5;             /* 基座系 X 轴与标签 */
-  --scene-axis-y: #ECF4FF;             /* 基座系 Y 轴与标签 */
-  --scene-axis-z: #E7B84A;             /* 基座系 Z 轴与标签 */
+  --scene-axis-x: #0b6497;             /* 基座系 X 轴与标签 */
+  --scene-axis-y: #8ec4c5;             /* 基座系 Y 轴与标签 */
+  --scene-axis-z: #4a5fe7;             /* 基座系 Z 轴与标签 */
   --scene-label: #ECF4FF;              /* 三维标签主文字 */
   --scene-label-muted: #abb3ba;        /* 三维编号与弱提示文字 */
   --scene-white: #FFFFFF;              /* 带贴图材质的白色混合系数 */
@@ -193,12 +193,12 @@ html[data-theme="paper"] {
   color-scheme: light;
 
   /* 01 · 表面 ------------------------------------------------------------- */
-  --color-canvas: #E7E2D8;             /* 应用外画布底色 */
-  --color-surface: #F4F1E7;            /* 顶栏、侧栏、底栏等常规面板 */
-  --color-surface-raised: #FCFAF3;     /* 浮层、菜单、抬起的卡片 */
-  --color-surface-sunken: #EAE6DB;     /* 内嵌区、输入槽、场景树底 */
-  --color-surface-hover: #EEE9DD;      /* 悬停底色 */
-  --color-surface-active: #E7E2D6;     /* 按下、当前项底色 */
+  --color-canvas: #d8e7e7;             /* 应用外画布底色 */
+  --color-surface: #f8ffff;            /* 顶栏、侧栏、底栏等常规面板 */
+  --color-surface-raised: #f3fcfb;     /* 浮层、菜单、抬起的卡片 */
+  --color-surface-sunken: #dbeae8;     /* 内嵌区、输入槽、场景树底 */
+  --color-surface-hover: #ddeeea;      /* 悬停底色 */
+  --color-surface-active: #d6e7e6;     /* 按下、当前项底色 */
   --color-overlay: rgba(17, 17, 14, 0.56); /* 模态遮罩 */
 
   /* 02 · 文字 ------------------------------------------------------------- */
@@ -324,7 +324,7 @@ html[data-theme="paper"] {
   /* 08 · 三维材质：每个角色都是独立显式色值，供 ScenePalette 直接读取 ----- */
   --scene-stage-bg: #9eb8b2;           /* 渲染器背景、HUD 同色基底 */
   --scene-stage-fg: #0D1B18;           /* 三维标签主文字 */
-  --scene-stage-accent: #67B397;       /* 舞台强调色来源、边缘光 */
+  --scene-stage-accent: #84b0a0;       /* 舞台强调色来源、边缘光 */
   --scene-robot: #ECE8DD;              /* 机械臂主体外壳 */
   --scene-robot-secondary: #d5dad0;    /* 机械臂次级外壳与关节盖 */
   --scene-robot-joint: #313334;        /* 机械臂关节、夹爪掌体与底座 */
@@ -341,7 +341,7 @@ html[data-theme="paper"] {
   --scene-invalid: #c32c2c;            /* 拖拽位置不合法时的红色遮罩 */
   --scene-target: #5fa38f;             /* 目标点圆环、靶标、信标与目标轨道 */
   --scene-target-dim: #7dada0;         /* 目标辅助环、刻度、夹爪标记 */
-  --scene-hazard: #5fa38f;             /* 障碍物警示斜纹的亮条 */
+  --scene-hazard: #ffe14a;             /* 障碍物警示斜纹的亮条 */
   --scene-hazard-ink: #11110E;         /* 障碍物警示斜纹的暗条 */
   --scene-bin: #b5c6bf;                /* 物料箱外壁 */
   --scene-bin-inside: #a7beb7;         /* 物料箱内底 */
@@ -354,9 +354,9 @@ html[data-theme="paper"] {
   --scene-area: #67B397;               /* 作业区域边框、角标与刻线 */
   --scene-area-fill: #9ab8b0;          /* 作业区域半透明填充 */
   --scene-obstacle: #b2c4bd;           /* 障碍物块体 */
-  --scene-axis-x: #67B397;             /* 基座系 X 轴与标签 */
+  --scene-axis-x: #0666b0;             /* 基座系 X 轴与标签 */
   --scene-axis-y: #0D1B18;             /* 基座系 Y 轴与标签 */
-  --scene-axis-z: #5fa38f;             /* 基座系 Z 轴与标签 */
+  --scene-axis-z: #3c3d81;             /* 基座系 Z 轴与标签 */
   --scene-label: #0D1B18;              /* 三维标签主文字 */
   --scene-label-muted: #1F4038;        /* 三维编号与弱提示文字 */
   --scene-white: #FFFFFF;              /* 带贴图材质的白色混合系数 */
