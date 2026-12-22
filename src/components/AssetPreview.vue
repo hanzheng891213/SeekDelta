@@ -171,11 +171,7 @@ const cylinderPreview = computed(() => {
   width: 100%;
   overflow: hidden;
   border: 1px solid var(--color-border-subtle);
-  background:
-    linear-gradient(90deg, transparent 49.5%, var(--color-border-subtle) 49.5%, var(--color-border-subtle) 50.5%, transparent 50.5%),
-    linear-gradient(0deg, transparent 49%, var(--color-border-subtle) 49%, var(--color-border-subtle) 51%, transparent 51%),
-    var(--color-surface-sunken);
-  background-size: 24px 24px, 24px 24px, auto;
+  background: var(--color-surface-sunken);
 }
 
 .asset-preview::after {

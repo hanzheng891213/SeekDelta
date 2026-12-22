@@ -1,12 +1,16 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { BoxGeometry, Euler, Group, Mesh, PCFShadowMap, PerspectiveCamera, Quaternion, Vector3 } from 'three'
-import { getConveyorContainerLayout, WORKCELL } from '../src/domain/cell'
+import { getConveyorContainerLayout, getConveyorFrame, WORKCELL, type CellDefinition } from '../src/domain/cell'
+import type { AssetInstance } from '../src/domain/assets'
 import type { Quat, Vec3 } from '../src/domain/math'
 import { pruneSmallShadowCasters, SHADOW_CASTER_PRUNE_LIMITS } from '../src/rendering/primitives'
-import { formatContainerCount, normalizeContainerCount } from '../src/rendering/sceneMaterials'
+import { formatContainerCount, normalizeContainerCount, SceneMaterials } from '../src/rendering/sceneMaterials'
+import { SCENE_PALETTE_TOKENS } from '../src/rendering/palette'
 import {
   binFloorLayers,
+  CONTAINER_CORNER_POST_PROUD,
+  CONTAINER_CORNER_POST_SIZE,
   CONTAINER_COUNT_PLATE,
   containerCountPlateLayout,
   LABEL_TOP_CLEARANCE,
@@ -20,17 +24,32 @@ import {
   targetArrowOpacity,
   targetMarkerLayout,
   targetMarkerWorld,
+  TARGET_BEACON_HALF_HEIGHT,
+  TARGET_BEACON_RADIUS,
+  TARGET_STEM_BOTTOM_CLEARANCE,
+  TARGET_STEM_RADIUS,
+  TARGET_ARROW_TIP_OFFSET,
+  TARGET_ARROW_TOP_OFFSET,
+  TARGET_RING_CLEARANCE,
 } from '../src/rendering/workcellObjects'
 import {
   accumulateWheelRotation,
   computeCameraPresets,
+  CONTEXT_MENU_DRAG_THRESHOLD_PX,
+  CONVEYOR_WHEEL_ROTATE_STEP_DEG,
+  DRAG_START_THRESHOLD_PX,
   IDLE_RENDER_FPS,
   IDLE_RENDER_INTERVAL_MS,
   normalizeWheelDelta,
+  resolveContextMenuTarget,
   rotateAxisForWheel,
   SELECTION_OVERLAY_EXCLUDED_IDS,
+  shadowSignature,
   SHADOW_CONFIG,
   shouldShowSelectionOverlay,
+  TRAJECTORY_HALO_WIDTH_PX,
+  TRAJECTORY_LINE_WIDTH_PX,
+  wheelRotateStepDeg,
   WHEEL_ROTATE_STEP_DEG,
   WHEEL_ROTATE_THRESHOLD,
 } from '../src/rendering/WorkcellScene'
@@ -149,6 +168,23 @@ const containerAndRobotPoints: Vec3[] = [
   [1.34, 0.995, 0.315],
 ]
 
+const CONVEYOR_YAW_DEGREES = [0, 90, 180, 270] as const
+
+function cellWithConveyorYaw(yawDeg: number): CellDefinition {
+  return {
+    ...WORKCELL,
+    conveyor: { ...WORKCELL.conveyor, yawDeg },
+  }
+}
+
+function sampleAsset(
+  id = 'P-01',
+  position: Vec3 = [0.3, 0.806, 0.12],
+  quaternion: Quat = [0, 0, 0, 1],
+): AssetInstance {
+  return { id, code: id, kind: 'cube', category: 'workpiece', position, quaternion }
+}
+
 /* ------------------------------------------------------------------ 阴影 */
 
 describe('阴影：料箱共面 z-fighting 修复', () => {
@@ -184,8 +220,9 @@ describe('阴影：PCF 软阴影与按需更新', () => {
   it('配置为 r187 的软 PCF（PCFShadowMap + radius），关闭自动更新并调优 bias', () => {
     expect(SHADOW_CONFIG.type).toBe(PCFShadowMap)
     expect(SHADOW_CONFIG.autoUpdate).toBe(false)
-    // 性能与画质折中：1024 阴影贴图（2048 的 1/4 成本）+ 软半径；实拍确认 bin 内底 / 台面无条纹与明显锯齿。
-    expect(SHADOW_CONFIG.mapSize).toBe(1024)
+    // 移动阴影质量：2048 贴图（约 4.3 mm / texel，1024 为 8.6 mm）+ 软半径，减轻容器 / 工件移动时投影边缘抖动；
+    // 仍保持 autoUpdate=false 按需更新，静态帧不增加阴影 pass 成本。
+    expect(SHADOW_CONFIG.mapSize).toBe(2048)
     expect(SHADOW_CONFIG.radius).toBeGreaterThan(1)
     expect(SHADOW_CONFIG.bias).toBeLessThan(0)
     expect(SHADOW_CONFIG.normalBias).toBeGreaterThan(0)
@@ -193,6 +230,65 @@ describe('阴影：PCF 软阴影与按需更新', () => {
     // 覆盖 4.0 m 宽台面 + 容器：阴影视锥不小于 8.8 m 见方，远端足够。
     expect(SHADOW_CONFIG.cameraBounds * 2).toBeGreaterThanOrEqual(8.8)
     expect(SHADOW_CONFIG.cameraFar).toBeGreaterThanOrEqual(12)
+    // 光锥分辨率与贴图尺寸同步生效（不是只改常量）。
+    expect(WORKCELL_SCENE_SOURCE).toContain('this.keyLight.shadow.mapSize.set(SHADOW_CONFIG.mapSize, SHADOW_CONFIG.mapSize)')
+  })
+
+  it('阴影签名：只随几何 / 位姿 / 布局实际变化；同值重复 set 不刷，目标点不计入', () => {
+    const baseAssets = [sampleAsset()]
+    const base = shadowSignature(WORKCELL, baseAssets)
+
+    // 同值的新对象 / 新数组（Vue 重渲染、回放同一状态）→ 签名不变 → 不标脏阴影。
+    const sameCell: CellDefinition = {
+      ...WORKCELL,
+      workbench: { ...WORKCELL.workbench, topSize: [...WORKCELL.workbench.topSize] as Vec3 },
+      conveyor: { ...WORKCELL.conveyor, container: { ...WORKCELL.conveyor.container } },
+    }
+    const sameAssets: AssetInstance[] = [
+      { ...baseAssets[0], position: [...baseAssets[0].position] as Vec3, quaternion: [...baseAssets[0].quaternion] as Quat },
+    ]
+    expect(shadowSignature(sameCell, sameAssets)).toBe(base)
+
+    // 工件 / 障碍物拖动（位置）、旋转（四元数）、数量 / 类型变化 → 签名变化。
+    expect(shadowSignature(WORKCELL, [{ ...baseAssets[0], position: [0.55, 0.81, 0.1] }])).not.toBe(base)
+    expect(shadowSignature(WORKCELL, [{ ...baseAssets[0], quaternion: quatFromEuler(0, 0.5, 0) }])).not.toBe(base)
+    expect(shadowSignature(WORKCELL, [...baseAssets, sampleAsset('O-01', [0.45, 0.88, 0.1])])).not.toBe(base)
+    expect(shadowSignature(WORKCELL, [{ ...baseAssets[0], kind: 'slab' }])).not.toBe(base)
+
+    // 料箱移动、传送带平移（pivot）、传送带 yaw、加宽台面（workbench / workArea）→ 签名变化。
+    expect(
+      shadowSignature(
+        { ...WORKCELL, bin: { ...WORKCELL.bin, position: [0.05, WORKCELL.bin.position[1], WORKCELL.bin.position[2]] } },
+        baseAssets,
+      ),
+    ).not.toBe(base)
+    expect(
+      shadowSignature(
+        {
+          ...WORKCELL,
+          conveyor: {
+            ...WORKCELL.conveyor,
+            startX: WORKCELL.conveyor.startX + 0.12,
+            endX: WORKCELL.conveyor.endX + 0.12,
+          },
+        },
+        baseAssets,
+      ),
+    ).not.toBe(base)
+    expect(shadowSignature(cellWithConveyorYaw(90), baseAssets)).not.toBe(base)
+    expect(
+      shadowSignature(
+        {
+          ...WORKCELL,
+          workbench: { ...WORKCELL.workbench, topSize: [2.8, 0.06, 2.4] },
+          workArea: { ...WORKCELL.workArea, minZ: -1.5, maxZ: 1.5 },
+        },
+        baseAssets,
+      ),
+    ).not.toBe(base)
+
+    // 目标点不投影：目标位置 / 偏航变化不影响阴影签名（setTargetPose 不标脏）。
+    expect(shadowSignature({ ...WORKCELL, target: { position: [0.7, 0.86, -0.3], yawDeg: 45 } }, baseAssets)).toBe(base)
   })
 
   it('three r187 已移除 PCFSoftShadowMap：源码不使用旧常量，避免运行时移除警告', () => {
@@ -203,6 +299,19 @@ describe('阴影：PCF 软阴影与按需更新', () => {
     expect(WORKCELL_SCENE_SOURCE).toContain('renderer.shadowMap.autoUpdate = SHADOW_CONFIG.autoUpdate')
     expect(WORKCELL_SCENE_SOURCE).toContain('keyLight.shadow.radius = SHADOW_CONFIG.radius')
     expect(WORKCELL_SCENE_SOURCE).toContain('keyLight.shadow.normalBias = SHADOW_CONFIG.normalBias')
+  })
+
+  it('容器等大面积平整面抗色带：标准材质默认开启 dithering，仍可被调用方显式关闭', () => {
+    // 容器外壁 / 台面在平行光下只有 1–2 个 8 位色阶的缓慢高光渐变，量化后会出现斜向色带（像多余阴影）。
+    // 在输出前做屏幕空间抖动打散色阶边界；这是材质默认值而非某个主题的特例。
+    const palette = new Proxy<Record<string, string>>({}, { get: () => '#ffffff' })
+    const materials = new SceneMaterials(palette as never)
+    const shaded = materials.standard('bin')
+    expect(shaded.dithering).toBe(true)
+    const optedOut = materials.standard('bin', { dithering: false })
+    expect(optedOut.dithering).toBe(false)
+    materials.dispose()
+    expect(SCENE_MATERIALS_SOURCE).toMatch(/dithering:\s*true/)
   })
 
   it('阴影 pass 减负：微小 / 细长装饰件关闭 castShadow，主体块体保留投影', () => {
@@ -273,26 +382,54 @@ describe('阴影：PCF 软阴影与按需更新', () => {
     expect(robotState).toContain('apertureChanged')
 
     const setAssets = block(WORKCELL_SCENE_SOURCE, 'setAssets(assets: readonly AssetInstance[]): void {')
+    expect(setAssets).toContain('const previousShadowKey = this.shadowKey')
+    expect(setAssets).toContain('this.shadowKey = shadowSignature(this.cell, assets)')
+    expect(setAssets).toMatch(/if \(structuralChange \|\| this\.shadowKey !== previousShadowKey\) this\.markShadowDirty\(\)/)
     expect(setAssets).toContain('this.applyVisibility(this.visibility)')
 
     const setWorkcell = block(WORKCELL_SCENE_SOURCE, 'setWorkcell(cell: CellDefinition, assets: readonly AssetInstance[]): void {')
+    expect(setWorkcell).toContain('const previousShadowKey = this.shadowKey')
+    expect(setWorkcell).toContain('this.shadowKey = shadowSignature(cell, assets)')
+    expect(setWorkcell).toMatch(/if \(structuralChange \|\| this\.shadowKey !== previousShadowKey\) this\.markShadowDirty\(\)/)
     expect(setWorkcell).toContain('this.applyVisibility(this.visibility)')
 
     const applyVisibility = block(WORKCELL_SCENE_SOURCE, 'private applyVisibility(visibility: Record<string, boolean>): void {')
     expect(applyVisibility).toContain('this.markShadowDirty()')
     expect(applyVisibility).toContain('this.workcellObjects.setObjectVisibility(this.visibility)')
+    // 显隐只在真实变化时标脏：连续同值 setVisibility 不重绘阴影。
+    expect(applyVisibility).toContain('const nextKey = visibilitySignature(visibility)')
+    expect(applyVisibility).toContain('const changed = nextKey !== this.visibilityKey')
+    expect(applyVisibility).toContain('if (changed) this.markShadowDirty()')
 
     const setTheme = block(WORKCELL_SCENE_SOURCE, 'setTheme(_theme: ThemeName): void {')
     expect(setTheme).toContain('this.markShadowDirty()')
 
     const setRobot = block(WORKCELL_SCENE_SOURCE, 'setRobot(robot: RobotDefinition): void {')
     expect(setRobot).toContain('this.markShadowDirty()')
-
-    const setAxes = block(WORKCELL_SCENE_SOURCE, 'setAxesVisible(visible: boolean): void {')
-    expect(setAxes).toContain('this.markShadowDirty()')
   })
 
-  it('目标移动 / 箭头闪烁 / 标签显隐 / 计数牌变化不标脏阴影（只重绘画面，不重绘阴影贴图）', () => {
+  it('桌面坐标轴已从渲染层移除：无 axesGroup / axisLabels / buildAxes / setAxesVisible', () => {
+    for (const token of [
+      'setAxesVisible',
+      'buildAxes',
+      'axesGroup',
+      'axisLabels',
+      'applyAxesLabelVisibility',
+      'axisVisible',
+      'BASE FRAME',
+      'Base coordinate axes',
+    ]) {
+      expect(WORKCELL_SCENE_SOURCE, token).not.toContain(token)
+    }
+    expect(WORKCELL_SCENE_SOURCE).not.toMatch(/\baxis(X|Y|Z)\b/)
+    expect(WORKCELL_SCENE_SOURCE).not.toContain('--scene-axis-')
+    // 不再为了坐标轴引入标签 / 圆锥 / 圆柱 helper。
+    expect(WORKCELL_SCENE_SOURCE).not.toContain('createLabelSprite')
+    expect(WORKCELL_SCENE_SOURCE).not.toContain('coneAlong')
+    expect(WORKCELL_SCENE_SOURCE).not.toContain('cylinderY')
+  })
+
+  it('目标移动 / 信标闪烁 / 标签显隐 / 计数牌变化不标脏阴影（只重绘画面，不重绘阴影贴图）', () => {
     const targetPose = block(WORKCELL_SCENE_SOURCE, 'setTargetPose(worldPosition: Vec3, quaternion: Quat, supportHalfHeight: number): void {')
     expect(targetPose).not.toContain('markShadowDirty')
     expect(targetPose).not.toContain('needsUpdate')
@@ -303,9 +440,9 @@ describe('阴影：PCF 软阴影与按需更新', () => {
     const count = block(WORKCELL_SCENE_SOURCE, 'setContainerCount(count: number): void {')
     expect(count).not.toContain('markShadowDirty')
 
-    // 目标图标（圆环 / 箭头）与标签 Sprite 均不投射阴影；容器计数牌平面也不投射。
+    // 目标图标（圆环 / 菱形信标 / 竖杆）与标签 Sprite 均不投射阴影；容器计数牌平面也不投射。
     const targetRig = block(WORKCELL_OBJECTS_SOURCE, 'function buildTarget(')
-    expect(targetRig).toContain('arrowMaterial.opacity = targetArrowOpacity(elapsed)')
+    expect(targetRig).toContain('beaconMaterial.opacity = targetArrowOpacity(elapsed)')
     expect(targetRig).not.toContain('castShadow = true')
     expect(WORKCELL_OBJECTS_SOURCE).not.toContain('markShadowDirty')
   })
@@ -476,11 +613,8 @@ describe('标签：世界标签层与 AABB 锚定', () => {
 
     const sceneSetLabels = block(WORKCELL_SCENE_SOURCE, 'setLabelsVisible(visible: boolean): void {')
     expect(sceneSetLabels).toContain('this.workcellObjects.setLabelsVisible(visible)')
-    expect(sceneSetLabels).toContain('this.applyAxesLabelVisibility()')
     expect(sceneSetLabels).not.toContain('setContainerCount')
-
-    const axisLabels = block(WORKCELL_SCENE_SOURCE, 'private applyAxesLabelVisibility(): void {')
-    expect(axisLabels).toContain('this.labelsVisible && this.axisVisible')
+    expect(sceneSetLabels).not.toContain('Axes')
 
     // 目标隐藏 → 目标标签隐藏（同样的可见性表达式）；资产隐藏 → 其标签隐藏。
     const objectVisibility = block(WORKCELL_OBJECTS_SOURCE, 'function applyObjectVisibility(): void {')
@@ -497,11 +631,31 @@ describe('标签：世界标签层与 AABB 锚定', () => {
     expect(WORKCELL_OBJECTS_SOURCE).toContain('const root = new Group()')
     expect(WORKCELL_OBJECTS_SOURCE).not.toContain('root.rotation')
     expect(WORKCELL_OBJECTS_SOURCE).not.toContain('labelRoot.rotation')
-    // 传送带 / 作业区标签位置由世界坐标直接给出（随传送带平移）。
+    // 传送带标签位置由带局部 along/across + frame.point 换算世界坐标，随 pivot 平移 / yaw 旋转。
     const staticAnchors = block(WORKCELL_OBJECTS_SOURCE, 'function updateStaticLabelAnchors(): void {')
-    expect(staticAnchors).toContain('conveyor.position.x + conveyorRig.labelLocal[0]')
-    expect(staticAnchors).toContain('conveyor.position.z + conveyorRig.labelLocal[2]')
+    expect(staticAnchors).toContain('getConveyorFrame(cell)')
+    expect(staticAnchors).toContain('frame.point(conveyorRig.labelAlong, conveyorRig.labelY, conveyorRig.labelAcross)')
+    expect(staticAnchors).toContain('conveyorLabel.position.set(conveyorAnchor[0], conveyorAnchor[1], conveyorAnchor[2])')
     expect(staticAnchors).toContain('targetMarkerWorld(')
+    // 不再使用“conveyor.position + labelLocal”这种忽略 yaw 的旧加法。
+    expect(staticAnchors).not.toContain('labelLocal')
+  })
+
+  it.each(CONVEYOR_YAW_DEGREES)('传送带标签锚点 yaw=%i：绕 pivot 刚体旋转，yaw=0 与旧数值一致', (yaw) => {
+    const cell = cellWithConveyorYaw(yaw)
+    const frame = getConveyorFrame(cell)
+    // 与 buildConveyor 中的 labelAlong / labelY / labelAcross 一致。
+    const anchor = frame.point(frame.length / 2 + 0.34, 1.0, -0.05)
+    if (yaw === 0) {
+      expect(anchor[0]).toBeCloseTo(cell.conveyor.startX + frame.length / 2 + 0.34, 12)
+      expect(anchor[1]).toBe(1.0)
+      expect(anchor[2]).toBeCloseTo(cell.conveyor.centerZ - 0.05, 12)
+    }
+    // 标签相对 pivot 的旋转半径不随 yaw 变化（在带局部系中固定在 (0.34, -0.05)）。
+    expect(Math.hypot(anchor[0] - frame.pivot[0], anchor[2] - frame.pivot[2])).toBeCloseTo(Math.hypot(0.34, -0.05), 9)
+    // 标签仍在带侧上方（across = -0.05 位于带中心线 -Z 侧）。
+    expect(frame.toLocal(anchor[0], anchor[2]).along).toBeCloseTo(frame.length / 2 + 0.34, 9)
+    expect(frame.toLocal(anchor[0], anchor[2]).across).toBeCloseTo(-0.05, 9)
   })
 })
 
@@ -529,9 +683,14 @@ describe('目标图标：圆环居中、悬浮箭头、闪烁与标签', () => {
     expect(movedMarker.label[2]).toBe(moved[2])
   })
 
-  it('圆环落在承托面；箭头在被放置工件上方；标签在箭头上方，随支持半高整体平移', () => {
+  it('圆环落在承托面；菱形信标在被放置工件上方；标签在信标上方，随支持半高整体平移', () => {
     const layout = targetMarkerLayout(0.026)
     expect(layout.ringY).toBeCloseTo(-0.026 + 0.004, 12)
+    // 旧 arrow 字段现在指向菱形信标：基准点 = 信标中心，tip / top = 信标底端 / 顶端。
+    expect(TARGET_ARROW_TIP_OFFSET).toBeCloseTo(TARGET_BEACON_HALF_HEIGHT, 12)
+    expect(TARGET_ARROW_TOP_OFFSET).toBeCloseTo(TARGET_BEACON_HALF_HEIGHT, 12)
+    expect(layout.arrowTipY).toBeCloseTo(layout.arrowY - TARGET_BEACON_HALF_HEIGHT, 12)
+    expect(layout.arrowTopY).toBeCloseTo(layout.arrowY + TARGET_BEACON_HALF_HEIGHT, 12)
     expect(layout.arrowTipY).toBeGreaterThan(0.026)
     expect(layout.labelBottomY).toBeGreaterThan(layout.arrowTopY)
     expect(layout.labelY).toBeCloseTo(0.026 + TARGET_LABEL_CLEARANCE, 12)
@@ -540,6 +699,7 @@ describe('目标图标：圆环居中、悬浮箭头、闪烁与标签', () => {
     for (const half of [0.011, 0.018, 0.026, 0.032, 0.05]) {
       const item = targetMarkerLayout(half)
       expect(item.arrowTipY).toBeGreaterThan(half)
+      expect(item.arrowTopY).toBeGreaterThan(item.arrowTipY)
       expect(item.labelBottomY).toBeGreaterThan(item.arrowTopY)
       expect(item.arrow[0]).toBe(0)
       expect(item.arrow[2]).toBe(0)
@@ -552,7 +712,46 @@ describe('目标图标：圆环居中、悬浮箭头、闪烁与标签', () => {
     expect(b.label[1] - a.label[1]).toBeCloseTo(0.05 - 0.026, 12)
   })
 
-  it('箭头持续闪烁：透明度 0.2–1.0，周期 0.9–1.2 s，独立材质驱动', () => {
+  it('菱形与细竖杆较上一版缩小约 10%，竖杆底端悬在圆环上方留出间隙', () => {
+    // 上一版：赤道半径 0.031 / 半高 0.04 / 杆半径 0.0032 / 信标中心抬升 0.2；本轮整体约 ×0.9。
+    expect(TARGET_BEACON_RADIUS).toBeCloseTo(0.028, 12)
+    expect(TARGET_BEACON_HALF_HEIGHT).toBeCloseTo(0.036, 12)
+    expect(TARGET_STEM_RADIUS).toBeCloseTo(0.0029, 12)
+    expect(TARGET_ARROW_CLEARANCE).toBeCloseTo(0.18, 12)
+    expect(TARGET_BEACON_RADIUS / 0.031).toBeGreaterThan(0.87)
+    expect(TARGET_BEACON_RADIUS / 0.031).toBeLessThanOrEqual(0.92)
+    expect(TARGET_BEACON_HALF_HEIGHT / 0.04).toBeGreaterThan(0.87)
+    expect(TARGET_BEACON_HALF_HEIGHT / 0.04).toBeLessThanOrEqual(0.92)
+    expect(TARGET_STEM_RADIUS / 0.0032).toBeGreaterThan(0.87)
+    expect(TARGET_STEM_RADIUS / 0.0032).toBeLessThanOrEqual(0.92)
+    expect(TARGET_ARROW_CLEARANCE / 0.2).toBeGreaterThan(0.87)
+    expect(TARGET_ARROW_CLEARANCE / 0.2).toBeLessThanOrEqual(0.92)
+    // 竖杆远细于信标，不是旧版 11 mm 粗箭杆。
+    expect(TARGET_STEM_RADIUS * 2).toBeLessThan(TARGET_BEACON_RADIUS / 4)
+    // 杆底 = 环心上方 5 cm：与底部留出一段高度，不再落到环心 / 带落地轴座。
+    expect(TARGET_STEM_BOTTOM_CLEARANCE).toBeCloseTo(0.05, 12)
+    expect(TARGET_STEM_BOTTOM_CLEARANCE).toBeGreaterThan(0.03)
+    expect(TARGET_STEM_BOTTOM_CLEARANCE).toBeLessThan(0.08)
+    const layout = targetMarkerLayout(0.026)
+    expect(layout.stemBottomY).toBeCloseTo(layout.ringY + TARGET_STEM_BOTTOM_CLEARANCE, 12)
+    expect(layout.stemBottomY - layout.ringY).toBeGreaterThan(0.03)
+    const stemHeight = layout.arrowTipY - layout.stemBottomY
+    expect(stemHeight).toBeGreaterThan(0.1)
+    expect(stemHeight).toBeLessThan(0.2)
+    expect(layout.stemBottomY + stemHeight).toBeCloseTo(layout.arrowTipY, 12)
+    // 环心仍在承托面附近，信标底端高于被放置工件顶面。
+    expect(layout.ringY).toBeCloseTo(-0.026 + TARGET_RING_CLEARANCE, 12)
+    expect(layout.arrowTipY).toBeGreaterThan(0.026)
+    // 不同支持半高下：杆底始终高于环心且低于菱形底端。
+    for (const half of [0, 0.011, 0.018, 0.026, 0.032, 0.05]) {
+      const item = targetMarkerLayout(half)
+      expect(item.stemBottomY - item.ringY).toBeCloseTo(TARGET_STEM_BOTTOM_CLEARANCE, 12)
+      expect(item.stemBottomY).toBeLessThan(item.arrowTipY)
+      expect(item.arrowTipY - item.stemBottomY).toBeGreaterThan(0.05)
+    }
+  })
+
+  it('箭头字段（信标）持续闪烁：透明度 0.2–1.0，周期 0.9–1.2 s，独立材质驱动', () => {
     expect(TARGET_ARROW_MIN_OPACITY).toBe(0.2)
     expect(TARGET_ARROW_MAX_OPACITY).toBe(1)
     expect(TARGET_ARROW_PERIOD).toBeGreaterThanOrEqual(0.9)
@@ -583,28 +782,113 @@ describe('目标图标：圆环居中、悬浮箭头、闪烁与标签', () => {
     }
   })
 
-  it('箭头使用独立材质（不与圆环共享透明度），闪烁在 update(elapsed) 驱动', () => {
+  it('菱形信标与竖杆使用独立材质（不与圆环共享透明度），闪烁在 update(elapsed) 驱动', () => {
     const targetBody = block(WORKCELL_OBJECTS_SOURCE, 'function buildTarget(')
-    expect(targetBody).toContain("const arrowMaterial = materials.basic('target', {")
+    expect(targetBody).toContain("const beaconMaterial = materials.basic('target', {")
     expect(targetBody).toContain('opacity: TARGET_ARROW_MAX_OPACITY')
-    expect(targetBody).toContain('const head = mesh(new ConeGeometry(')
-    expect(targetBody).toContain('const shaft = mesh(new CylinderGeometry(')
-    expect(targetBody).toContain('arrowMaterial.opacity = targetArrowOpacity(elapsed)')
-    // 圆环继续使用共享的 m.targetBasic / m.targetSoft，不被箭头透明度影响。
+    // 菱形 = 八面体（OctahedronGeometry），竖杆 = 细圆柱（CylinderGeometry）；不再使用粗锥形箭头。
+    expect(targetBody).toContain('new OctahedronGeometry(TARGET_BEACON_RADIUS, 0)')
+    expect(targetBody).toContain('new CylinderGeometry(TARGET_STEM_RADIUS')
+    expect(targetBody).not.toContain('ConeGeometry')
+    expect(targetBody).not.toContain('Target arrow')
+    expect(targetBody).toContain('beaconMaterial.opacity = targetArrowOpacity(elapsed)')
+    // 信标与竖杆共享独立材质，圆环继续使用共享的 m.targetBasic / m.targetSoft。
+    expect(targetBody).toContain('stem = mesh(')
+    expect(targetBody).toContain('beaconMaterial,')
     expect(targetBody).toContain('m.targetBasic')
+    expect(targetBody).toContain('m.targetSoft')
+    // 圆环继续使用共享的 m.targetBasic / m.targetSoft，不被箭头透明度影响。
+    expect(targetBody).not.toContain('ConeGeometry(')
+    // 内环 / 分段外环 / 四向刻度：4 段 Arc + 4 个方向刻度。
+    expect(targetBody).toMatch(/for \(let index = 0; index < 4; index \+= 1\)/)
+    expect(targetBody).toContain("new RingGeometry(0.0695, 0.074, 72)")
+    expect(targetBody).toMatch(/new RingGeometry\(0\.0835, 0\.089, 20, 1, start, arc\)/)
+    expect(targetBody).toContain('dx * 0.102')
     const updateBody = block(WORKCELL_OBJECTS_SOURCE, 'update(elapsed: number): void {')
     expect(updateBody).toContain('targetRig.update(elapsed)')
+    expect(targetBody).toContain('beacon.rotation.y = elapsed * 0.85')
   })
 
-  it('箭头网格不加选中外壳，避免闪烁被遮罩盖住；T-01 标签在标签层', () => {
+  it('目标材质只读取 --scene-target / --scene-target-dim 两个 token', () => {
+    expect(WORKCELL_OBJECTS_SOURCE).toContain("targetBasic: materials.basic('target',")
+    expect(WORKCELL_OBJECTS_SOURCE).toContain('targetSoft: materials.basic(\'targetDim\',')
+    // 目标构建中唯一的材质创建只使用 target token；圆环 / 刻度走 targetBasic / targetSoft。
     const targetBody = block(WORKCELL_OBJECTS_SOURCE, 'function buildTarget(')
-    expect(targetBody).toContain('head.userData.skipSelectionOverlay = true')
-    expect(targetBody).toContain('shaft.userData.skipSelectionOverlay = true')
-    expect(targetBody).not.toContain('OctahedronGeometry')
+    expect([...targetBody.matchAll(/materials\.basic\('([^']+)'/g)].map((match) => match[1])).toEqual(['target'])
+  })
+
+  it('信标 / 竖杆网格不加选中外壳，避免闪烁被遮罩盖住；T-01 标签在标签层', () => {
+    const targetBody = block(WORKCELL_OBJECTS_SOURCE, 'function buildTarget(')
+    expect(targetBody).toContain('stem.userData.skipSelectionOverlay = true')
+    expect(targetBody).toContain('diamond.userData.skipSelectionOverlay = true')
+    expect(targetBody).not.toContain('ConeGeometry')
+    // 杆底悬空：不再构建压在环心上的落地轴座，setPose 直接使用布局中的 stemBottomY。
+    expect(targetBody).not.toContain('Target stem foot')
+    expect(targetBody).toContain('const stemBottom = layout.stemBottomY')
+    expect(targetBody).not.toContain('foot.position')
     // 圆环中心在目标局部 (0,0)：pulse 只随布局上下移动，水平不动。
     expect(targetBody).toContain('pulse.position.y = layout.ringY')
     expect(targetBody).not.toContain('pulse.position.x')
     expect(targetBody).not.toContain('pulse.position.z')
+    // 菱形信标位于圆环正上方：pulse 不含信标，信标 group 由布局 arrow 定位。
+    expect(targetBody).toContain('beacon.position.set(layout.arrow[0], layout.arrow[1], layout.arrow[2])')
+  })
+})
+
+/* ------------------------------------------------------------------ 规划轨迹 */
+
+describe('规划轨迹：加粗 1 px 与互补描边', () => {
+  it('主线由 1 px 加粗到 2 px；4 px 描边在主线下方，真实屏幕空间线宽由 Line2 提供', () => {
+    expect(TRAJECTORY_LINE_WIDTH_PX).toBe(2)
+    expect(TRAJECTORY_HALO_WIDTH_PX).toBe(4)
+    expect(TRAJECTORY_HALO_WIDTH_PX).toBeGreaterThan(TRAJECTORY_LINE_WIDTH_PX)
+    const body = block(WORKCELL_SCENE_SOURCE, 'setTrajectory(worldPoints: Vec3[]): void {')
+    expect(body).toContain('this.disposeTrajectory()')
+    expect(body).toContain('new LineGeometry()')
+    expect(body).toContain('geometry.setPositions(values)')
+    expect(body).toContain('new LineMaterial({')
+    expect(body).toContain('new Line2(geometry, material)')
+    expect(body).not.toContain('new Line(')
+    expect(body).not.toContain('LineBasicMaterial')
+    // 旧实现用 LineBasicMaterial + linewidth，WebGL 会忽略 >1 的线宽；现已不再走该路径。
+    expect(body).not.toContain('setAttribute(')
+    expect(body).not.toContain('Float32BufferAttribute')
+    expect(body).toContain('transparent: true')
+    expect(body).toContain('opacity: 1')
+    expect(body).toContain('depthWrite: false')
+    expect(body).toContain('depthTest: false')
+    expect(body).toContain('this.palette.trajectoryHalo, TRAJECTORY_HALO_WIDTH_PX, 2')
+    expect(body).toContain('this.palette.trajectory, TRAJECTORY_LINE_WIDTH_PX, 3')
+    // 描边先画（renderOrder 2），主线后画（3）；两者都位于标签层（4）之下。
+    expect(body.indexOf('this.palette.trajectoryHalo')).toBeLessThan(body.indexOf('this.palette.trajectory,'))
+    expect(body).toContain("group.name = 'Planned TCP trajectory'")
+    expect(body).toContain('group.visible = this.trajectoryVisible')
+    expect(body).toContain('this.trajectory = { group, halo, core }')
+  })
+
+  it('轨迹使用两个专用主题 token；切主题只改两层颜色，切显隐覆盖整组并释放两层资源', () => {
+    expect(SCENE_PALETTE_TOKENS.trajectory).toBe('--scene-trajectory')
+    expect(SCENE_PALETTE_TOKENS.trajectoryHalo).toBe('--scene-trajectory-halo')
+    const themeBody = block(WORKCELL_SCENE_SOURCE, 'setTheme(_theme: ThemeName): void {')
+    expect(themeBody).toContain('this.trajectory.halo.material.color.set(this.palette.trajectoryHalo)')
+    expect(themeBody).toContain('this.trajectory.core.material.color.set(this.palette.trajectory)')
+    expect(themeBody).not.toContain('this.trajectory.material')
+    expect(themeBody).not.toContain('this.palette.target)')
+    const visibleBody = block(WORKCELL_SCENE_SOURCE, 'setTrajectoryVisible(visible: boolean): void {')
+    expect(visibleBody).toContain('this.trajectory.group.visible = visible')
+    const disposeBody = block(WORKCELL_SCENE_SOURCE, 'private disposeTrajectory(): void {')
+    expect(disposeBody).toContain('this.scene.remove(trajectory.group)')
+    expect(disposeBody).toContain('[trajectory.halo, trajectory.core]')
+    expect(disposeBody).toContain('line.geometry.dispose()')
+    expect(disposeBody).toContain('line.material.dispose()')
+    expect(disposeBody).toContain('this.trajectory = null')
+    // 重建前与删除场景时均释放两层；setTheme 不重建。
+    const setBody = block(WORKCELL_SCENE_SOURCE, 'setTrajectory(worldPoints: Vec3[]): void {')
+    expect(setBody).toContain('this.disposeTrajectory()')
+    const sceneDispose = block(WORKCELL_SCENE_SOURCE, 'dispose(): void {')
+    expect(sceneDispose).toContain('this.disposeTrajectory()')
+    expect(sceneDispose).toContain('this.materials.dispose()')
+    expect(themeBody).not.toContain('new Line2')
   })
 })
 
@@ -676,7 +960,7 @@ describe('选中遮罩排除与复用', () => {
 /* ------------------------------------------------------------------ 容器与计数 */
 
 describe('传送带末端容器与计数牌', () => {
-  it('容器尺寸 / 位置来自 getConveyorContainerLayout(cell)', () => {
+  it('容器 / 计数牌布局来自 frame + getConveyorContainerLayout；beltFrame 绕 pivot 旋转', () => {
     const layout = getConveyorContainerLayout(WORKCELL)
     expect(layout.center[0]).toBeCloseTo(WORKCELL.conveyor.endX + 0.12, 12)
     expect(layout.center[1]).toBeCloseTo(WORKCELL.tableTopY + 0.15, 12)
@@ -685,14 +969,125 @@ describe('传送带末端容器与计数牌', () => {
     expect(layout.baseY).toBe(WORKCELL.tableTopY)
     expect(layout.topY).toBeCloseTo(WORKCELL.tableTopY + 0.3, 12)
     expect(layout.wall).toBe(0.016)
+    // yaw=0 兼容：四元数单位、inlet = 旧 endX / beltTopY 位置。
+    expect(layout.quaternion).toEqual([0, 0, 0, 1])
+    expect(layout.inlet).toEqual([WORKCELL.conveyor.endX, WORKCELL.conveyor.beltTopY, WORKCELL.conveyor.centerZ])
+    expect(layout.inletX).toBe(WORKCELL.conveyor.endX)
+    expect(layout.inletY).toBe(WORKCELL.conveyor.beltTopY)
 
     const containerBody = block(WORKCELL_OBJECTS_SOURCE, 'function buildConveyorContainer(')
     expect(containerBody).toContain('getConveyorContainerLayout(cell)')
     expect(containerBody).toContain('containerCountPlateLayout(cell)')
-    // 容器由 buildConveyor 加入传送带 group（属于 conveyor 组，随传送带移动）。
+    // 容器 / 计数牌用 frame.toLocal 把世界布局逆变换回带局部坐标，yaw≠0 不会错位。
+    expect(containerBody).toContain('getConveyorFrame(cell)')
+    expect(containerBody).toContain('frame.toLocal(layout.center[0], layout.center[2])')
+    expect(containerBody).toContain('frame.toLocal(plateLayout.center[0], plateLayout.center[2])')
+    expect(containerBody).not.toContain('layout.center[0] - cell.conveyor.startX')
+    expect(containerBody).not.toContain('plateLayout.center[2] - cell.conveyor.centerZ')
+
+    // beltFrame 保留旧局部 x∈[0,length] 几何，position.x=-length/2 映射到 pivot ± R_y(yaw)·(x-length/2)。
     const conveyorBody = block(WORKCELL_OBJECTS_SOURCE, 'function buildConveyor(')
-    expect(conveyorBody).toContain('buildConveyorContainer(group, m, materials, cell)')
+    expect(conveyorBody).toContain('const beltFrame = new Group()')
+    expect(conveyorBody).toContain('beltFrame.position.x = -length / 2')
+    expect(conveyorBody).toContain('group.add(beltFrame)')
+    expect(conveyorBody).toContain('buildConveyorContainer(beltFrame, m, materials, cell)')
+    expect(conveyorBody).not.toContain('group.position.set')
     expect(WORKCELL_OBJECTS_SOURCE).toContain('buildConveyor(conveyor, m, materials, initialCell)')
+    expect(WORKCELL_OBJECTS_SOURCE).not.toContain('conveyor.position.set(cell.conveyor.startX')
+
+    // 传送带整体姿态：conveyor 组原点 = frame.pivot，rotation.y = yawRad；setCell / 初始化都会同步。
+    const poseBody = block(WORKCELL_OBJECTS_SOURCE, 'function updateConveyorPose(): void {')
+    expect(poseBody).toContain('const frame = getConveyorFrame(cell)')
+    expect(poseBody).toContain('conveyor.position.set(frame.pivot[0], frame.pivot[1], frame.pivot[2])')
+    expect(poseBody).toContain('conveyor.rotation.y = frame.yawRad')
+    expect(WORKCELL_OBJECTS_SOURCE).toContain('updateConveyorPose()')
+    const setCellBody = block(WORKCELL_OBJECTS_SOURCE, 'setCell(nextCell: CellDefinition, assets: readonly AssetInstance[]): void {')
+    expect(setCellBody).toContain('updateConveyorPose()')
+    expect(WORKCELL_OBJECTS_SOURCE).toContain('buildConveyor(conveyor, m, materials, initialCell)')
+  })
+
+  it('四角护柱比外壁外凸 2 mm：不与 bin 外壁共面，消除竖角 Z-fighting 闪烁', () => {
+    expect(CONTAINER_CORNER_POST_SIZE).toBe(0.024)
+    expect(CONTAINER_CORNER_POST_PROUD).toBe(0.002)
+    const layout = getConveyorContainerLayout(WORKCELL)
+    const postHalf = CONTAINER_CORNER_POST_SIZE / 2
+    const postInset = postHalf - CONTAINER_CORNER_POST_PROUD
+    for (const sx of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        // 护柱中心放在 (L/2 - postInset, W/2 - postInset) 时，外侧面比 bin 外壁多出 PROUD，两个轴的四个角都如此。
+        const postOuterX = sx * (layout.size[0] / 2 - postInset) + sx * postHalf
+        const postOuterZ = sz * (layout.size[2] / 2 - postInset) + sz * postHalf
+        // 朝外方向为 sx / sz：两侧都外凸同样的 2 mm（符号随所在侧面翻转）。
+        expect(sx * (postOuterX - sx * (layout.size[0] / 2))).toBeCloseTo(CONTAINER_CORNER_POST_PROUD, 12)
+        expect(sz * (postOuterZ - sz * (layout.size[2] / 2))).toBeCloseTo(CONTAINER_CORNER_POST_PROUD, 12)
+      }
+    }
+    const body = block(WORKCELL_OBJECTS_SOURCE, 'function buildConveyorContainer(')
+    expect(body).toContain('const postHalf = CONTAINER_CORNER_POST_SIZE / 2')
+    expect(body).toContain('const postInset = postHalf - CONTAINER_CORNER_POST_PROUD')
+    expect(body).toContain('[centerX + sx * (length / 2 - postInset), baseY + (height + 0.016) / 2, sz * (width / 2 - postInset)]')
+    // 旧的 0.012 内缩让护柱外面正好与 bin 外面共面；回归时不能再回去。
+    expect(body).not.toContain('length / 2 - 0.012')
+    expect(body).not.toContain('width / 2 - 0.012')
+  })
+
+  it.each(CONVEYOR_YAW_DEGREES)('传送带 yaw=%i：容器 / 计数牌 / 进料口绕 pivot 旋转，局部尺寸不变', (yaw) => {
+    const cell = cellWithConveyorYaw(yaw)
+    const frame = getConveyorFrame(cell)
+    const layout = getConveyorContainerLayout(cell)
+    const container = cell.conveyor.container
+    const theta = (yaw * Math.PI) / 180
+    const sin = Math.sin(theta)
+    const cos = Math.cos(theta)
+
+    // 容器中心 = 带末端沿带方向 offsetX 处，随 yaw 绕 pivot 旋转；局部尺寸不变。
+    const expectedCenter = frame.point(
+      frame.length + container.offsetX,
+      cell.tableTopY + container.height / 2,
+      0,
+    )
+    expect(layout.center[0]).toBeCloseTo(expectedCenter[0], 9)
+    expect(layout.center[1]).toBeCloseTo(expectedCenter[1], 9)
+    expect(layout.center[2]).toBeCloseTo(expectedCenter[2], 9)
+    expect(layout.size).toEqual([container.length, container.height, container.width])
+    expect(layout.quaternion).toEqual(frame.quaternion)
+    expect(layout.quaternion[1]).toBeCloseTo(Math.sin(theta / 2), 9)
+    expect(layout.quaternion[3]).toBeCloseTo(Math.cos(theta / 2), 9)
+
+    // 计数牌：容器局部 +Z 外壁外侧（半宽 + 凸出量），世界坐标由 frame.point 换算。
+    const plate = containerCountPlateLayout(cell)
+    const across = container.width / 2 + CONTAINER_COUNT_PLATE.surfaceOffset
+    const expectedPlate = frame.point(
+      frame.length + container.offsetX,
+      cell.tableTopY + container.height * CONTAINER_COUNT_PLATE.heightRatio,
+      across,
+    )
+    expect(plate.center[0]).toBeCloseTo(expectedPlate[0], 9)
+    expect(plate.center[1]).toBeCloseTo(expectedPlate[1], 9)
+    expect(plate.center[2]).toBeCloseTo(expectedPlate[2], 9)
+    expect(plate.quaternion).toEqual(frame.quaternion)
+    expect(plate.face).toBe('+z')
+    expect(plate.outsideFrontFace).toBe(true)
+    expect(plate.withinHeight).toBe(true)
+
+    // 逆变换回带局部系：沿带 = 带长 + offsetX，跨带 = 半宽 + 凸出量；不会随 yaw 漂移。
+    const local = frame.toLocal(plate.center[0], plate.center[2])
+    expect(local.along).toBeCloseTo(frame.length + container.offsetX, 9)
+    expect(local.across).toBeCloseTo(across, 9)
+    // 牌面相对容器中心的偏移方向 = 容器局部 +Z 的世界方向 (sinθ, cosθ)。
+    const dx = plate.center[0] - layout.center[0]
+    const dz = plate.center[2] - layout.center[2]
+    expect(dx).toBeCloseTo(across * sin, 9)
+    expect(dz).toBeCloseTo(across * cos, 9)
+    // yaw=0 旧语义：牌面沿世界 +Z 凸出容器外壁；yaw=90 时沿世界 +X 凸出。
+    if (yaw === 0) {
+      expect(plate.center[2]).toBeGreaterThan(layout.center[2] + layout.size[2] / 2)
+      expect(plate.center[0]).toBeCloseTo(layout.center[0], 12)
+    }
+    if (yaw === 90) {
+      expect(plate.center[0]).toBeGreaterThan(layout.center[0] + layout.size[2] / 2)
+      expect(plate.center[2]).toBeCloseTo(layout.center[2], 9)
+    }
   })
 
   it('计数牌在容器 +Z 外表面：位于外壁之外、高度在容器范围内、不遮住顶沿', () => {
@@ -747,9 +1142,11 @@ describe('传送带末端容器与计数牌', () => {
     expect(containerBody).toContain('plate.userData.skipSelectionOverlay = true')
     expect(containerBody).not.toContain('labelRoot')
 
-    // 传送带 / 料箱只做 group 平移；容器是 conveyor 子节点，天然随传送带移动。
+    // 传送带 / 料箱只做 group 平移与绕 pivot 的 yaw；容器 / 计数牌是 beltFrame 子节点，天然随传送带移动 / 旋转。
     const setCellBody = block(WORKCELL_OBJECTS_SOURCE, 'setCell(nextCell: CellDefinition, assets: readonly AssetInstance[]): void {')
-    expect(setCellBody).toContain('conveyor.position.set(cell.conveyor.startX, 0, cell.conveyor.centerZ)')
+    expect(setCellBody).toContain('updateConveyorPose()')
+    expect(setCellBody).not.toContain('conveyor.position.set(cell.conveyor.startX')
+    expect(setCellBody).not.toContain('conveyor.rotation.y =') // yaw 由 updateConveyorPose 统一同步
     expect(setCellBody).toContain('bin.position.set(cell.bin.position[0], cell.bin.position[1], cell.bin.position[2])')
     expect(setCellBody).not.toContain('buildConveyor')
     expect(setCellBody).not.toContain('buildBin')
@@ -757,7 +1154,7 @@ describe('传送带末端容器与计数牌', () => {
     expect(setCellBody).not.toContain('buildWorkArea')
     expect(setCellBody).toContain('ensureWorkbench()')
     expect(setCellBody).toContain('ensureWorkArea()')
-    // 传送带 / 料箱标签锚点随 group 位置刷新。
+    // 传送带（含 yaw 旋转后的世界坐标）/ 料箱标签锚点刷新。
     expect(setCellBody).toContain('updateStaticLabelAnchors()')
   })
 })
@@ -780,7 +1177,7 @@ describe('场景更新与性能：不重建工作台 / 传送带 / 遮罩', () =
     expect(WORKCELL_OBJECTS_SOURCE).toContain('value.workArea.minZ')
   })
 
-  it('static 几何只构建一次（料箱、传送带），setCell 只平移 group', () => {
+  it('static 几何只构建一次（料箱、传送带），setCell 只更新平移 / 朝向', () => {
     expect(WORKCELL_OBJECTS_SOURCE).toContain('buildBin(bin, m, initialCell)')
     expect(WORKCELL_OBJECTS_SOURCE).toContain('buildConveyor(conveyor, m, materials, initialCell)')
     // 构造函数里没有重复构建。
@@ -869,7 +1266,7 @@ describe('相机：宽度适配（top 看全 4.0 m 深，iso 默认不显小）'
 
 /* ------------------------------------------------------------------ 滚轮旋转 */
 
-describe('滚轮旋转：选中资产 / 目标时拦截缩放，小 delta 累计到阈值发 ±15°', () => {
+describe('滚轮旋转：选中资产 / 传送带 / 目标时拦截缩放，累计到阈值后按对象步进', () => {
   it('滚轮方向规范化：向上滚为正；行 / 页模式换算为像素当量', () => {
     expect(normalizeWheelDelta(-100, 0)).toBe(100)
     expect(normalizeWheelDelta(100, 0)).toBe(-100)
@@ -902,25 +1299,44 @@ describe('滚轮旋转：选中资产 / 目标时拦截缩放，小 delta 累计
     expect(accumulateWheelRotation(30, Number.NaN)).toEqual({ accumulator: 30, steps: 0 })
   })
 
-  it('Shift = roll；目标只允许 yaw；默认 yaw', () => {
+  it('Shift = roll；目标 / 传送带只允许 yaw；默认 yaw', () => {
     expect(rotateAxisForWheel(false, false)).toBe('yaw')
     expect(rotateAxisForWheel(false, true)).toBe('yaw')
     expect(rotateAxisForWheel(true, false)).toBe('roll')
     expect(rotateAxisForWheel(true, true)).toBe('yaw')
+    // 传送带：Shift 不改变轴，始终 yaw。
+    expect(rotateAxisForWheel(false, false, true)).toBe('yaw')
+    expect(rotateAxisForWheel(true, false, true)).toBe('yaw')
+    expect(rotateAxisForWheel(true, true, true)).toBe('yaw')
+  })
+
+  it('滚轮步进：传送带 90°/步，资产 / 目标 15°/步；isRotatableSelection 包含 conveyor', () => {
+    expect(CONVEYOR_WHEEL_ROTATE_STEP_DEG).toBe(90)
+    expect(WHEEL_ROTATE_STEP_DEG).toBe(15)
+    expect(wheelRotateStepDeg('conveyor')).toBe(90)
+    for (const id of ['target', 'P-01', 'O-02', null]) {
+      expect(wheelRotateStepDeg(id), String(id)).toBe(15)
+    }
+    const rotatable = block(WORKCELL_SCENE_SOURCE, 'private isRotatableSelection(): boolean {')
+    expect(rotatable).toContain("if (id === 'target' || id === 'conveyor') return true")
+    expect(rotatable).toContain('this.assets.some((asset) => asset.id === id)')
   })
 
   it('canvas wheel 监听为 capture + passive:false；拖拽 / 捏合时放行；未选中可旋转物时交还 OrbitControls', () => {
     expect(WORKCELL_SCENE_SOURCE).toContain("canvas.addEventListener('wheel', this.handleWheel, { capture: true, passive: false })")
     expect(WORKCELL_SCENE_SOURCE).toContain("this.canvas.removeEventListener('wheel', this.handleWheel, { capture: true })")
     const body = block(WORKCELL_SCENE_SOURCE, 'private handleWheel = (event: WheelEvent): void => {')
-    expect(body).toContain('if (this.activePointerId !== null) return')
+    expect(body).toContain('if (this.activePointerId !== null || this.pendingDrag !== null) return')
     expect(body).toContain('if (!rotating || event.ctrlKey)')
     expect(body).toContain('event.preventDefault()')
     expect(body).toContain('event.stopImmediatePropagation()')
     expect(body).toContain('normalizeWheelDelta(rawDeltaY, event.deltaMode)')
     expect(body).toContain('accumulateWheelRotation(this.wheelAccumulator, delta)')
-    expect(body).toContain('rotateAxisForWheel(event.shiftKey, targetOnly)')
-    expect(body).toContain('this.callbacks.onRotate?.(axis, result.steps * WHEEL_ROTATE_STEP_DEG)')
+    expect(body).toContain("const conveyorOnly = this.selectedId === 'conveyor'")
+    expect(body).toContain('rotateAxisForWheel(event.shiftKey, targetOnly, conveyorOnly)')
+    expect(body).toContain('wheelRotateStepDeg(this.selectedId)')
+    expect(body).toContain('this.callbacks.onRotate?.(axis, result.steps * wheelRotateStepDeg(this.selectedId))')
+    expect(body).not.toContain('result.steps * WHEEL_ROTATE_STEP_DEG')
     expect(body).toContain('WHEEL_ROTATE_IDLE_MS')
     // 滚轮拦截必须在 OrbitControls 构造之前注册（capture 亦保证先于 bubble 监听）。
     const wheelAt = WORKCELL_SCENE_SOURCE.indexOf("addEventListener('wheel'")
@@ -933,6 +1349,107 @@ describe('滚轮旋转：选中资产 / 目标时拦截缩放，小 delta 累计
   it('onRotate 回调契约：callbacks.onRotate?(axis, deltaDeg)，axis 为 yaw/pitch/roll', () => {
     expect(WORKCELL_SCENE_SOURCE).toContain('onRotate?(axis: RotateAxis, deltaDeg: number): void')
     expect(WORKCELL_SCENE_SOURCE).toContain("export type RotateAxis = 'yaw' | 'pitch' | 'roll'")
+  })
+})
+
+/* ------------------------------------------------------------------ 右键菜单 / 拖拽阈值 */
+
+describe('舞台右键菜单回调与左键拖拽阈值', () => {
+  it('onContextMenu 回调签名 { id, x, y }，坐标取 clientX/clientY；contextmenu 始终 preventDefault', () => {
+    expect(WORKCELL_SCENE_SOURCE).toContain('onContextMenu?(payload: { id: string; x: number; y: number }): void')
+    expect(WORKCELL_SCENE_SOURCE).toContain("canvas.addEventListener('contextmenu', this.handleContextMenu)")
+    expect(WORKCELL_SCENE_SOURCE).toContain("this.canvas.removeEventListener('contextmenu', this.handleContextMenu)")
+    const handler = block(WORKCELL_SCENE_SOURCE, 'private handleContextMenu = (event: MouseEvent): void => {')
+    // preventDefault 在拖拽 / 命中判断之前（右键拖动平移也必须阻止浏览器菜单）。
+    expect(handler.indexOf('event.preventDefault()')).toBeGreaterThan(-1)
+    expect(handler.indexOf('event.preventDefault()')).toBeLessThan(handler.indexOf('if (dragged) return'))
+    expect(handler).toContain('this.rightDragExceeded')
+    expect(handler).toContain('CONTEXT_MENU_DRAG_THRESHOLD_PX')
+    expect(handler).toContain('this.pickSelectableId(event)')
+    expect(handler).toContain('resolveContextMenuTarget(hitId, this.selectedId, this.assets)')
+    expect(handler).toContain('if (hitId === targetId && this.selectedId !== targetId) this.callbacks.onSelect?.(targetId)')
+    expect(handler).toContain('this.callbacks.onContextMenu({ id: targetId, x: event.clientX, y: event.clientY })')
+    // 只回传，不创建菜单 UI。
+    expect(handler).not.toContain('createElement')
+    expect(handler).not.toContain('StageContextMenu')
+  })
+
+  it('右键拖拽判定：pointerdown.button=2 记录起点；move / up / contextmenu 均按阈值判定', () => {
+    expect(CONTEXT_MENU_DRAG_THRESHOLD_PX).toBeGreaterThanOrEqual(3)
+    expect(CONTEXT_MENU_DRAG_THRESHOLD_PX).toBeLessThanOrEqual(10)
+    const down = block(WORKCELL_SCENE_SOURCE, 'private handlePointerDown = (event: PointerEvent): void => {')
+    expect(down).toContain('if (event.button === 2)')
+    expect(down).toContain('this.rightPointerOrigin = { x: event.clientX, y: event.clientY, id: event.pointerId }')
+    expect(down).toContain('this.rightDragExceeded = false')
+    const move = block(WORKCELL_SCENE_SOURCE, 'private handlePointerMove = (event: PointerEvent): void => {')
+    expect(move).toContain('const rightOrigin = this.rightPointerOrigin')
+    expect(move).toContain('CONTEXT_MENU_DRAG_THRESHOLD_PX')
+    expect(move).toContain('this.rightDragExceeded = true')
+    const end = block(WORKCELL_SCENE_SOURCE, 'private handlePointerEnd = (event: PointerEvent): void => {')
+    expect(end).toContain('const rightOrigin = this.rightPointerOrigin')
+    expect(end).toContain('CONTEXT_MENU_DRAG_THRESHOLD_PX')
+    expect(end).toContain('this.rightDragExceeded = true')
+    // 右键起点 / 标志保留到 contextmenu 消费（Windows 上可能晚于 pointerup），不能在这里直接清空。
+    const endBeforePending = end.slice(0, end.indexOf('const pending = this.pendingDrag'))
+    expect(endBeforePending).not.toContain('this.rightPointerOrigin = null')
+    expect(endBeforePending).not.toContain('this.rightDragExceeded = false')
+  })
+
+  it('resolveContextMenuTarget：命中资产 / 传送带优先；否则回退当前选中；目标等不可操作对象不弹', () => {
+    const assets = [sampleAsset('P-01'), sampleAsset('O-01', [0.45, 0.88, 0.1])]
+    expect(resolveContextMenuTarget('P-01', null, assets)).toBe('P-01')
+    expect(resolveContextMenuTarget('O-01', 'P-01', assets)).toBe('O-01')
+    expect(resolveContextMenuTarget('conveyor', 'P-01', assets)).toBe('conveyor')
+    expect(resolveContextMenuTarget(null, 'conveyor', assets)).toBe('conveyor')
+    expect(resolveContextMenuTarget(null, 'P-01', assets)).toBe('P-01')
+    // 不可操作对象：目标 / 料箱 / 机械臂 / 夹爪 / 工作台 / 作业区。
+    for (const hit of ['target', 'bin', 'robot', 'gripper', 'workbench', 'workArea', null]) {
+      expect(resolveContextMenuTarget(hit, null, assets), String(hit)).toBeNull()
+      expect(resolveContextMenuTarget(hit, 'P-01', assets), String(hit)).toBe('P-01')
+      expect(resolveContextMenuTarget(hit, 'target', assets), String(hit)).toBeNull()
+    }
+    // 没有任何资产时，只有传送带可操作。
+    expect(resolveContextMenuTarget('conveyor', null, [])).toBe('conveyor')
+    expect(resolveContextMenuTarget('P-01', null, [])).toBeNull()
+  })
+
+  it('左键 3–4 px 阈值：pointerdown 仅选中并进入 pending；移动超过阈值才 onDragStart + onDragMove', () => {
+    expect(DRAG_START_THRESHOLD_PX).toBeGreaterThanOrEqual(3)
+    expect(DRAG_START_THRESHOLD_PX).toBeLessThanOrEqual(4)
+    const down = block(WORKCELL_SCENE_SOURCE, 'private handlePointerDown = (event: PointerEvent): void => {')
+    expect(down).toContain('this.callbacks.onSelect?.(id)')
+    expect(down).toContain('this.pendingDrag = { id, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY }')
+    expect(down).toContain('this.controls.enabled = false')
+    expect(down).toContain('event.stopImmediatePropagation()')
+    // 按下时不直接开始拖拽（只做能力检查，不调用回调）。
+    expect(down).not.toContain('onDragStart?.(')
+    expect(down).not.toContain('this.activePointerId = event.pointerId')
+
+    const move = block(WORKCELL_SCENE_SOURCE, 'private handlePointerMove = (event: PointerEvent): void => {')
+    expect(move).toContain('const pending = this.pendingDrag')
+    expect(move).toContain('DRAG_START_THRESHOLD_PX')
+    expect(move).toContain('this.pendingDrag = null')
+    expect(move).toContain('this.activePointerId = event.pointerId')
+    expect(move).toContain('const ray = this.rayFromEvent(event)')
+    expect(move).toContain('this.callbacks.onDragStart?.(pending.id, ray)')
+    expect(move).toContain('this.callbacks.onDragMove?.(ray)')
+    expect(move.indexOf('DRAG_START_THRESHOLD_PX')).toBeLessThan(move.indexOf('onDragStart?.('))
+    expect(move.indexOf('onDragStart?.(')).toBeLessThan(move.indexOf('onDragMove?.(ray)'))
+
+    const end = block(WORKCELL_SCENE_SOURCE, 'private handlePointerEnd = (event: PointerEvent): void => {')
+    const pendingAt = end.indexOf('if (pending && pending.pointerId === event.pointerId)')
+    const activeAt = end.indexOf('if (this.activePointerId !== event.pointerId) return')
+    expect(pendingAt).toBeGreaterThan(-1)
+    expect(activeAt).toBeGreaterThan(pendingAt)
+    const pendingBranch = end.slice(pendingAt, activeAt)
+    // 未超过阈值：仅结束 pending，恢复控件；不触发 onDragStart / onDragEnd。
+    expect(pendingBranch).toContain('this.pendingDrag = null')
+    expect(pendingBranch).toContain('this.controls.enabled = true')
+    expect(pendingBranch).toContain('return')
+    expect(pendingBranch).not.toContain('onDragStart')
+    expect(pendingBranch).not.toContain('onDragEnd')
+    // 正式拖拽结束仍调用 onDragEnd。
+    expect(end).toContain('this.callbacks.onDragEnd?.()')
   })
 })
 
@@ -959,9 +1476,9 @@ describe('WorkcellScene / WorkcellObjects 新 API 与机械臂切换', () => {
     expect(body).toContain('this.robotRig = rig')
     expect(body).toContain('this.applyRobotVisibility(this.visibility)')
     expect(body).toContain('this.workcellObjects.setObjectVisibility(this.visibility)')
-    expect(body).toContain('this.applyAxesLabelVisibility()')
     expect(body).toContain('shouldShowSelectionOverlay(this.selectedId)')
     expect(body).toContain('this.markShadowDirty()')
+    expect(body).not.toContain('Axes')
     // 唯一 rig：一次创建、一次挂载。
     expect(body.match(/createRobotRig\(/g)?.length).toBe(1)
     expect(body.match(/this\.scene\.add\(rig\.root\)/g)?.length).toBe(1)
@@ -996,7 +1513,6 @@ describe('场景调用契约（现有 SimulationStage 兼容）', () => {
       'setInteractivity(selectedId: string | null, invalid: boolean, movableIds: readonly string[]): void {',
       'setVisibility(visibility: Record<string, boolean>): void {',
       'setTheme(_theme: ThemeName): void {',
-      'setAxesVisible(visible: boolean): void {',
       'setTrajectory(worldPoints: Vec3[]): void {',
       'setTrajectoryVisible(visible: boolean): void {',
       'setView(view: CameraView, immediate = false): void {',
@@ -1004,5 +1520,10 @@ describe('场景调用契约（现有 SimulationStage 兼容）', () => {
     ]) {
       expect(WORKCELL_SCENE_SOURCE, signature).toContain(signature)
     }
+  })
+
+  it('契约更新：setAxesVisible 已删除，新增 onContextMenu 回调（不保留兼容壳）', () => {
+    expect(WORKCELL_SCENE_SOURCE).not.toContain('setAxesVisible')
+    expect(WORKCELL_SCENE_SOURCE).toContain('onContextMenu?(payload: { id: string; x: number; y: number }): void')
   })
 })

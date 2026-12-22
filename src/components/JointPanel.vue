@@ -16,6 +16,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (event: 'input-joint', index: number, degrees: number): void
+  (event: 'drag-joint', index: number, degrees: number): void
   (event: 'reset-home'): void
 }>()
 
@@ -101,25 +102,38 @@ function axisLetter(axis: Vec3): string {
   return ['X', 'Y', 'Z'][values.indexOf(Math.max(...values))] ?? '?'
 }
 
-function readValue(event: Event): number {
-  const target = event.target as HTMLInputElement
-  return Number(target.value)
+function onRangeInput(index: number, event: Event): void {
+  const input = event.target as HTMLInputElement
+  const requested = input.valueAsNumber
+  // Native pointer input moves the thumb before emitting input. Restore the checked
+  // value before the browser paints, even if the next jog is blocked or still pending.
+  input.value = String(props.jointDegrees[index] ?? 0)
+  if (Number.isFinite(requested)) emit('drag-joint', index, requested)
 }
 
-async function onRangeInput(index: number, event: Event): Promise<void> {
-  const value = readValue(event)
-  if (Number.isFinite(value)) emit('input-joint', index, value)
-  // 被碰撞防护拒绝或用限位钳位后，把原生输入控件回写到机械臂的真实角度，避免显示与状态脱节。
-  await nextTick()
-  const input = event.target as HTMLInputElement
-  input.value = display(props.jointDegrees[index] ?? 0)
+function onRangeKey(joint: (typeof joints.value)[number], event: KeyboardEvent): void {
+  const increment = (joint.max - joint.min) / 10
+  const values: Record<string, number> = {
+    ArrowLeft: joint.value - 0.25,
+    ArrowDown: joint.value - 0.25,
+    ArrowRight: joint.value + 0.25,
+    ArrowUp: joint.value + 0.25,
+    PageDown: joint.value - increment,
+    PageUp: joint.value + increment,
+    Home: joint.min,
+    End: joint.max,
+  }
+  const requested = values[event.key]
+  if (!Number.isFinite(requested)) return
+  event.preventDefault()
+  emit('drag-joint', joint.index, requested)
 }
 
 async function onNumberChange(index: number, event: Event): Promise<void> {
-  const value = readValue(event)
+  const input = event.target as HTMLInputElement
+  const value = input.valueAsNumber
   if (Number.isFinite(value)) emit('input-joint', index, value)
   await nextTick()
-  const input = event.target as HTMLInputElement
   input.value = display(props.jointDegrees[index] ?? 0)
 }
 
@@ -188,12 +202,13 @@ function display(value: number): string {
               :value="joint.value"
               :min="joint.min"
               :max="joint.max"
-              step="0.25"
+              step="any"
               :disabled="disabled"
               :aria-label="joint.rangeAria"
               :data-testid="`joint-${joint.id}-range`"
               :style="{ '--pct': `${joint.pct}%` }"
               @input="onRangeInput(joint.index, $event)"
+              @keydown="onRangeKey(joint, $event)"
             />
             <span class="joint-axis" :title="t('joints.axisTitle', { axis: joint.axisLetter })">{{ joint.axisLetter }}</span>
             <span class="joint-value">
@@ -286,9 +301,9 @@ function display(value: number): string {
   letter-spacing: 0.02em;
   cursor: pointer;
   transition:
-    background-color var(--motion-fast) ease,
-    color var(--motion-fast) ease,
-    border-color var(--motion-fast) ease;
+    background-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out);
 }
 
 .small-action:hover {
@@ -384,7 +399,9 @@ function display(value: number): string {
   font-weight: 600;
   text-align: right;
   font-variant-numeric: tabular-nums;
-  transition: border-color 120ms ease, background 120ms ease;
+  transition:
+    border-color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out);
 }
 
 .joint-number:hover:not(:disabled) {
@@ -435,11 +452,7 @@ function display(value: number): string {
   width: 100%;
   height: 3px;
   border-radius: 0;
-  background: linear-gradient(
-    to right,
-    var(--color-accent) 0 var(--pct),
-    var(--color-border-subtle) var(--pct) 100%
-  );
+  background: var(--color-border-subtle);
 }
 
 .range::-webkit-slider-thumb {
@@ -453,13 +466,10 @@ function display(value: number): string {
   background: var(--color-accent);
   box-shadow: 0 0 0 2px var(--color-surface);
   transform: rotate(45deg);
-  transition:
-    transform var(--motion-fast) var(--ease-spring),
-    box-shadow var(--motion-fast) ease;
 }
 
 .range:hover::-webkit-slider-thumb {
-  transform: rotate(45deg) scale(1.16);
+  border-color: var(--color-accent);
 }
 
 .range::-moz-range-track {
@@ -482,7 +492,7 @@ function display(value: number): string {
 }
 
 .range:hover::-moz-range-thumb {
-  transform: rotate(45deg) scale(1.16);
+  border-color: var(--color-accent);
 }
 
 .range:disabled {

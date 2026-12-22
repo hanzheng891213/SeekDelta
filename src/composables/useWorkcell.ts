@@ -1,5 +1,5 @@
 import { Euler } from 'three'
-import { computed, onScopeDispose, reactive, ref, watch } from 'vue'
+import { computed, onScopeDispose, reactive, ref, shallowRef, watch } from 'vue'
 import { syncBrowserChrome } from '../browserChrome'
 import {
   ASSET_CATALOG,
@@ -22,7 +22,31 @@ import {
   type AssetKind,
   type WorkcellState,
 } from '../domain/assets'
-import { WORKCELL, type CellDefinition } from '../domain/cell'
+import {
+  WORKCELL,
+  getConveyorFrame,
+  getConveyorPivotRange,
+  normalizeConveyorYawDeg,
+  type CellDefinition,
+} from '../domain/cell'
+import {
+  DEFAULT_SAMPLE_INTERVAL,
+  appendOperationEntry,
+  appendSolveRun,
+  createExperimentSnapshot,
+  createOperationEntry,
+  createSimulationEvent,
+  createSolveRun,
+  derivePlaybackStepEvents,
+  formatRunId,
+  type ExperimentSnapshot,
+  type OperationDetails,
+  type OperationEntry,
+  type SimulationEventDraft,
+  type SolveFailure,
+  type SolveRun,
+  type SolveTrigger,
+} from '../domain/experimentLog'
 import {
   clamp,
   degToRad,
@@ -42,13 +66,12 @@ import {
   ROBOT_CATALOG,
   clampToLimits,
   getRobotDefinition,
-  isWithinLimits,
-  toolDownQuaternion,
   type RobotDefinition,
 } from '../domain/robot'
 import { useI18n, type MessageKey } from '../i18n/messages'
 import type { ThemeName } from '../rendering/palette'
 import {
+  armSweepStepCount,
   buildBinColliders,
   buildConveyorColliders,
   buildStaticColliders,
@@ -63,20 +86,25 @@ import { isAssetOnBelt, stepAssetOnBelt } from '../simulation/conveyor'
 import { AssetPhysicsWorld, PHYSICS_STEP, type PhysicsPose } from '../simulation/physics'
 import {
   emptySequence,
-  planManualJointPath,
-  planWorkcellMotion,
   resolveTaskOrientations,
   type PlanFailure,
+  type PlanRequest,
+  type PlanResult,
 } from '../simulation/planner'
 import {
+  createManualCollisionQuery,
+  manualSweepBlocker,
+  runMotionJob,
+  type MotionJob,
+  type MotionReply,
+} from '../simulation/motionJobs'
+import {
   forwardKinematics,
-  generateDefaultSeeds,
-  solveIK,
-  type IKResult,
 } from '../simulation/kinematics'
 import {
   findSpawnPose,
   isAssetOffWorkbench,
+  isPointOutsideWorkbench,
   resolveAssetDragPosition,
   resolveTargetDragPosition,
 } from '../simulation/interaction'
@@ -101,9 +129,9 @@ export type PlaybackSpeed = 0.5 | 1 | 2
 export type InteractionSource = 'sequence' | 'manual'
 export type RunStateKey = 'ready' | 'running' | 'paused' | 'complete' | 'manual'
 export type FeedbackTone = 'idle' | 'success' | 'warning' | 'danger'
-export type PlanStateKey = 'ready' | 'planning' | 'settling' | 'error'
+export type PlanStateKey = 'ready' | 'planning' | 'settling' | 'stale' | 'error'
 
-export interface IKFeedback {
+export interface SolveFeedback {
   tone: FeedbackTone
   title: string
   detail: string
@@ -119,7 +147,6 @@ export interface SafetyNotice {
 }
 
 const FIXED_OBJECT_IDS = ['robot', 'gripper', 'workbench', 'bin', 'conveyor', 'target', 'workArea'] as const
-const MIN_TARGET_Y = WORKCELL.tableTopY - WORKCELL.robotBase[1] - 0.005
 const WORKBENCH_KEY = 'axis6.theme'
 const WORKPIECE_MESSAGE_KEYS: Record<WorkpieceState, MessageKey> = {
   bin: 'motion.workpiece.bin',
@@ -150,8 +177,19 @@ interface DragSession {
   ridingIds?: string[]
   moved?: boolean
   lastValidOffsets?: [number, number]
+  /** 资产被拖出台面后进入“松开删除”态；移回台面会清除。 */
+  deleteArmed?: boolean
   valid: boolean
   freeLift?: boolean
+}
+
+/** 最近一次点击“求解轨迹”时的完整位置快照；刷新只回到这里，而不是硬编码初始场景。 */
+interface SolveSnapshot {
+  state: WorkcellState
+  target: TargetFields
+  joints: number[]
+  robotId: string
+  visibility: Record<string, boolean>
 }
 
 export type { RotateAxis }
@@ -178,6 +216,21 @@ function snapshotAssets(assets: readonly AssetInstance[]): AssetInstance[] {
   }))
 }
 
+function snapshotWorkcellState(source: WorkcellState): WorkcellState {
+  return {
+    workbenchWidth: source.workbenchWidth,
+    conveyorOffset: [...source.conveyorOffset] as [number, number],
+    conveyorYawDeg: source.conveyorYawDeg,
+    binOffset: [...source.binOffset] as [number, number],
+    conveyorLocked: source.conveyorLocked,
+    binLocked: source.binLocked,
+    containerCount: source.containerCount,
+    workpieces: snapshotAssets(source.workpieces),
+    obstacles: snapshotAssets(source.obstacles),
+    activeWorkpieceId: source.activeWorkpieceId,
+  }
+}
+
 function activeAsset(state: WorkcellState): AssetInstance | null {
   return state.workpieces.find((item) => item.id === state.activeWorkpieceId) ?? null
 }
@@ -186,17 +239,51 @@ function wrapDegrees(value: number): number {
   return ((((value + 180) % 360) + 360) % 360) - 180
 }
 
-function uniqueSeedList(seeds: readonly (readonly number[])[], limit = 90): number[][] {
-  const result: number[][] = []
-  const seen = new Set<string>()
-  for (const seed of seeds) {
-    if (result.length >= limit) break
-    const key = seed.map((value) => value.toFixed(4)).join(',')
-    if (seen.has(key)) continue
-    seen.add(key)
-    result.push([...seed])
+function createMotionJobRunner() {
+  let worker: Worker | null = null
+  let busy = false
+  function dispose(): void {
+    worker?.terminate()
+    worker = null
+    busy = false
   }
-  return result
+  function cancel(): void {
+    if (busy) dispose()
+  }
+  function run(job: MotionJob, complete: (reply: MotionReply | null) => void): void {
+    cancel()
+    if (typeof Worker === 'undefined') {
+      complete(runMotionJob(job))
+      return
+    }
+    try {
+      const activeWorker = worker ??= new Worker(
+        new URL('../simulation/motion.worker.ts', import.meta.url),
+        { type: 'module' },
+      )
+      busy = true
+      const finish = (reply: MotionReply | null) => {
+        if (activeWorker !== worker || !busy) return
+        busy = false
+        activeWorker.onmessage = null
+        activeWorker.onmessageerror = null
+        activeWorker.onerror = null
+        if (!reply) dispose()
+        complete(reply)
+      }
+      activeWorker.onmessage = (event: MessageEvent<MotionReply>) => finish(event.data)
+      activeWorker.onmessageerror = () => finish(null)
+      activeWorker.onerror = (event) => {
+        event.preventDefault()
+        finish(null)
+      }
+      activeWorker.postMessage(job)
+    } catch {
+      dispose()
+      complete(null)
+    }
+  }
+  return { run, cancel, dispose }
 }
 
 export function useWorkcell() {
@@ -216,14 +303,14 @@ export function useWorkcell() {
   const isDragging = ref(false)
   const tweenActive = ref(false)
   const jointMotionActive = ref(false)
+  const manualChecking = ref(false)
   const time = ref(0)
   const speed = ref<PlaybackSpeed>(1)
   const target = reactive<TargetFields>(defaultTargetFields(WORKCELL))
   const targetFields = computed(() => getTargetFields(cell.value, robot.value))
-  const ikResult = ref<IKResult | null>(null)
-  const ikCollisionBlocked = ref<string | null>(null)
   const selectedId = ref<string | null>(null)
   const selectionInvalid = ref(false)
+  const dragDeleteArmed = ref(false)
   const rotationMode = ref<string | null>(null)
   const planDirty = ref(false)
   /** 播放完成后若传送带开始搬运活动工件，才把状态位姿提交到目标；此前保持状态在取件处，便于复位/回放。 */
@@ -242,30 +329,45 @@ export function useWorkcell() {
     ...Object.fromEntries(allAssets(state).map((asset) => [asset.id, true])),
   })
 
-  const initialJoints = robotHomeJoints()
-  const initialTargetPose = getTargetWorldPose([target.x, target.y, target.z], target.yawDeg, cell.value)
-  const initialPlan = planWorkcellMotion({
-    robot: robot.value,
-    cell: cell.value,
-    workpieces: snapshotAssets(state.workpieces),
-    obstacles: snapshotAssets(state.obstacles),
-    activeWorkpieceId: state.activeWorkpieceId ?? '',
-    target: initialTargetPose,
-    startJoints: initialJoints,
-    homeJoints: initialJoints,
-  })
-  const sequence = ref<CompiledSequence>(initialPlan.ok ? initialPlan.sequence : emptySequence(initialJoints))
-  const planState = ref<PlanStateKey>(initialPlan.ok ? 'ready' : 'error')
-  const planError = ref<PlanFailure | null>(initialPlan.ok ? null : initialPlan.error)
-  const planRevision = ref(initialPlan.ok ? 1 : 0)
-  const manualJoints = ref<number[]>([...initialJoints])
+  /** 本次会话内存日志（新记录在前）；不写数据库 / localStorage。 */
+  const operationLogs = shallowRef<OperationEntry[]>([])
+  const solveRuns = shallowRef<SolveRun[]>([])
 
+  const initialJoints = robotHomeJoints()
+  // 与显式求解共用 buildPlanRequest，保证初始快照同样在目标偏航同步之后采集。
+  const initialRequest = buildPlanRequest(initialJoints)
+  const initialSnapshot = snapshotFromRequest(initialRequest)
+  const sequence = shallowRef<CompiledSequence>(emptySequence(initialJoints))
+  const planState = ref<PlanStateKey>('planning')
+  const planError = ref<PlanFailure | null>(null)
+  const planRevision = ref(0)
+  const manualJoints = ref<number[]>([...initialJoints])
+  let lastSolveSnapshot: SolveSnapshot = {
+    state: snapshotWorkcellState(state),
+    target: { ...target },
+    joints: cloneJoints(initialJoints),
+    robotId: robotId.value,
+    visibility: { ...visibility },
+  }
+
+  let runSequence = 0
+  let activePlaybackRunId: string | null = null
   let dragSession: DragSession | null = null
 
   let playbackRaf = 0
   let tweenRaf = 0
-  let planTimer: ReturnType<typeof setTimeout> | null = null
-  let planToken = 0
+  const planJobs = createMotionJobRunner()
+  const manualJobs = createMotionJobRunner()
+  let jogRaf = 0
+  let jogTarget: { index: number; radians: number } | null = null
+  let checkedJogPose: { query: ReturnType<typeof createManualCollisionQuery>; pose: readonly number[] } | null = null
+  let dragBoundary: {
+    query: ReturnType<typeof createManualCollisionQuery>
+    pose: readonly number[]
+    index: number
+    direction: number
+    hitAngle: number
+  } | null = null
   let physicsRaf = 0
   let physicsToken = 0
   let physicsWorld: AssetPhysicsWorld | null = null
@@ -277,6 +379,119 @@ export function useWorkcell() {
 
   function robotHomeJoints(def: RobotDefinition = robot.value): number[] {
     return clampToLimits(def, def.homeJointsDeg.map(degToRad))
+  }
+
+  function recordOperation(
+    kind: OperationEntry['kind'],
+    objectId?: string,
+    details: OperationDetails = {},
+  ): void {
+    const entry = createOperationEntry({ kind, objectId, details })
+    operationLogs.value = appendOperationEntry(operationLogs.value, entry)
+  }
+
+  /** 快照在 buildPlanRequest 之后采集；此时物理沉降完成，状态即当前实际场景。 */
+  function snapshotFromRequest(request: PlanRequest): ExperimentSnapshot {
+    return createExperimentSnapshot({
+      robot: { id: request.robot.id, name: request.robot.name, modelVersion: request.robot.model },
+      initialJoints: request.startJoints,
+      workpieces: request.workpieces,
+      obstacles: request.obstacles,
+      target: {
+        position: request.target.position,
+        quaternion: request.target.quaternion,
+        baseFields: { x: target.x, y: target.y, z: target.z, yawDeg: target.yawDeg },
+      },
+      task: { activeWorkpieceId: request.activeWorkpieceId ? request.activeWorkpieceId : null },
+      layout: {
+        workbenchWidth: request.cell.workbench.topSize[2],
+        conveyorOffset: [state.conveyorOffset[0], state.conveyorOffset[1]],
+        conveyorYawDeg: state.conveyorYawDeg,
+        binOffset: [state.binOffset[0], state.binOffset[1]],
+      },
+      visibility: { ...visibility },
+      sampleInterval: request.sampleInterval ?? DEFAULT_SAMPLE_INTERVAL,
+    })
+  }
+
+  function planPerformance(
+    result: PlanResult,
+    computeMs: number,
+  ): SolveRun['performance'] {
+    const measured = Number.isFinite(computeMs) && computeMs > 0 ? Math.round(computeMs * 1000) / 1000 : 0
+    if (result.ok) {
+      const diagnostics = result.sequence.diagnostics
+      return {
+        computeMs: measured,
+        stepCount: result.sequence.steps.length,
+        sampleCount: result.sequence.samples.length,
+        validationSamples: diagnostics.validationSamples ?? 0,
+        validationSubsteps: diagnostics.validationSubsteps ?? 0,
+        searchIterations: null,
+      }
+    }
+    return {
+      computeMs: measured,
+      stepCount: 0,
+      sampleCount: 0,
+      validationSamples: 0,
+      validationSubsteps: 0,
+      searchIterations: null,
+    }
+  }
+
+  function toSolveFailure(error: PlanFailure): SolveFailure {
+    const failure: SolveFailure = { code: error.code, detail: error.detail }
+    if (error.stage !== undefined) failure.stage = error.stage
+    if (error.objectId !== undefined) failure.objectId = error.objectId
+    return failure
+  }
+
+  function recordSolveRun(input: {
+    trigger: SolveTrigger
+    result: PlanResult
+    snapshot: ExperimentSnapshot
+    computeMs: number
+  }): SolveRun {
+    runSequence += 1
+    const run = createSolveRun({
+      runId: formatRunId(runSequence),
+      trigger: input.trigger,
+      status: input.result.ok ? 'success' : 'failure',
+      failure: input.result.ok ? null : toSolveFailure(input.result.error),
+      snapshot: input.snapshot,
+      performance: planPerformance(input.result, input.computeMs),
+      sequence: input.result.ok ? input.result.sequence : null,
+    })
+    solveRuns.value = appendSolveRun(solveRuns.value, run)
+    if (input.result.ok) activePlaybackRunId = run.id
+    return run
+  }
+
+  function appendSimulationEvent(runId: string, draft: SimulationEventDraft): void {
+    const event = createSimulationEvent(draft)
+    solveRuns.value = solveRuns.value.map((run) =>
+      run.id === runId ? { ...run, simulationEvents: [...run.simulationEvents, event] } : run,
+    )
+  }
+
+  /** 只由实际播放的 tick 调用；seek / 回滚不会走到这里。 */
+  function emitPlaybackStepEvents(fromTime: number, toTime: number): void {
+    const runId = activePlaybackRunId
+    if (!runId) return
+    for (const draft of derivePlaybackStepEvents(sequence.value, fromTime, toTime)) {
+      appendSimulationEvent(runId, draft)
+    }
+  }
+
+  function captureSolveSnapshot(startJoints: readonly number[]): void {
+    lastSolveSnapshot = {
+      state: snapshotWorkcellState(state),
+      target: { ...target },
+      joints: cloneJoints(startJoints),
+      robotId: robotId.value,
+      visibility: { ...visibility },
+    }
   }
 
   watch(
@@ -304,6 +519,13 @@ export function useWorkcell() {
     if (source.value === 'manual' || !sequenceFrame.value) return [...manualJoints.value]
     return [...sequenceFrame.value.joints]
   })
+  const manualCollisionScene = computed(() => ({
+    robot: robot.value,
+    cell: cell.value,
+    assets: snapshotAssets(allAssets(state)),
+    activeWorkpieceId: state.activeWorkpieceId,
+  }))
+  const manualCollisionQuery = computed(() => createManualCollisionQuery(manualCollisionScene.value))
 
   const currentTcp = computed<Pose>(() => forwardKinematics(robot.value, currentJoints.value).tcp)
   const currentAperture = computed(() => {
@@ -348,26 +570,6 @@ export function useWorkcell() {
   const targetWorldPose = computed(() => getTargetWorldPose([target.x, target.y, target.z], target.yawDeg, cell.value))
   const targetWorldPosition = computed<Vec3>(() => targetWorldPose.value.position)
   const targetQuaternion = computed<Quat>(() => targetWorldPose.value.quaternion)
-  const targetPoseBase = computed<Pose>(() => {
-    // 3R 工具偏航只等于放置方位角；手动 IK 目标必须用 placeToolYaw，而不是物体的最终偏航。
-    let toolYaw = target.yawDeg
-    if (robot.value.orientationMode === 'yaw-coupled' && activeWorkpiece.value) {
-      const world = getTargetWorldPose([target.x, target.y, target.z], target.yawDeg, cell.value).position
-      toolYaw = radToDeg(
-        resolveTaskOrientations(
-          robot.value,
-          cell.value,
-          activeWorkpiece.value,
-          world,
-          degToRad(target.yawDeg),
-        ).placeToolYaw,
-      )
-    }
-    return {
-      position: [target.x, target.y, target.z],
-      quaternion: toolDownQuaternion(degToRad(toolYaw)),
-    }
-  })
   const targetSupportHalfHeight = computed(() => {
     const active = activeWorkpiece.value
     return assetDefinition(active?.kind ?? 'cube').dims[1] / 2
@@ -470,67 +672,46 @@ export function useWorkcell() {
     () => !isPlaying.value && !isSettling.value && !tweenActive.value && !jointMotionActive.value,
   )
 
-  const ikFeedback = computed<IKFeedback>(() => {
-    if (ikCollisionBlocked.value) {
+  /** 右侧求解入口与舞台入口共用同一份轨迹求解反馈。 */
+  const solveFeedback = computed<SolveFeedback>(() => {
+    if (planState.value === 'planning') {
+      return { tone: 'idle', title: t('feedback.planningTitle'), detail: t('feedback.planningDetail') }
+    }
+    if (planState.value === 'settling') {
+      return { tone: 'idle', title: t('feedback.settlingTitle'), detail: t('feedback.settlingDetail') }
+    }
+    if (planState.value === 'error' && planError.value) {
       return {
         tone: 'danger',
-        title: t('feedback.collisionTitle'),
-        detail: t('feedback.collisionDetail', { targets: ikCollisionBlocked.value }),
+        title: t('feedback.planFailedTitle'),
+        detail: t('feedback.planFailedDetail', {
+          reason: t(`plan.codes.${planError.value.code}` as MessageKey),
+          detail: planError.value.detail,
+        }),
       }
     }
-    const result = ikResult.value
-    if (!result) {
-      return { tone: 'idle', title: t('feedback.idleTitle'), detail: t('feedback.idleDetail') }
+    if (planState.value === 'stale') {
+      return { tone: 'idle', title: t('feedback.staleTitle'), detail: t('feedback.staleDetail') }
     }
-    if (result.status === 'solved') {
+    if (planState.value === 'ready' && planValidated.value) {
       return {
         tone: 'success',
         title: t('feedback.successTitle'),
         detail: t('feedback.successDetail', {
-          iterations: result.iterations,
-          seed: result.usedSeedIndex + 1,
-          position: (result.positionError * 1000).toFixed(3),
-          orientation: radToDeg(result.orientationError).toFixed(3),
+          steps: sequence.value.steps.length,
+          duration: sequence.value.duration.toFixed(2),
+          samples: sequence.value.samples.length,
         }),
       }
     }
-    if (result.status === 'unreachable') {
-      if (result.reason === 'beyond-reach') {
-        return {
-          tone: 'danger',
-          title: t('feedback.reachTitle'),
-          detail: t('feedback.reachDetail', { reach: robot.value.reachRadius.toFixed(3) }),
-        }
-      }
-      if (result.reason === 'below-mount-plane') {
-        return { tone: 'danger', title: t('feedback.heightTitle'), detail: t('feedback.heightDetail') }
-      }
-      return { tone: 'danger', title: t('feedback.invalidTitle'), detail: t('feedback.invalidDetail') }
-    }
-    const residual = {
-      seeds: result.seedsTried,
-      position: (result.positionError * 1000).toFixed(1),
-      orientation: radToDeg(result.orientationError).toFixed(2),
-    }
-    if (result.reason === 'joint-limit') {
+    if (planState.value === 'ready') {
       return {
-        tone: 'warning',
-        title: t('feedback.jointLimitTitle'),
-        detail: t('feedback.jointLimitDetail', residual),
+        tone: 'danger',
+        title: t('feedback.planFailedTitle'),
+        detail: t('app.planValidationFailed'),
       }
     }
-    if (result.reason === 'iteration-limit') {
-      return {
-        tone: 'warning',
-        title: t('feedback.iterationLimitTitle'),
-        detail: t('feedback.iterationLimitDetail', residual),
-      }
-    }
-    return {
-      tone: 'warning',
-      title: t('feedback.stagnatedTitle'),
-      detail: t('feedback.stagnatedDetail', residual),
-    }
+    return { tone: 'idle', title: t('feedback.idleTitle'), detail: t('feedback.idleDetail') }
   })
 
   function setSafetyNormal(): void {
@@ -567,10 +748,22 @@ export function useWorkcell() {
     tweenActive.value = false
   }
 
-  function cancelPlanTimer(): void {
-    if (planTimer !== null) clearTimeout(planTimer)
-    planTimer = null
-    planToken += 1
+  function cancelPlanning(): void {
+    planJobs.cancel()
+  }
+
+  function cancelJointDrag(): void {
+    if (jogRaf) cancelAnimationFrame(jogRaf)
+    jogRaf = 0
+    jogTarget = null
+    checkedJogPose = null
+    dragBoundary = null
+  }
+
+  function cancelManualMotion(): void {
+    cancelJointDrag()
+    manualJobs.cancel()
+    manualChecking.value = false
   }
 
   function cancelRotationTimer(): void {
@@ -596,9 +789,23 @@ export function useWorkcell() {
     isSettling.value = false
   }
 
-  function pause(): void {
+  function pausePlayback(): void {
     isPlaying.value = false
     stopPlaybackLoop()
+  }
+
+  /** 用户显式暂停：只有真实处于播放状态时才记录操作和 task.pause 仿真事件。 */
+  function pause(): void {
+    if (!isPlaying.value) {
+      pausePlayback()
+      return
+    }
+    const at = time.value
+    pausePlayback()
+    recordOperation('task.pause', undefined, { time: at })
+    if (activePlaybackRunId) {
+      appendSimulationEvent(activePlaybackRunId, { time: at, kind: 'task.pause' })
+    }
   }
 
   function runPlaybackLoop(): void {
@@ -610,14 +817,20 @@ export function useWorkcell() {
       const dt = Math.min(0.35, Math.max(0, (now - last) / 1000))
       last = now
       const length = sequence.value.duration
-      const next = time.value + dt * speed.value
+      const previous = time.value
+      const next = previous + dt * speed.value
       if (next >= length) {
         time.value = length
+        emitPlaybackStepEvents(previous, length)
         isPlaying.value = false
         playbackRaf = 0
+        if (activePlaybackRunId) {
+          appendSimulationEvent(activePlaybackRunId, { time: length, kind: 'task.end' })
+        }
         return
       }
       time.value = next
+      emitPlaybackStepEvents(previous, next)
       playbackRaf = requestAnimationFrame(tick)
     }
     playbackRaf = requestAnimationFrame(tick)
@@ -648,7 +861,7 @@ export function useWorkcell() {
     }
   }
 
-  function buildPlanRequest(startJoints: readonly number[]): Parameters<typeof planWorkcellMotion>[0] {
+  function buildPlanRequest(startJoints: readonly number[]): PlanRequest {
     syncThreeRTargetYaw()
     const pose = getTargetWorldPose([target.x, target.y, target.z], target.yawDeg, cell.value)
     return {
@@ -663,23 +876,38 @@ export function useWorkcell() {
     }
   }
 
-  function scheduleReplan(startJoints: readonly number[] = manualJoints.value, delay = 24): void {
-    cancelPlanTimer()
+  /**
+   * 显式求解入口：只允许用户点击“求解轨迹”或测试直接调用触发。
+   * 场景拖动 / 沉降 / 旋转 / 目标移动时不再调用本函数。
+   */
+  function scheduleReplan(startJoints: readonly number[], trigger: SolveTrigger): void {
+    cancelManualMotion()
+    cancelPlanning()
     cancelRotationTimer()
-    // 下一次轨迹求解：容器计数清零。
-    state.containerCount = 0
+    // 求解只更新轨迹；容器计数累计保存，直到用户点击底部刷新按钮。
     planDirty.value = false
     activePlacementCommitted.value = false
-    const token = planToken
     const request = buildPlanRequest(startJoints)
+    // 在 3R 目标偏航自动对齐之后记录用户本次点击求解时的位置快照，刷新将恢复到这里。
+    captureSolveSnapshot(startJoints)
+    manualJoints.value = cloneJoints(startJoints)
+    sequence.value = emptySequence(startJoints)
+    startPlanning(request, trigger, snapshotFromRequest(request))
+  }
+
+  function startPlanning(request: PlanRequest, trigger: SolveTrigger, snapshot: ExperimentSnapshot): void {
+    const { robot: model, ...input } = request
+    const startJoints = request.startJoints
     planState.value = 'planning'
     planError.value = null
     time.value = 0
-    planTimer = setTimeout(() => {
-      planTimer = null
-      if (token !== planToken) return
-      const result = planWorkcellMotion(request)
-      if (token !== planToken) return
+    planJobs.run({ kind: 'plan', robotId: model.id, request: input }, (reply) => {
+      const result: PlanResult = reply?.kind === 'plan' ? reply.result : {
+        ok: false,
+        error: { code: 'worker-failed', detail: t('plan.codes.worker-failed') },
+      }
+      const computeMs = reply?.kind === 'plan' ? reply.computeMs : 0
+      recordSolveRun({ trigger, result, snapshot, computeMs })
       planRevision.value += 1
       if (result.ok) {
         sequence.value = result.sequence
@@ -687,11 +915,10 @@ export function useWorkcell() {
         planState.value = 'ready'
         planDirty.value = false
         setSafetyNormal()
-        if (source.value !== 'manual') {
-          source.value = 'sequence'
-          time.value = 0
-          manualJoints.value = cloneJoints(result.sequence.steps[0]?.startJoint ?? startJoints)
-        }
+        // 显式求解成功后回到轨迹模式，使播放/时间轴可直接使用新解。
+        source.value = 'sequence'
+        time.value = 0
+        manualJoints.value = cloneJoints(result.sequence.steps[0]?.startJoint ?? startJoints)
       } else {
         sequence.value = emptySequence(startJoints)
         planError.value = result.error
@@ -703,27 +930,33 @@ export function useWorkcell() {
           manualJoints.value = cloneJoints(startJoints)
         }
       }
-    }, delay)
+    })
   }
 
-  /** 场景修改的统一入口：冻结当前机械臂位姿、停止回放与沉降，并清空旧的动态轨迹。 */
+  /** 只标记“旧轨迹已过期”，不启动求解；保留容器计数，等待用户手动求解。 */
+  function markPlanStale(startJoints: readonly number[] = manualJoints.value): void {
+    cancelPlanning()
+    cancelRotationTimer()
+    planError.value = null
+    planDirty.value = true
+    planState.value = 'stale'
+    sequence.value = emptySequence(cloneJoints(startJoints))
+    time.value = 0
+    activePlacementCommitted.value = false
+  }
+
+  /** 场景修改的统一入口：冻结当前机械臂位姿、停止回放与沉降，并清空旧的动态轨迹（进入待求解）。 */
   function beginSceneMutation(): number[] {
     const start = cloneJoints(currentJoints.value)
-    pause()
+    pausePlayback()
     cancelTween()
-    cancelPlanTimer()
+    cancelManualMotion()
+    cancelPlanning()
     cancelRotationTimer()
     stopPhysicsAnimation()
     manualJoints.value = cloneJoints(start)
     source.value = 'sequence'
-    time.value = 0
-    sequence.value = emptySequence(start)
-    planError.value = null
-    planState.value = 'planning'
-    planDirty.value = false
-    activePlacementCommitted.value = false
-    ikResult.value = null
-    ikCollisionBlocked.value = null
+    markPlanStale(start)
     return start
   }
 
@@ -767,9 +1000,9 @@ export function useWorkcell() {
   }
 
   function startSettle(startJoints: readonly number[]): void {
-    cancelPlanTimer()
+    cancelPlanning()
     cancelRotationTimer()
-    pause()
+    pausePlayback()
     cancelTween()
     stopPhysicsAnimation()
     const start = cloneJoints(startJoints)
@@ -800,7 +1033,8 @@ export function useWorkcell() {
         physicsWorld = null
         physicsRaf = 0
         isSettling.value = false
-        scheduleReplan(start, 20)
+        // 沉降只负责把物体放稳；轨迹必须由用户点击“求解轨迹”显式生成。
+        markPlanStale(start)
         return
       }
       physicsRaf = requestAnimationFrame(tick)
@@ -809,47 +1043,28 @@ export function useWorkcell() {
   }
 
   function play(): void {
-    if (isSettling.value) return
-    cancelTween()
-    pause()
-    cancelPlanTimer()
-    cancelRotationTimer()
-    const atEnd = sequence.value.samples.length > 0 && time.value >= sequence.value.duration - 1e-6
-    const needsReplan =
-      source.value === 'manual' ||
-      sequence.value.samples.length === 0 ||
-      planState.value === 'error' ||
-      planState.value === 'planning' ||
+    // 只能播放已经显式求解且仍然有效的轨迹；拖动、沉降、旋转后不会隐式规划。
+    if (
+      isSettling.value ||
+      planState.value !== 'ready' ||
       planDirty.value ||
-      atEnd
-    if (needsReplan) {
-      const start = cloneJoints(source.value === 'manual' ? manualJoints.value : currentJoints.value)
-      // 下一次轨迹求解：容器计数清零。
-      state.containerCount = 0
-      const result = planWorkcellMotion(buildPlanRequest(start))
-      planRevision.value += 1
-      if (!result.ok) {
-        sequence.value = emptySequence(start)
-        planError.value = result.error
-        planState.value = 'error'
-        planDirty.value = false
-        source.value = 'sequence'
-        manualJoints.value = cloneJoints(start)
-        time.value = 0
-        return
-      }
-      sequence.value = result.sequence
-      planError.value = null
-      planState.value = 'ready'
-      planDirty.value = false
-      activePlacementCommitted.value = false
-      manualJoints.value = cloneJoints(start)
-      source.value = 'sequence'
-      time.value = 0
+      sequence.value.samples.length === 0 ||
+      source.value === 'manual'
+    ) {
+      return
     }
+    cancelManualMotion()
+    cancelTween()
+    pausePlayback()
+    cancelPlanning()
+    cancelRotationTimer()
     if (time.value >= sequence.value.duration - 1e-6) time.value = 0
     if (isPlaying.value) return
     isPlaying.value = true
+    recordOperation('task.play', undefined, { time: time.value, speed: speed.value })
+    if (activePlaybackRunId) {
+      appendSimulationEvent(activePlaybackRunId, { time: time.value, kind: 'task.start' })
+    }
     runPlaybackLoop()
   }
 
@@ -858,42 +1073,72 @@ export function useWorkcell() {
     else play()
   }
 
+  /**
+   * 底部刷新按钮：回到用户上次点击“求解轨迹”时的位置快照（工件、障碍物、目标、布局、机械臂
+   * 机型与关节角、显隐），同时清零容器计数，并为该状态重新生成轨迹。不是回到硬编码默认场景。
+   * 主题、语言与播放速率属于界面偏好，保持不变。
+   */
   function resetSequence(): void {
-    if (isSettling.value) return
-    pause()
+    const previousContainerCount = state.containerCount
+    pausePlayback()
     cancelTween()
     cancelRotationTimer()
-    if (
-      planDirty.value ||
-      sequence.value.samples.length === 0 ||
-      planState.value === 'error' ||
-      planState.value === 'planning'
-    ) {
-      const start = cloneJoints(manualJoints.value)
-      scheduleReplan(start, 20)
-      return
-    }
-    cancelPlanTimer()
+    cancelManualMotion()
+    cancelPlanning()
+    stopPhysicsAnimation()
+    dragSession = null
+    isDragging.value = false
+    dragDeleteArmed.value = false
+    selectionInvalid.value = false
+    rotationMode.value = null
+    selectedId.value = null
+
+    const snapshot = lastSolveSnapshot
+    Object.assign(state, snapshotWorkcellState(snapshot.state))
+    state.containerCount = 0
+    Object.assign(target, snapshot.target)
+    robotId.value = snapshot.robotId
+    for (const key of Object.keys(visibility)) delete visibility[key]
+    Object.assign(visibility, snapshot.visibility)
+
+    const start = cloneJoints(snapshot.joints)
+    manualJoints.value = cloneJoints(start)
     source.value = 'sequence'
     time.value = 0
-    ikResult.value = null
-    ikCollisionBlocked.value = null
-    planState.value = 'ready'
+    activePlacementCommitted.value = false
+    setSafetyNormal()
+    recordOperation('task.reset', undefined, { trigger: 'reset', previousContainerCount })
+    // 刷新恢复上次求解的起点后重放该求解，使播放/时间轴立即可用；不会把未被求解的场景改动保留下来。
+    scheduleReplan(start, 'reset')
   }
 
   function seek(nextTime: number): void {
-    if (!Number.isFinite(nextTime) || isSettling.value || sequence.value.samples.length === 0) return
-    if (planDirty.value) {
-      scheduleReplan(cloneJoints(manualJoints.value), 20)
+    if (
+      !Number.isFinite(nextTime) ||
+      isSettling.value ||
+      planState.value !== 'ready' ||
+      planDirty.value ||
+      sequence.value.samples.length === 0
+    ) {
       return
     }
-    pause()
+    cancelManualMotion()
+    pausePlayback()
     cancelTween()
     cancelRotationTimer()
     source.value = 'sequence'
     time.value = clamp(nextTime, 0, sequence.value.duration)
-    ikResult.value = null
-    ikCollisionBlocked.value = null
+  }
+
+  /** 用户点击“求解轨迹”时调用：唯一会启动动态规划的用户入口。 */
+  function solvePlan(): void {
+    if (isSettling.value || planState.value === 'planning') return
+    if (isPlaying.value) pausePlayback()
+    cancelTween()
+    cancelRotationTimer()
+    const start = cloneJoints(source.value === 'manual' ? manualJoints.value : currentJoints.value)
+    recordOperation('task.solve', robot.value.id, { trigger: 'manual' })
+    scheduleReplan(start, 'manual')
   }
 
   function setSpeed(nextSpeed: PlaybackSpeed): void {
@@ -901,7 +1146,8 @@ export function useWorkcell() {
   }
 
   function enterManual(): void {
-    if (isPlaying.value) pause()
+    if (isPlaying.value) pausePlayback()
+    cancelManualMotion()
     cancelTween()
     cancelRotationTimer()
     rotationMode.value = null
@@ -909,72 +1155,8 @@ export function useWorkcell() {
       manualJoints.value = cloneJoints(currentJoints.value)
       source.value = 'manual'
     }
-    time.value = 0
-    ikResult.value = null
-    ikCollisionBlocked.value = null
+    markPlanStale(manualJoints.value)
     selectionInvalid.value = false
-  }
-
-  function armHitsForManual(joints: readonly number[]): string[] {
-    if (!isWithinLimits(robot.value, joints)) return ['joint-limits']
-    const activeId = state.activeWorkpieceId
-    const hits = inspectArmCollisions({
-      robot: robot.value,
-      cell: cell.value,
-      joints,
-      aperture: 1,
-      assets: allAssets(state),
-      staticColliders: buildStaticColliders(cell.value),
-      ignoreStaticIds: ['robot-base'],
-      ignoreGripperAssetIds: activeId ? [activeId] : [],
-    })
-    return [...new Set(hits.map((hit) => hit.targetId))]
-  }
-
-  function armConfigurationFree(joints: readonly number[]): boolean {
-    return armHitsForManual(joints).length === 0
-  }
-
-  function armSweptFree(from: readonly number[], to: readonly number[]): boolean {
-    if (!armConfigurationFree(from) || !armConfigurationFree(to)) return false
-    const steps = Math.max(1, Math.ceil(maxJointDelta(from, to) / 0.035))
-    for (let index = 1; index <= steps; index += 1) {
-      const u = index / steps
-      if (!armConfigurationFree(from.map((value, jointIndex) => value + ((to[jointIndex] ?? value) - value) * u))) {
-        return false
-      }
-    }
-    return true
-  }
-
-  function maxJointDelta(a: readonly number[], b: readonly number[]): number {
-    let largest = 0
-    for (let index = 0; index < a.length; index += 1) {
-      largest = Math.max(largest, Math.abs((a[index] ?? 0) - (b[index] ?? 0)))
-    }
-    return largest
-  }
-
-  function tweenManualTo(nextJoints: readonly number[]): void {
-    cancelTween()
-    tweenActive.value = true
-    const from = [...manualJoints.value]
-    const targetValues = [...nextJoints]
-    const started = performance.now()
-    const duration = 420
-    const step = (now: number): void => {
-      const u = clamp((now - started) / duration, 0, 1)
-      const eased = u * u * (3 - 2 * u)
-      manualJoints.value = from.map((value, index) => value + (targetValues[index] - value) * eased)
-      if (u < 1) {
-        tweenRaf = requestAnimationFrame(step)
-      } else {
-        tweenRaf = 0
-        tweenActive.value = false
-        manualJoints.value = [...targetValues]
-      }
-    }
-    tweenRaf = requestAnimationFrame(step)
   }
 
   function tweenManualAlong(points: readonly number[][]): void {
@@ -1015,156 +1197,190 @@ export function useWorkcell() {
     tweenRaf = requestAnimationFrame(step)
   }
 
-  function onJointInput(index: number, degrees: number): void {
-    if (isPlaying.value || isSettling.value || !Number.isFinite(degrees)) return
+  function commitJoint(index: number, before: readonly number[], candidate: number[], wasLimited = false): void {
     const joint = robot.value.joints[index]
-    if (!joint) return
-    const before = cloneJoints(source.value === 'manual' ? manualJoints.value : currentJoints.value)
-    const clamped = clamp(degrees, radToDeg(joint.min), radToDeg(joint.max))
-    const candidate = [...before]
-    candidate[index] = degToRad(clamped)
-    const wasLimited = Math.abs(clamped - degrees) > 1e-6
-    if (!isWithinLimits(robot.value, candidate) || !armSweptFree(before, candidate)) {
-      const targets = armHitsForManual(candidate)
-      setSafetyBlocked(targets.join(', ') || 'path')
-      return
-    }
-    cancelTween()
-    if (source.value !== 'manual') {
-      manualJoints.value = [...before]
+    const beforeDeg = radToDeg(before[index])
+    const afterDeg = radToDeg(candidate[index])
+    if (Math.abs(afterDeg - beforeDeg) > 1e-9) {
+      const wasManual = source.value === 'manual'
+      manualJoints.value = candidate
       source.value = 'manual'
-      time.value = 0
+      if (!wasManual || planState.value !== 'stale') markPlanStale(candidate)
+      recordOperation('robot.joint', joint.id, {
+        joint: joint.id,
+        robot: robot.value.id,
+        fromDeg: Math.round(beforeDeg * 100) / 100,
+        toDeg: Math.round(afterDeg * 100) / 100,
+        limited: wasLimited,
+      })
+      pulseJointMotion()
     }
-    manualJoints.value = candidate
-    pulseJointMotion()
-    ikResult.value = null
-    ikCollisionBlocked.value = null
     if (wasLimited) setSafetyLimit(joint.id, Math.round(radToDeg(joint.min) * 10) / 10, Math.round(radToDeg(joint.max) * 10) / 10)
     else setSafetyNormal()
   }
 
-  function resetManualHome(): void {
-    if (isPlaying.value || isSettling.value) return
-    cancelRotationTimer()
-    const before = cloneJoints(source.value === 'manual' ? manualJoints.value : currentJoints.value)
-    const home = robotHomeJoints()
-    cancelTween()
-    ikResult.value = null
-    ikCollisionBlocked.value = null
-    if (armSweptFree(before, home)) {
-      source.value = 'manual'
-      time.value = 0
-      manualJoints.value = home
-      setSafetyNormal()
-      return
-    }
-    const path = planManualJointPath({
-      robot: robot.value,
-      cell: cell.value,
-      assets: snapshotAssets(allAssets(state)),
-      activeWorkpieceId: state.activeWorkpieceId,
-      start: before,
-      goal: home,
-      homeJoints: home,
+  function startManualJob(
+    kind: 'joint' | 'home',
+    from: readonly number[],
+    to: readonly number[],
+    complete: (reply: MotionReply) => void,
+  ): void {
+    const scene = manualCollisionScene.value
+    const { robot: model, ...input } = scene
+    manualChecking.value = true
+    manualJobs.run({ kind, robotId: model.id, scene: input, from, to }, (reply) => {
+      manualChecking.value = false
+      if (!reply || scene !== manualCollisionScene.value ||
+          currentJoints.value.some((angle, index) => Math.abs(angle - from[index]) > 1e-9)) {
+        setSafetyBlocked(t('safety.checkFailed'))
+        return
+      }
+      complete(reply)
     })
-    if (!path) {
-      setSafetyBlocked(armHitsForManual(home).join(', ') || 'path')
+  }
+
+  function onJointInput(index: number, degrees: number): void {
+    const joint = robot.value.joints[index]
+    if (!joint || isPlaying.value || isSettling.value || isDragging.value || !Number.isFinite(degrees)) return
+    cancelManualMotion()
+    cancelTween()
+    const before = currentJoints.value
+    const requested = degToRad(degrees)
+    const candidate = [...before]
+    candidate[index] = clamp(requested, joint.min, joint.max)
+    const wasLimited = Math.abs(candidate[index] - requested) > 1e-8
+    const apply = (blocker: string) => {
+      if (blocker) setSafetyBlocked(blocker)
+      else commitJoint(index, before, candidate, wasLimited)
+    }
+    if (armSweepStepCount(robot.value, before, candidate) <= 4) {
+      apply(manualSweepBlocker(robot.value, before, candidate, manualCollisionQuery.value))
+    } else {
+      startManualJob('joint', before, candidate, (reply) => {
+        if (reply.kind === 'joint') apply(reply.blocker)
+      })
+    }
+  }
+
+  function advanceJointDrag(): void {
+    jogRaf = 0
+    const goal = jogTarget
+    if (!goal) return
+    const { index, radians } = goal
+    const from = currentJoints.value
+    const direction = Math.sign(radians - from[index])
+    const hitAt = manualCollisionQuery.value
+    const boundary = dragBoundary
+    if (boundary?.query === hitAt && boundary.pose === from && boundary.index === index &&
+        boundary.direction === direction && (radians - boundary.hitAngle) * direction >= 0) {
+      jogTarget = null
       return
     }
+    if (direction === 0) {
+      jogTarget = null
+      return
+    }
+    const deadline = performance.now() + 5
+    const startHit = checkedJogPose?.query === hitAt && checkedJogPose.pose === from ? '' : hitAt(from)
+    if (startHit) {
+      // A scene edit can leave the arm intersecting a moved object. Check the
+      // complete escape before applying any pose while the arm is intersecting.
+      onJointInput(index, radToDeg(radians))
+      return
+    }
+    const candidate = [...from]
+    candidate[index] = radians
+    const steps = armSweepStepCount(robot.value, from, candidate)
+    const increment = (radians - from[index]) / steps
+    let lastSafe = from[index]
+    let blocker = ''
+    let checked = 0
+    do {
+      checked += 1
+      candidate[index] = checked === steps ? radians : from[index] + checked * increment
+      blocker = hitAt(candidate)
+      if (blocker) break
+      lastSafe = candidate[index]
+    } while (checked < steps && checked < 24 && performance.now() < deadline)
+    if (lastSafe !== from[index]) {
+      const accepted = [...from]
+      accepted[index] = lastSafe
+      commitJoint(index, from, accepted)
+    }
+    checkedJogPose = { query: hitAt, pose: currentJoints.value }
+    if (blocker) {
+      setSafetyBlocked(blocker)
+      dragBoundary = { query: hitAt, pose: currentJoints.value, index, direction, hitAngle: candidate[index] }
+      jogTarget = null
+    } else if (checked < steps) {
+      jogRaf = requestAnimationFrame(advanceJointDrag)
+    } else {
+      dragBoundary = null
+      jogTarget = null
+    }
+  }
+
+  function onJointDrag(index: number, degrees: number): void {
+    const joint = robot.value.joints[index]
+    if (!joint || isPlaying.value || isSettling.value || isDragging.value || !Number.isFinite(degrees)) return
+    manualJobs.cancel()
+    manualChecking.value = false
     cancelTween()
-    if (source.value !== 'manual') manualJoints.value = [...before]
-    source.value = 'manual'
-    time.value = 0
-    setSafetyNormal()
-    tweenManualAlong(path)
+    jogTarget = { index, radians: clamp(degToRad(degrees), joint.min, joint.max) }
+    if (!jogRaf) jogRaf = requestAnimationFrame(advanceJointDrag)
+  }
+
+  function resetManualHome(): void {
+    if (isPlaying.value || isSettling.value || isDragging.value) return
+    cancelRotationTimer()
+    cancelManualMotion()
+    cancelTween()
+    const before = currentJoints.value
+    const home = robotHomeJoints()
+    const changed = before.some((value, index) => Math.abs(value - home[index]) > 1e-9)
+    startManualJob('home', before, home, (reply) => {
+      if (reply.kind !== 'home') return
+      const { blocker, path } = reply
+      if (blocker && !path) {
+        setSafetyBlocked(blocker)
+        return
+      }
+      manualJoints.value = path ? cloneJoints(before) : home
+      source.value = 'manual'
+      markPlanStale(home)
+      setSafetyNormal()
+      if (changed) {
+        recordOperation('robot.home', robot.value.id, {
+          robot: robot.value.id,
+          route: path ? 'planned' : 'direct',
+          jointCount: home.length,
+        })
+      }
+      if (path) tweenManualAlong(path)
+    })
   }
 
   function onTargetInput(field: TargetField, value: number): void {
     if (!Number.isFinite(value)) return
-    const start = beginSceneMutation()
+    const previousValue = target[field]
+    const previousY = target.y
+    beginSceneMutation()
     const definition = targetFields.value.find((item) => item.key === field)
     if (!definition) return
     target[field] = clamp(value, definition.min, definition.max)
     // 目标只能稳定落在支撑面上：X/Z 变化时自动吸附到当前最高支撑面（台面/带面/箱底/物体顶面）。
     if (field === 'x' || field === 'z') snapTargetYToActive()
-    scheduleReplan(start, 45)
-  }
-
-  function solveTarget(): void {
-    if (isSettling.value) return
-    if (isPlaying.value) pause()
-    cancelTween()
-    cancelRotationTimer()
-    syncThreeRTargetYaw()
-    const start = cloneJoints(source.value === 'manual' ? manualJoints.value : currentJoints.value)
-    if (source.value !== 'manual') {
-      manualJoints.value = [...start]
-      source.value = 'manual'
-      time.value = 0
-    }
-    ikResult.value = null
-    ikCollisionBlocked.value = null
-    const pose = targetPoseBase.value
-    if (![...pose.position, ...pose.quaternion].every((value) => Number.isFinite(value))) {
-      ikResult.value = {
-        status: 'unreachable',
-        reason: 'invalid-target',
-        joints: null,
-        iterations: 0,
-        positionError: Number.POSITIVE_INFINITY,
-        orientationError: Number.POSITIVE_INFINITY,
-        usedSeedIndex: -1,
-        seedsTried: 0,
-      }
-      return
-    }
-    const seeds = uniqueSeedList([start, ...generateDefaultSeeds(robot.value, pose)])
-    let offset = 0
-    let lastResult: IKResult | null = null
-    let blockedTargets: string[] = []
-    while (offset < seeds.length) {
-      const result = solveIK(robot.value, pose, {
-        seeds: seeds.slice(offset),
-        minY: MIN_TARGET_Y,
-        maxIterations: 220,
-        maxStepRad: 0.3,
-        positionTolerance: 5e-4,
-        orientationTolerance: 2e-3,
+    if (
+      Math.abs(target[field] - previousValue) > 1e-9 ||
+      Math.abs(target.y - previousY) > 1e-9
+    ) {
+      recordOperation('target.update', 'target', {
+        field,
+        from: previousValue,
+        to: target[field],
+        fromY: previousY,
+        y: target.y,
       })
-      lastResult = result
-      if (result.status !== 'solved' || !result.joints) break
-      const usedSeed = offset + Math.max(0, result.usedSeedIndex)
-      if (armConfigurationFree(result.joints)) {
-        let path: number[][] | null = armSweptFree(start, result.joints)
-          ? [cloneJoints(start), cloneJoints(result.joints)]
-          : planManualJointPath({
-              robot: robot.value,
-              cell: cell.value,
-              assets: snapshotAssets(allAssets(state)),
-              activeWorkpieceId: state.activeWorkpieceId,
-              start,
-              goal: result.joints,
-              homeJoints: robotHomeJoints(),
-            })
-        if (!path) {
-          blockedTargets = ['path']
-          offset = usedSeed + 1
-          continue
-        }
-        ikResult.value = result
-        setSafetyNormal()
-        if (path.length > 2) tweenManualAlong(path)
-        else tweenManualTo(result.joints)
-        return
-      }
-      blockedTargets = armHitsForManual(result.joints)
-      offset = usedSeed + 1
-    }
-    if (blockedTargets.length > 0) {
-      ikCollisionBlocked.value = blockedTargets.join(', ')
-      setSafetyBlocked(ikCollisionBlocked.value)
-    } else if (lastResult) {
-      ikResult.value = lastResult
     }
   }
 
@@ -1172,14 +1388,30 @@ export function useWorkcell() {
     if (isSettling.value) return
     const preset = targetPresets.value.find((item) => item.key === key)
     if (!preset) return
-    const start = beginSceneMutation()
+    const before = { x: target.x, y: target.y, z: target.z, yawDeg: target.yawDeg }
+    beginSceneMutation()
     Object.assign(target, preset.values)
-    scheduleReplan(start, 20)
+    const changed =
+      Math.abs(target.x - before.x) > 1e-9 ||
+      Math.abs(target.y - before.y) > 1e-9 ||
+      Math.abs(target.z - before.z) > 1e-9 ||
+      Math.abs(target.yawDeg - before.yawDeg) > 1e-9
+    if (changed) {
+      recordOperation('target.preset', 'target', {
+        preset: key,
+        x: target.x,
+        y: target.y,
+        z: target.z,
+        yawDeg: target.yawDeg,
+      })
+    }
   }
 
   function toggleVisibility(id: string): void {
     if (!(id in visibility)) return
-    visibility[id] = !visibility[id]
+    const nextVisible = !visibility[id]
+    visibility[id] = nextVisible
+    recordOperation('object.visibility', id, { visible: nextVisible })
   }
 
   function setTheme(next: ThemeName): void {
@@ -1233,13 +1465,14 @@ export function useWorkcell() {
       if (snapTargetYToActive()) return true
     }
     // 退回传送带起点附近（带体移动后仍可达、有带面支撑）。
+    const frame = getConveyorFrame(cell.value)
+    const fallback = frame.point(Math.min(frame.length - 0.15, 0.16), cell.value.conveyor.beltTopY, 0)
     target.x = clamp(
-      Math.min(cell.value.conveyor.endX - 0.15, Math.max(cell.value.conveyor.startX + 0.16, 0.2)) -
-        cell.value.robotBase[0],
+      fallback[0] - cell.value.robotBase[0],
       limits.x.min,
       limits.x.max,
     )
-    target.z = clamp(cell.value.conveyor.centerZ - cell.value.robotBase[2], limits.z.min, limits.z.max)
+    target.z = clamp(fallback[2] - cell.value.robotBase[2], limits.z.min, limits.z.max)
     if (snapTargetYToActive()) return true
     Object.assign(target, defaultTargetFields(WORKCELL))
     return snapTargetYToActive()
@@ -1254,10 +1487,9 @@ export function useWorkcell() {
     const asset = findAsset(state, id)
     if (asset?.category === 'workpiece' && state.activeWorkpieceId !== id) {
       if (isSettling.value) stopPhysicsAnimation()
-      const start = beginSceneMutation()
+      beginSceneMutation()
       state.activeWorkpieceId = id
       snapTargetYToActive()
-      scheduleReplan(start, 20)
     }
   }
 
@@ -1292,7 +1524,6 @@ export function useWorkcell() {
       definition.category,
     )
     if (!spawn) {
-      scheduleReplan(start, 20)
       return false
     }
     const instance = createAssetInstance(
@@ -1311,6 +1542,11 @@ export function useWorkcell() {
       state.activeWorkpieceId = instance.id
       snapTargetYToActive()
     }
+    recordOperation('asset.add', instance.id, {
+      kind: instance.kind,
+      category: definition.category,
+      code: instance.code,
+    })
     startSettle(start)
     return true
   }
@@ -1322,6 +1558,11 @@ export function useWorkcell() {
     cancelRotationTimer()
     const start = beginSceneMutation()
     deleteAssetsFromState(new Set([id]))
+    recordOperation('asset.delete', id, {
+      kind: asset.kind,
+      category: asset.category,
+      code: asset.code,
+    })
     startSettle(start)
     return true
   }
@@ -1331,20 +1572,95 @@ export function useWorkcell() {
     const next = clamp(Math.round(width * 20) / 20, MIN_WORKBENCH_WIDTH, MAX_WORKBENCH_WIDTH)
     if (Math.abs(next - state.workbenchWidth) < 1e-9) return
     if (isSettling.value) stopPhysicsAnimation()
+    const previousWidth = state.workbenchWidth
     const start = beginSceneMutation()
     state.workbenchWidth = next
     const fields = targetFields.value
     for (const field of fields) target[field.key] = clamp(target[field.key], field.min, field.max)
     ensureTargetSupported()
     selectionInvalid.value = false
+    recordOperation('layout.width', 'workbench', { from: previousWidth, to: next })
     startSettle(start)
   }
 
   function startRotation(id: string): void {
-    if (id !== 'target' && !findAsset(state, id)) return
-    if (isPlaying.value) pause()
+    if (id !== 'target' && id !== 'conveyor' && !findAsset(state, id)) return
+    if (isPlaying.value) pausePlayback()
     selectObject(id)
     if (selectedId.value === id) rotationMode.value = id
+  }
+
+  function conveyorBaseCell(): CellDefinition {
+    return getCellForWidth(WORKCELL, state.workbenchWidth)
+  }
+
+  /**
+   * 旋转传送带到下一四向朝向，并在台面范围内寻找最近的合法落位。
+   * 带面上的工件保持其带面局部坐标并随带一起偏航；其余物体不动。
+   */
+  function rotateConveyorTo(fromYaw: number, toYaw: number): boolean {
+    const previousCell = cell.value
+    const oldFrame = getConveyorFrame(previousCell)
+    const baseCell = conveyorBaseCell()
+    const riding = state.workpieces.filter((asset) => isAssetOnBelt(asset, previousCell))
+    const ridingData = riding.map((asset) => ({
+      asset,
+      local: oldFrame.toLocal(asset.position[0], asset.position[2]),
+      quaternion: [...asset.quaternion] as Quat,
+    }))
+    const range = getConveyorPivotRange(baseCell, toYaw)
+    const clampedOld = {
+      x: clamp(oldFrame.pivot[0], range.minX, range.maxX),
+      z: clamp(oldFrame.pivot[2], range.minZ, range.maxZ),
+    }
+    const tiny = 1e-6
+    const axisCandidates = (min: number, max: number, preferred: number): number[] => {
+      const values = new Set<number>([preferred, min, max])
+      const span = max - min
+      if (span > tiny) {
+        for (let step = 1; step <= 8; step += 1) {
+          values.add(min + (span * step) / 9)
+        }
+      }
+      return [...values].sort((a, b) => Math.abs(a - preferred) - Math.abs(b - preferred))
+    }
+    const xs = axisCandidates(range.minX, range.maxX, clampedOld.x)
+    const zs = axisCandidates(range.minZ, range.maxZ, clampedOld.z)
+    const basePivotX = (baseCell.conveyor.startX + baseCell.conveyor.endX) / 2
+    const basePivotZ = baseCell.conveyor.centerZ
+    const ridingIds = riding.map((asset) => asset.id)
+    let chosen: { offsets: [number, number]; frame: ReturnType<typeof getConveyorFrame> } | null = null
+    // 先保持 X（机器人侧可达性关键）再调 Z：避免为贴近旧 Z 而把传送带整体挪到更靠右、
+    // 使带末端容器贴近目标位导致 6R 放置 IK/前臂碰撞。
+    for (const x of xs) {
+      for (const z of zs) {
+        const offsets: [number, number] = [x - basePivotX, z - basePivotZ]
+        const blockers = validateFixedLayout('conveyor', offsets, ridingIds, toYaw)
+        if (blockers.length > 0) continue
+        const candidateCell = getCellForWidth(WORKCELL, state.workbenchWidth, {
+          conveyorOffset: offsets,
+          conveyorYawDeg: toYaw,
+        })
+        chosen = { offsets, frame: getConveyorFrame(candidateCell) }
+        break
+      }
+      if (chosen) break
+    }
+    if (!chosen) return false
+
+    state.conveyorYawDeg = toYaw
+    state.conveyorOffset = [...chosen.offsets] as [number, number]
+    const deltaYawRad = degToRad(toYaw - fromYaw)
+    for (const entry of ridingData) {
+      const nextPosition = chosen.frame.point(entry.local.along, entry.asset.position[1], entry.local.across)
+      entry.asset.position = [...nextPosition] as Vec3
+      entry.asset.quaternion = quatToTuple(
+        quatFromTuple(yawQuaternion(deltaYawRad)).multiply(quatFromTuple(entry.quaternion)),
+      )
+    }
+    // 传送带转动后带面位置改变：目标若失去原支撑，自动吸附到当前最高支撑面。
+    ensureTargetSupported()
+    return true
   }
 
   function rotateSelected(deltaDeg: number, axis: RotateAxis = 'yaw'): void {
@@ -1356,11 +1672,48 @@ export function useWorkcell() {
       if (robot.value.orientationMode === 'yaw-coupled') return
       if (isSettling.value) stopPhysicsAnimation()
       cancelRotationTimer()
-      const start = beginSceneMutation()
+      beginSceneMutation()
+      const previousYawDeg = target.yawDeg
       target.yawDeg = wrapDegrees(target.yawDeg + deltaDeg)
       rotationMode.value = id
       selectionInvalid.value = false
-      scheduleReplan(start, 20)
+      if (Math.abs(target.yawDeg - previousYawDeg) > 1e-9) {
+        recordOperation('target.update', 'target', {
+          field: 'yawDeg',
+          from: previousYawDeg,
+          to: target.yawDeg,
+        })
+      }
+      return
+    }
+    if (id === 'conveyor') {
+      if (axis !== 'yaw') return
+      const steps = Math.round(deltaDeg / 90)
+      if (steps === 0) return
+      if (isPlaying.value) pausePlayback()
+      if (isSettling.value) stopPhysicsAnimation()
+      cancelRotationTimer()
+      const fromYaw = normalizeConveyorYawDeg(state.conveyorYawDeg)
+      const toYaw = normalizeConveyorYawDeg(fromYaw + steps * 90)
+      if (toYaw === fromYaw) return
+      const fromOffset: [number, number] = [state.conveyorOffset[0], state.conveyorOffset[1]]
+      const start = beginSceneMutation()
+      if (!rotateConveyorTo(fromYaw, toYaw)) {
+        setSafetyBlocked('conveyor')
+        return
+      }
+      rotationMode.value = id
+      selectionInvalid.value = false
+      recordOperation('layout.move', 'conveyor', {
+        action: 'rotate',
+        fromYawDeg: fromYaw,
+        toYawDeg: toYaw,
+        fromOffsetX: fromOffset[0],
+        fromOffsetZ: fromOffset[1],
+        offsetX: state.conveyorOffset[0],
+        offsetZ: state.conveyorOffset[1],
+      })
+      startSettle(start)
       return
     }
     const asset = findAsset(state, id)
@@ -1369,7 +1722,7 @@ export function useWorkcell() {
       asset.id === state.activeWorkpieceId
         ? effectiveAssets.value.find((item) => item.id === asset.id)
         : null
-    if (isPlaying.value) pause()
+    if (isPlaying.value) pausePlayback()
     if (isSettling.value) stopPhysicsAnimation()
     cancelRotationTimer()
     const start = beginSceneMutation()
@@ -1382,6 +1735,7 @@ export function useWorkcell() {
     asset.quaternion = [...rotated.quaternion] as Quat
     rotationMode.value = id
     selectionInvalid.value = false
+    recordOperation('asset.rotate', id, { axis, deltaDeg, kind: asset.kind })
     // 连续滚轮/方向键时只做一次防抖沉降，避免丢事件或频繁启动物理。
     rotationTimer = setTimeout(() => {
       rotationTimer = null
@@ -1421,21 +1775,18 @@ export function useWorkcell() {
 
   function clampFixedOffsets(kind: 'conveyor' | 'bin', offsets: readonly [number, number]): [number, number] {
     const baseCell = getCellForWidth(WORKCELL, state.workbenchWidth)
+    if (kind === 'conveyor') {
+      // 旋转后的带体+容器 footprint 决定可拖动范围；允许极小外探，保证四向都有合法落位。
+      const range = getConveyorPivotRange(baseCell, normalizeConveyorYawDeg(state.conveyorYawDeg))
+      const minDx = Math.min(range.minOffsetX, range.maxOffsetX)
+      const maxDx = Math.max(range.minOffsetX, range.maxOffsetX)
+      const minDz = Math.min(range.minOffsetZ, range.maxOffsetZ)
+      const maxDz = Math.max(range.minOffsetZ, range.maxOffsetZ)
+      return [clamp(offsets[0], minDx, maxDx), clamp(offsets[1], minDz, maxDz)]
+    }
     const left = getWorkbenchLeftEdge(baseCell)
     const right = getWorkbenchRightEdge(baseCell)
     const halfDepth = baseCell.workbench.topSize[2] / 2
-    if (kind === 'conveyor') {
-      const container = baseCell.conveyor.container
-      const reachHalf = Math.max(baseCell.conveyor.width, container.width) / 2
-      const minDx = left + 0.08 - baseCell.conveyor.startX
-      const maxDx = right - 0.02 - (baseCell.conveyor.endX + container.offsetX + container.length / 2)
-      const minDz = -halfDepth + 0.02 + reachHalf - baseCell.conveyor.centerZ
-      const maxDz = halfDepth - 0.02 - reachHalf - baseCell.conveyor.centerZ
-      return [
-        clamp(offsets[0], Math.min(minDx, maxDx), Math.max(minDx, maxDx)),
-        clamp(offsets[1], Math.min(minDz, maxDz), Math.max(minDz, maxDz)),
-      ]
-    }
     const [outerW, , outerD] = baseCell.bin.outer
     const minDx = left + 0.02 + outerW / 2 - baseCell.bin.position[0]
     const maxDx = right - 0.02 - outerW / 2 - baseCell.bin.position[0]
@@ -1451,10 +1802,15 @@ export function useWorkcell() {
     kind: 'conveyor' | 'bin',
     offsets: readonly [number, number],
     ridingIds: readonly string[],
+    conveyorYawOverride?: number,
   ): string[] {
+    const conveyorYaw = normalizeConveyorYawDeg(
+      kind === 'conveyor' ? (conveyorYawOverride ?? state.conveyorYawDeg) : state.conveyorYawDeg,
+    )
     const candidateCell = getCellForWidth(WORKCELL, state.workbenchWidth, {
       conveyorOffset: kind === 'conveyor' ? offsets : state.conveyorOffset,
       binOffset: kind === 'bin' ? offsets : state.binOffset,
+      conveyorYawDeg: conveyorYaw,
     })
     const colliders = buildStaticColliders(candidateCell)
     const moving = kind === 'conveyor' ? buildConveyorColliders(candidateCell) : buildBinColliders(candidateCell)
@@ -1506,16 +1862,14 @@ export function useWorkcell() {
 
   function beginFixedDrag(kind: 'conveyor' | 'bin', ray: SceneRay): void {
     if ((kind === 'conveyor' && state.conveyorLocked) || (kind === 'bin' && state.binLocked)) return
+    dragDeleteArmed.value = false
     const start = beginSceneMutation()
     const planeY =
       kind === 'conveyor'
         ? cell.value.conveyor.beltTopY
         : cell.value.tableTopY + cell.value.bin.outer[1]
     const hit = rayPlaneXZ(ray, planeY)
-    if (!hit) {
-      scheduleReplan(start, 20)
-      return
-    }
+    if (!hit) return
     const origins: [number, number] =
       kind === 'conveyor' ? [state.conveyorOffset[0], state.conveyorOffset[1]] : [state.binOffset[0], state.binOffset[1]]
     selectedId.value = kind
@@ -1533,6 +1887,7 @@ export function useWorkcell() {
       planeY,
       ridingIds: kind === 'conveyor' ? assetsOnBeltIds() : assetsInBinIds(),
       moved: false,
+      deleteArmed: false,
     }
   }
 
@@ -1562,6 +1917,7 @@ export function useWorkcell() {
   function beginDrag(id: string, ray: SceneRay): void {
     if (isSettling.value) return
     cancelRotationTimer()
+    dragDeleteArmed.value = false
     if (id === 'conveyor' || id === 'bin') {
       beginFixedDrag(id, ray)
       return
@@ -1589,6 +1945,7 @@ export function useWorkcell() {
           startJoints: start,
           originTarget: { ...target },
           valid: false,
+          deleteArmed: false,
         }
       : {
           id,
@@ -1596,6 +1953,7 @@ export function useWorkcell() {
           startJoints: start,
           originAsset: asset ? { position: [...asset.position] as Vec3, quaternion: [...asset.quaternion] as Quat } : undefined,
           valid: false,
+          deleteArmed: false,
         }
     if (dragSession) applyDragRay(ray)
   }
@@ -1604,6 +1962,8 @@ export function useWorkcell() {
     const session = dragSession
     if (!session) return
     if (session.kind === 'target') {
+      session.deleteArmed = false
+      dragDeleteArmed.value = false
       const active = activeWorkpiece.value
       if (!active) {
         session.valid = false
@@ -1657,6 +2017,17 @@ export function useWorkcell() {
         freeHeight,
         ray.origin[2] + ray.direction[2] * t,
       ]
+      if (isPointOutsideWorkbench(position[0], position[2], cell.value)) {
+        session.deleteArmed = true
+        session.valid = false
+        session.freeLift = false
+        dragDeleteArmed.value = true
+        selectionInvalid.value = false
+        asset.position = position
+        return
+      }
+      session.deleteArmed = false
+      dragDeleteArmed.value = false
       const hoverObb = makeOBB(position, definition.dims, asset.quaternion)
       const blockers = inspectObjectPlacement({
         robot: robot.value,
@@ -1681,6 +2052,16 @@ export function useWorkcell() {
     session.freeLift = false
     const surfaces = getSupportSurfaces(cell.value, allAssets(state), asset.id)
     const candidate = resolveAssetDragPosition(ray, asset, surfaces, cell.value.tableTopY)
+    if (isPointOutsideWorkbench(candidate.position[0], candidate.position[2], cell.value)) {
+      session.deleteArmed = true
+      session.valid = false
+      dragDeleteArmed.value = true
+      selectionInvalid.value = false
+      asset.position = [...candidate.position] as Vec3
+      return
+    }
+    session.deleteArmed = false
+    dragDeleteArmed.value = false
     const hoverObb = makeOBB(candidate.position, definition.dims, asset.quaternion)
     const blockers = inspectObjectPlacement({
       robot: robot.value,
@@ -1704,14 +2085,44 @@ export function useWorkcell() {
   function endDrag(): void {
     const session = dragSession
     if (!session) return
+    const deleteArmed = session.kind === 'asset' && session.deleteArmed === true
     dragSession = null
     isDragging.value = false
+    dragDeleteArmed.value = false
     selectionInvalid.value = false
     if (session.kind === 'conveyor' || session.kind === 'bin') {
       // 传送带 / 料箱移动后端面与料箱底位置改变：目标落点若失去原支撑，自动吸附到当前最高支撑面。
       ensureTargetSupported()
+      if (session.originOffsets) {
+        const offsets = session.kind === 'conveyor' ? state.conveyorOffset : state.binOffset
+        if (
+          Math.abs(offsets[0] - session.originOffsets[0]) > 1e-9 ||
+          Math.abs(offsets[1] - session.originOffsets[1]) > 1e-9
+        ) {
+          recordOperation('layout.move', session.kind, {
+            action: 'drag',
+            fromOffsetX: session.originOffsets[0],
+            fromOffsetZ: session.originOffsets[1],
+            offsetX: offsets[0],
+            offsetZ: offsets[1],
+          })
+        }
+      }
       if (session.moved) startSettle(session.startJoints)
-      else scheduleReplan(session.startJoints, 20)
+      else markPlanStale(session.startJoints)
+      return
+    }
+    if (deleteArmed) {
+      // 资产被拖出台面区域即视作垃圾桶：松手直接删除并让其余物体沉降，计数保持不变。
+      const removed = findAsset(state, session.id)
+      deleteAssetsFromState(new Set([session.id]))
+      recordOperation('asset.delete', session.id, {
+        kind: removed?.kind ?? null,
+        category: removed?.category ?? null,
+        code: removed?.code ?? null,
+        via: 'drag-out',
+      })
+      startSettle(session.startJoints)
       return
     }
     if (session.valid) {
@@ -1720,11 +2131,51 @@ export function useWorkcell() {
         target.x = baseFields.position[0]
         target.y = baseFields.position[1]
         target.z = baseFields.position[2]
-        scheduleReplan(session.startJoints, 20)
+        const origin = session.originTarget
+        if (
+          origin &&
+          (Math.abs(target.x - origin.x) > 1e-9 ||
+            Math.abs(target.y - origin.y) > 1e-9 ||
+            Math.abs(target.z - origin.z) > 1e-9 ||
+            Math.abs(target.yawDeg - origin.yawDeg) > 1e-9)
+        ) {
+          recordOperation('target.move', 'target', {
+            fromX: origin.x,
+            fromY: origin.y,
+            fromZ: origin.z,
+            fromYawDeg: origin.yawDeg,
+            x: target.x,
+            y: target.y,
+            z: target.z,
+            yawDeg: target.yawDeg,
+          })
+        }
+        markPlanStale(session.startJoints)
         return
       }
       if (session.kind === 'asset') {
         // 若拖拽的是活动工件，开始拖拽时已提交显示位姿；这里只做沉降与重规划。
+        const asset = findAsset(state, session.id)
+        const origin = session.originAsset
+        if (asset && origin) {
+          const moved =
+            Math.abs(asset.position[0] - origin.position[0]) > 1e-9 ||
+            Math.abs(asset.position[1] - origin.position[1]) > 1e-9 ||
+            Math.abs(asset.position[2] - origin.position[2]) > 1e-9 ||
+            asset.quaternion.some((value, index) => Math.abs(value - origin.quaternion[index]) > 1e-9)
+          if (moved) {
+            recordOperation('asset.move', session.id, {
+              kind: asset.kind,
+              code: asset.code,
+              fromX: origin.position[0],
+              fromY: origin.position[1],
+              fromZ: origin.position[2],
+              x: asset.position[0],
+              y: asset.position[1],
+              z: asset.position[2],
+            })
+          }
+        }
         startSettle(session.startJoints)
         return
       }
@@ -1738,7 +2189,7 @@ export function useWorkcell() {
         asset.quaternion = [...session.originAsset.quaternion] as Quat
       }
     }
-    scheduleReplan(session.startJoints, 20)
+    markPlanStale(session.startJoints)
   }
 
   function moveDrag(ray: SceneRay): void {
@@ -1756,22 +2207,16 @@ export function useWorkcell() {
       return
     }
     cancelRotationTimer()
-    cancelPlanTimer()
+    cancelManualMotion()
+    cancelPlanning()
     cancelTween()
-    pause()
+    pausePlayback()
     stopPhysicsAnimation()
+    const previousRobotId = robotId.value
     const start = robotHomeJoints(next)
     robotId.value = id
     manualJoints.value = cloneJoints(start)
     source.value = 'sequence'
-    time.value = 0
-    sequence.value = emptySequence(start)
-    planState.value = 'planning'
-    planError.value = null
-    planDirty.value = false
-    activePlacementCommitted.value = false
-    ikResult.value = null
-    ikCollisionBlocked.value = null
     selectionInvalid.value = false
     rotationMode.value = null
     dragSession = null
@@ -1780,7 +2225,12 @@ export function useWorkcell() {
     const fields = getTargetFields(cell.value, next)
     for (const field of fields) target[field.key] = clamp(target[field.key], field.min, field.max)
     ensureTargetSupported()
-    scheduleReplan(start, 20)
+    markPlanStale(start)
+    // 切臂后旧提示不残留，但新 home 在当前布局中是否真的安全必须重新实测。
+    const homeHit = manualCollisionQuery.value(start)
+    if (homeHit) setSafetyBlocked(homeHit)
+    else setSafetyNormal()
+    recordOperation('robot.switch', id, { from: previousRobotId, to: id, modelVersion: next.model })
   }
 
   function toggleLock(id: 'conveyor' | 'bin'): void {
@@ -1789,6 +2239,9 @@ export function useWorkcell() {
     if (id === 'conveyor') state.conveyorLocked = !state.conveyorLocked
     else state.binLocked = !state.binLocked
     selectionInvalid.value = false
+    recordOperation('layout.lock', id, {
+      locked: id === 'conveyor' ? state.conveyorLocked : state.binLocked,
+    })
   }
 
   function collectDeliveredWorkpiece(id: string): void {
@@ -1807,9 +2260,10 @@ export function useWorkcell() {
     }
     if (!wasActive) return
     // 活动工件已入容器：旧轨迹失效，但保留计数，直到下一次求解。
-    pause()
+    pausePlayback()
     cancelTween()
-    cancelPlanTimer()
+    cancelManualMotion()
+    cancelPlanning()
     cancelRotationTimer()
     stopPlaybackLoop()
     const next = state.workpieces[0] ?? null
@@ -1826,8 +2280,6 @@ export function useWorkcell() {
     }
     planState.value = 'error'
     planDirty.value = false
-    ikResult.value = null
-    ikCollisionBlocked.value = null
   }
 
   function stopBeltLoop(): void {
@@ -1847,7 +2299,8 @@ export function useWorkcell() {
     // 与播放/现实时间一致；上限防止切后台回来后工件瞬移。
     const dt = Math.min(0.35, Math.max(0, (now - beltLast) / 1000))
     beltLast = now
-    if (!isDragging.value && !isSettling.value && state.workpieces.length > 0) {
+    if (!isDragging.value && !isSettling.value && !manualChecking.value && !tweenActive.value && !jogTarget &&
+        planState.value !== 'planning' && state.workpieces.length > 0) {
       const cellNow = cell.value
       const sequenceWorkpieceId = sequence.value.workpieceId
       const updates: Array<{ asset: AssetInstance; position: Vec3; commitTarget: boolean }> = []
@@ -1882,6 +2335,8 @@ export function useWorkcell() {
           update.asset.quaternion = [...targetQuaternion.value] as Quat
         }
         update.asset.position = [...update.position] as Vec3
+        // 播放完成后的皮带搬运只把轨迹标为过期（保留 COMPLETE 画面与 ready 读数），
+        // 不自动求解；进入容器时仍由 collectDeliveredWorkpiece 置为可诊断的 error。
         if (update.asset.id === state.activeWorkpieceId) planDirty.value = true
       }
       for (const id of collected) collectDeliveredWorkpiece(id)
@@ -1904,13 +2359,21 @@ export function useWorkcell() {
     stopPlaybackLoop()
     stopBeltLoop()
     cancelTween()
-    cancelPlanTimer()
+    cancelManualMotion()
+    cancelPlanning()
     cancelRotationTimer()
     stopPhysicsAnimation()
     if (jointMotionTimer !== null) clearTimeout(jointMotionTimer)
     jointMotionTimer = null
+    planJobs.dispose()
+    manualJobs.dispose()
   })
 
+  recordOperation('system.init', robot.value.id, {
+    robot: robot.value.id,
+    modelVersion: robot.value.model,
+  })
+  startPlanning(initialRequest, 'initial', initialSnapshot)
   if (state.workpieces.length > 0) startBeltLoop()
 
   return {
@@ -1925,6 +2388,7 @@ export function useWorkcell() {
     source,
     isPlaying,
     isSettling,
+    manualChecking,
     isDragging,
     time,
     duration,
@@ -1933,14 +2397,14 @@ export function useWorkcell() {
     visibleCount,
     target,
     targetPresets,
-    ikResult,
-    ikFeedback,
+    solveFeedback,
     planState,
     planError,
     planRevision,
     safetyNotice,
     selectedId,
     selectionInvalid,
+    dragDeleteArmed,
     selectionMovable,
     selectedAsset,
     selectionPosition,
@@ -1967,22 +2431,24 @@ export function useWorkcell() {
     tcpEulerDeg,
     activeTime,
     progressPercent,
-    targetPoseBase,
     targetWorldPosition,
     targetQuaternion,
     targetSupportHalfHeight,
     trajectoryWorldPoints,
+    operationLogs,
+    solveRuns,
     play,
     pause,
     togglePlay,
     resetSequence,
     seek,
+    solvePlan,
     setSpeed,
     enterManual,
     onJointInput,
+    onJointDrag,
     resetManualHome,
     onTargetInput,
-    solveTarget,
     applyTargetPreset,
     toggleVisibility,
     setTheme,

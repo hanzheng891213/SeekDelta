@@ -1,6 +1,7 @@
 import { Group, Vector3, type MeshStandardMaterial } from 'three'
 import { AXIS_6R, type RobotDefinition } from '../domain/robot'
 import type { Vec3 } from '../domain/math'
+import { BASE6R, FOREARM_PROFILE, UPPER_ARM_PROFILE, linkProfileScale } from '../domain/robotGeometry'
 import type { SceneMaterials } from './sceneMaterials'
 import {
   box,
@@ -10,7 +11,6 @@ import {
   extrudeProfile,
   roundedBox,
   torusAlong,
-  type Point2,
 } from './primitives'
 
 export interface RobotRig {
@@ -33,51 +33,6 @@ interface RobotMaterials {
   rubber: MeshStandardMaterial
 }
 
-const UPPER_ARM_PROFILE: readonly Point2[] = [
-  [0.03, -0.068],
-  [0.085, -0.092],
-  [0.175, -0.082],
-  [0.285, -0.059],
-  [0.365, -0.045],
-  [0.397, -0.02],
-  [0.397, 0.02],
-  [0.365, 0.045],
-  [0.285, 0.059],
-  [0.175, 0.082],
-  [0.085, 0.092],
-  [0.03, 0.068],
-  [0.008, 0.03],
-  [0.008, -0.03],
-]
-
-const FOREARM_PROFILE: readonly Point2[] = [
-  [0.022, -0.052],
-  [0.065, -0.07],
-  [0.145, -0.065],
-  [0.245, -0.054],
-  [0.318, -0.04],
-  [0.342, -0.022],
-  [0.342, 0.022],
-  [0.318, 0.04],
-  [0.245, 0.054],
-  [0.145, 0.065],
-  [0.065, 0.07],
-  [0.022, 0.052],
-  [0.002, 0.026],
-  [0.002, -0.026],
-]
-
-/** 6R 基准连杆长度（m）：用于把外观参数按 robot 偏移等比缩放，6R 时缩放系数恒为 1。 */
-const BASE6R = {
-  upper: 0.41,
-  forearm: 0.355,
-  wrist: 0.115,
-  pitch: 0.085,
-  tool: 0.115,
-  shoulderY: 0.34,
-  gripperTip: 0.117,
-} as const
-
 function createRobotMaterials(materials: SceneMaterials): RobotMaterials {
   return {
     shell: materials.standard('robot', { metalness: 0.62, roughness: 0.3 }),
@@ -93,8 +48,8 @@ function vecLength(v: Vec3): number {
   return Math.hypot(v[0], v[1], v[2])
 }
 
-function scaleProfile(points: readonly Point2[], sx: number, sy: number): Point2[] {
-  return points.map(([x, y]) => [x * sx, y * sy] as Point2)
+function scaleProfile(points: readonly (readonly [number, number])[], sx: number, sy: number): [number, number][] {
+  return points.map(([x, y]) => [x * sx, y * sy] as [number, number])
 }
 
 /** 纯轴关节直接写欧拉角（与旧 6R 实现逐位一致）；一般轴用轴角四元数。 */
@@ -126,9 +81,9 @@ export function createRobotRig(
     case '7r':
       return buildSevenAxisRig(m, basePosition, robot)
     case '6r-wide':
-      return buildSixAxisRig(m, basePosition, robot, true)
+      return buildSixAxisRig(m, basePosition, robot)
     default:
-      return buildSixAxisRig(m, basePosition, robot, false)
+      return buildSixAxisRig(m, basePosition, robot)
   }
 }
 
@@ -194,7 +149,6 @@ function buildSixAxisRig(
   m: RobotMaterials,
   basePosition: readonly [number, number, number],
   robot: RobotDefinition,
-  wide: boolean,
 ): RobotRig {
   const root = makeRoot(robot, basePosition)
   const [, j2Def, j3Def, j4Def, j5Def, j6Def] = robot.joints
@@ -204,7 +158,7 @@ function buildSixAxisRig(
   const pitchLen = vecLength(j6Def.offset)
   const toolLen = vecLength(robot.toolOffset)
   const shoulderY = j2Def.offset[1]
-  const thickness = wide ? 1.08 : 1
+  const thickness = linkProfileScale(robot).upperThickness
   const mountX = toolLen - BASE6R.tool
 
   addRobotBase(root, m)
@@ -274,7 +228,7 @@ function buildThreeAxisRig(
   const forearmLen = vecLength(passive.offset)
   const toolLen = vecLength(robot.toolOffset)
   const shoulderY = j2Def.offset[1]
-  const thickness = 0.8
+  const thickness = linkProfileScale(robot).upperThickness
   const mountX = toolLen - BASE6R.tool
 
   addRobotBase(root, m)
@@ -337,13 +291,13 @@ function addLevelingLinkage(group: Group, m: RobotMaterials, t: number): void {
   for (const z of rodZ) {
     group.add(cylinderAlong(0.0075 * t, 0.0075 * t, 0.3, 'x', m.metal, [-0.17, 0, z * t]))
   }
-  // 腕心侧横梁（连接被动铰点与双拉杆）
-  group.add(roundedBox(0.032, 0.03, 0.072, 0.007, m.joint, [-0.03, 0, 0.091 * t]))
+  // 腕心侧横梁（连接被动铰点与双拉杆）；横梁沿 Z 收窄到拉杆附近，避免大折肘时穿过 forearm 的厚度包络。
+  group.add(roundedBox(0.032, 0.03, 0.038, 0.007, m.joint, [-0.03, 0, 0.091 * t]))
   // 上端横梁与配重块
-  group.add(roundedBox(0.034, 0.032, 0.076, 0.008, m.secondary, [-0.315, 0, 0.091 * t]))
-  group.add(box(0.016, 0.014, 0.048, m.accent, [-0.315, 0.02 * t, 0.091 * t]))
+  group.add(roundedBox(0.034, 0.032, 0.038, 0.008, m.secondary, [-0.315, 0, 0.091 * t]))
+  group.add(box(0.016, 0.014, 0.03, m.accent, [-0.315, 0.02 * t, 0.091 * t]))
   // 中段导向套
-  group.add(roundedBox(0.02, 0.024, 0.062, 0.005, m.joint, [-0.18, 0, 0.091 * t]))
+  group.add(roundedBox(0.02, 0.024, 0.038, 0.005, m.joint, [-0.18, 0, 0.091 * t]))
   group.add(torusAlong(0.017 * t, 0.004, 'x', m.accent, [-0.315, 0, 0.091 * t]))
 }
 
@@ -378,7 +332,8 @@ function buildSevenAxisRig(
   addShoulderHousing(j2Pivot, m, 0.9)
   const j2 = new Group()
   j2Pivot.add(j2)
-  addUpperArm(j2, m, vecLength(j3Def.offset) / BASE6R.upper, 0.94)
+  const profileScale = linkProfileScale(robot)
+  addUpperArm(j2, m, vecLength(j3Def.offset) / BASE6R.upper, profileScale.upperThickness)
 
   const j3Pivot = new Group()
   j3Pivot.position.set(...j3Def.offset)
@@ -386,7 +341,7 @@ function buildSevenAxisRig(
   addElbowHousing(j3Pivot, m, 0.88)
   const j3 = new Group()
   j3Pivot.add(j3)
-  addForearm(j3, m, vecLength(j4Def.offset) / BASE6R.forearm, 0.86)
+  addForearm(j3, m, vecLength(j4Def.offset) / BASE6R.forearm, profileScale.forearmThickness)
 
   const j4Pivot = new Group()
   j4Pivot.position.set(...j4Def.offset)
@@ -610,12 +565,13 @@ function addWristPitch(pivot: Group, m: RobotMaterials, t = 1): void {
 }
 
 function addWristLink(j5: Group, m: RobotMaterials, sx: number, t: number): void {
-  j5.add(roundedBox(0.075 * sx, 0.076 * t, 0.072 * t, 0.017 * t, m.shell, [0.043 * sx, 0, 0]))
+  // 腕节块向 J6 侧收窄/变薄，给腕部俯仰留出真实转动空间；仍保留原有圆角风格与安装端面。
+  j5.add(roundedBox(0.065 * sx, 0.06 * t, 0.072 * t, 0.017 * t, m.shell, [0.048 * sx, 0, 0]))
   for (const side of [-1, 1]) {
-    j5.add(roundedBox(0.036 * sx, 0.052 * t, 0.006 * t, 0.003 * t, m.joint, [0.043 * sx, 0, side * 0.038 * t]))
-    j5.add(cylinderAlong(0.0055 * t, 0.0055 * t, 0.006 * t, 'z', m.metal, [0.043 * sx, 0.022 * t, side * 0.042 * t]))
+    j5.add(roundedBox(0.032 * sx, 0.04 * t, 0.006 * t, 0.003 * t, m.joint, [0.048 * sx, 0, side * 0.038 * t]))
+    j5.add(cylinderAlong(0.0055 * t, 0.0055 * t, 0.006 * t, 'z', m.metal, [0.048 * sx, 0.018 * t, side * 0.042 * t]))
   }
-  j5.add(box(0.037 * sx, 0.006 * t, 0.048 * t, m.accent, [0.043 * sx, 0.04 * t, 0]))
+  j5.add(box(0.032 * sx, 0.004 * t, 0.048 * t, m.accent, [0.048 * sx, 0.0325 * t, 0]))
 }
 
 /**
@@ -642,12 +598,11 @@ function addFlangeAndGripper(
   gripper.name = 'AXIS parallel gripper'
   mount.add(gripper)
 
-  const palm = roundedBox(0.064, 0.094, 0.148, 0.014, m.joint, [0.05, 0, 0])
+  // 掌块沿工具轴缩短、后端不侵入腕节；导轨让出 96 mm 长条及 64 mm 高工件。
+  const palm = roundedBox(0.048, 0.094, 0.148, 0.014, m.joint, [0.042, 0, 0])
   gripper.add(palm)
-  gripper.add(roundedBox(0.009, 0.054, 0.1, 0.004, m.secondary, [0.085, 0, 0]))
-  gripper.add(box(0.005, 0.013, 0.068, m.accent, [0.09, 0, 0]))
-  gripper.add(roundedBox(0.018, 0.028, 0.16, 0.004, m.metal, [0.094, 0.038, 0]))
-  gripper.add(roundedBox(0.016, 0.018, 0.16, 0.004, m.joint, [0.095, -0.038, 0]))
+  gripper.add(roundedBox(0.018, 0.016, 0.16, 0.004, m.metal, [0.074, 0.043, 0]))
+  gripper.add(roundedBox(0.016, 0.018, 0.16, 0.004, m.joint, [0.075, -0.043, 0]))
   for (const side of [-1, 1]) {
     gripper.add(roundedBox(0.04, 0.024, 0.018, 0.004, m.secondary, [0.048, 0.051, side * 0.055]))
     gripper.add(cylinderY(0.0075, 0.0075, 0.007, m.accent, [0.048, 0.064, side * 0.055], 16))

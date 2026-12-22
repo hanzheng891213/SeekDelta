@@ -3,8 +3,10 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import CatalogModal from './components/CatalogModal.vue'
 import InspectorPanel from './components/InspectorPanel.vue'
 import JointPanel from './components/JointPanel.vue'
+import LogModal from './components/LogModal.vue'
 import ObjectPanel from './components/ObjectPanel.vue'
 import SimulationStage from './components/SimulationStage.vue'
+import StageContextMenu, { type StageContextMenuTarget } from './components/StageContextMenu.vue'
 import TimelineDock from './components/TimelineDock.vue'
 import TopBar from './components/TopBar.vue'
 import UiIcon from './components/UiIcon.vue'
@@ -25,21 +27,27 @@ const {
   theme,
   source,
   isPlaying,
+  isSettling,
+  manualChecking,
   speed,
   visibility,
   visibleCount,
   target,
   targetFields,
   targetPresets,
-  ikFeedback,
+  solveFeedback,
   planState,
   planError,
   planRevision,
+  planDirty,
   planValidated,
+  operationLogs,
+  solveRuns,
   labelsVisible,
   safetyNotice,
   selectedId,
   selectionInvalid,
+  dragDeleteArmed,
   selectedAsset,
   selectionPosition,
   selectionOrientation,
@@ -65,17 +73,17 @@ const {
   togglePlay,
   resetSequence,
   seek,
+  solvePlan,
   setSpeed,
   onJointInput,
+  onJointDrag,
   resetManualHome,
   onTargetInput,
-  solveTarget,
   applyTargetPreset,
   toggleVisibility,
   setTheme,
   selectObject,
   clearSelection,
-  startRotation,
   beginDrag,
   moveDrag,
   endDrag,
@@ -90,9 +98,10 @@ const {
 const stageRef = ref<InstanceType<typeof SimulationStage> | null>(null)
 const { t, locale } = useI18n()
 const activeView = ref<CameraView>('iso')
-const axesVisible = ref(true)
 const trajectoryVisible = ref(false)
 const catalogCategory = ref<AssetCategory | null>(null)
+const stageMenu = ref<StageContextMenuTarget | null>(null)
+const logsOpen = ref(false)
 
 const views = computed<Array<{ key: CameraView; label: string; title: string }>>(() => [
   { key: 'iso', label: 'ISO', title: t('app.viewIso') },
@@ -120,12 +129,11 @@ const selectedAssetId = computed(() => {
   if (!id) return false
   return state.workpieces.some((asset) => asset.id === id) || state.obstacles.some((asset) => asset.id === id)
 })
-const selectedRotatable = computed(() => selectedAssetId.value || selectedId.value === 'target')
-
 const viewHeading = computed(() => {
   if (isManual.value) return t('app.manualHeading')
   if (planState.value === 'planning') return t('plan.statusPlanning')
   if (planState.value === 'settling') return t('plan.statusSettling')
+  if (planState.value === 'stale') return t('app.noPlanHeading')
   if (!currentStep.value) return t('app.noPlanHeading')
   return t('app.stepHeading', {
     index: pad2(currentStepIndex.value + 1),
@@ -145,6 +153,7 @@ const planStatusText = computed(() => {
   }
   if (planState.value === 'planning') return t('plan.statusPlanning')
   if (planState.value === 'settling') return t('plan.statusSettling')
+  if (planState.value === 'stale') return t('plan.statusStale')
   return t('plan.statusError', { reason: planReason.value })
 })
 
@@ -161,16 +170,19 @@ const planStatusTitle = computed(() => {
   if (planState.value === 'error' && planError.value) {
     return `${t('plan.errorPrefix', { reason: planReason.value })} ${planError.value.detail}`
   }
+  if (planState.value === 'stale') return t('plan.staleTitle')
   return planStatusText.value
 })
 
 const safetyText = computed(() => {
+  if (manualChecking.value) return t('safety.checking')
   if (safetyNotice.kind === 'blocked') return `${t('safety.blocked')} · ${safetyNotice.targets}`
   if (safetyNotice.kind === 'limit') return `${t('safety.limit')} · ${safetyNotice.joint}`
   return t('safety.normal')
 })
 
 const safetyTitle = computed(() => {
+  if (manualChecking.value) return t('safety.checking')
   if (safetyNotice.kind === 'blocked') return t('safety.blockedDetail', { targets: safetyNotice.targets })
   if (safetyNotice.kind === 'limit') {
     return t('safety.limitDetail', {
@@ -228,8 +240,8 @@ const selectionInfo = computed(() => {
       isTarget: false,
       isAsset: false,
       isConveyor: true,
-      rotatable: false,
-      orientation: null,
+      rotatable: true,
+      orientation: [0, state.conveyorYawDeg, 0] as [number, number, number],
       position: [
         (cell.value.conveyor.startX + cell.value.conveyor.endX) / 2,
         cell.value.conveyor.beltTopY,
@@ -287,7 +299,9 @@ const planValidationText = computed(() => {
 })
 
 const activeHint = computed(() => {
-  if (selectedRotatable.value) return t('app.hintRotateSelected')
+  if (selectedId.value === 'conveyor') return t('app.hintRotateConveyor')
+  if (selectedId.value === 'target') return t('app.hintRotateTarget')
+  if (selectedAssetId.value) return t('app.hintRotateSelected')
   return null
 })
 
@@ -302,11 +316,6 @@ function fmt(value: number, digits = 3): string {
 function selectView(view: CameraView): void {
   activeView.value = view
   stageRef.value?.setView(view)
-}
-
-function toggleAxes(): void {
-  axesVisible.value = !axesVisible.value
-  stageRef.value?.setAxesVisible(axesVisible.value)
 }
 
 function toggleTrajectory(): void {
@@ -345,7 +354,47 @@ function selectFromStage(id: string | null): void {
 }
 
 function handleRotateAsset(id: string): void {
-  startRotation(id)
+  // 左栏“旋转 90°”与舞台右键菜单语义一致：立即绕 Y 旋转 90°，而不是仅进入旋转模式。
+  selectObject(id)
+  rotateSelected(90, 'yaw')
+}
+
+function stageMenuTarget(id: string): StageContextMenuTarget | null {
+  if (id === 'conveyor') {
+    return { id, code: 'C-01', name: t('scene.conveyor.label'), kind: 'conveyor', x: 0, y: 0 }
+  }
+  const asset = state.workpieces.find((item) => item.id === id) ?? state.obstacles.find((item) => item.id === id)
+  if (!asset) return null
+  return {
+    id,
+    code: asset.code,
+    name: t(`assets.${asset.category}.${asset.kind}.name` as MessageKey),
+    kind: 'asset',
+    x: 0,
+    y: 0,
+  }
+}
+
+/** 舞台右键：只对资产（工件/障碍物）与传送带开放旋转/删除菜单。 */
+function handleStageContextMenu(id: string, x: number, y: number): void {
+  const target = stageMenuTarget(id)
+  if (!target) {
+    stageMenu.value = null
+    return
+  }
+  selectObject(id)
+  stageMenu.value = { ...target, x, y }
+}
+
+function handleStageRotate(id: string): void {
+  stageMenu.value = null
+  selectObject(id)
+  rotateSelected(90, 'yaw')
+}
+
+function handleStageDelete(id: string): void {
+  stageMenu.value = null
+  removeAsset(id)
 }
 
 function handleSelectRobot(id: string): void {
@@ -367,11 +416,15 @@ function isTypingTarget(target: EventTarget | null): boolean {
 }
 
 /**
- * 选中工件 / 障碍物 / 目标后的键盘旋转：←/→ 偏航、↑/↓ 俯仰、Shift+←/→ 翻滚。
+ * 键盘旋转：
+ * - 工件/障碍物：←/→ 绕 Z、↑/↓ 绕 X，每次 90°（一次翻一个面）；
+ * - 传送带：仅 ←/→ 绕 Y，每次 90°（四向），↑/↓ 忽略；
+ * - 目标点：仅 ←/→ 偏航 15°，保持精细调整。
  * 输入框、时间轴与滑块聚焦时不拦截；Esc 取消选择。
  */
 function onWindowKeyDown(event: KeyboardEvent): void {
   if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
+  if (logsOpen.value) return
   if (isTypingTarget(event.target)) return
   if (event.key === 'Escape') {
     if (selectedId.value) {
@@ -384,20 +437,43 @@ function onWindowKeyDown(event: KeyboardEvent): void {
   if (!id) return
   const isTarget = id === 'target'
   const isAsset = selectedAssetId.value
-  if (!isTarget && !isAsset) return
+  const isConveyor = id === 'conveyor'
+  if (!isTarget && !isAsset && !isConveyor) return
+  if (isConveyor) {
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault()
+      rotateSelected(90, 'yaw')
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault()
+      rotateSelected(-90, 'yaw')
+    }
+    return
+  }
+  if (isTarget) {
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault()
+      rotateSelected(15, 'yaw')
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault()
+      rotateSelected(-15, 'yaw')
+    }
+    return
+  }
   let axis: RotateAxis = 'yaw'
   let delta = 0
-  if (event.key === 'ArrowLeft') delta = 15
-  else if (event.key === 'ArrowRight') delta = -15
-  else if (event.key === 'ArrowUp') {
+  if (event.key === 'ArrowLeft') {
+    axis = 'roll'
+    delta = 90
+  } else if (event.key === 'ArrowRight') {
+    axis = 'roll'
+    delta = -90
+  } else if (event.key === 'ArrowUp') {
     axis = 'pitch'
-    delta = 15
+    delta = 90
   } else if (event.key === 'ArrowDown') {
     axis = 'pitch'
-    delta = -15
+    delta = -90
   } else return
-  if (event.shiftKey && axis === 'yaw') axis = 'roll'
-  if (isTarget && axis !== 'yaw') return
   event.preventDefault()
   rotateSelected(delta, axis)
 }
@@ -432,8 +508,9 @@ onBeforeUnmount(() => {
         <JointPanel
           :robot="robot"
           :joint-degrees="jointDegrees"
-          :disabled="isPlaying"
+          :disabled="isPlaying || isSettling"
           @input-joint="onJointInput"
+          @drag-joint="onJointDrag"
           @reset-home="resetManualHome"
         />
         <ObjectPanel
@@ -485,9 +562,8 @@ onBeforeUnmount(() => {
           @drag-move="moveDrag"
           @drag-end="endDrag"
           @rotate="handleRotate"
+          @context-menu="handleStageContextMenu"
         />
-
-        <div class="stage-vignette" aria-hidden="true"></div>
 
         <div class="stage-hud stage-hud--top-left">
           <div class="hud-kicker">
@@ -516,6 +592,17 @@ onBeforeUnmount(() => {
           >
             {{ planStatusText }}
           </div>
+          <button
+            type="button"
+            class="stage-solve-button"
+            :class="{ 'is-stale': planState === 'stale' }"
+            :disabled="planState === 'planning' || planState === 'settling'"
+            :title="t('plan.solveTitle')"
+            data-testid="solve-plan"
+            @click="solvePlan"
+          >
+            {{ t('plan.solve') }}
+          </button>
           <span
             v-if="planState === 'ready'"
             class="run-badge safety-badge"
@@ -532,6 +619,7 @@ onBeforeUnmount(() => {
             :title="safetyTitle"
             data-testid="safety-status"
             :data-kind="safetyNotice.kind"
+            :data-checking="manualChecking"
           >
             {{ safetyText }}
           </span>
@@ -553,17 +641,6 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <div class="stage-toolbar stage-toolbar--tools" role="group" :aria-label="t('app.overlaysAria')">
-            <button
-              type="button"
-              class="stage-tool stage-tool--icon"
-              :aria-pressed="axesVisible"
-              :title="t('app.axesTitle')"
-              data-testid="toggle-axes"
-              @click="toggleAxes"
-            >
-              <UiIcon name="axes" :size="14" />
-              {{ t('app.axes') }}
-            </button>
             <button
               type="button"
               class="stage-tool stage-tool--icon"
@@ -608,7 +685,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="activeHint" class="stage-hint" aria-hidden="true" data-testid="stage-hint">
-          <span class="hint-key">WHEEL / ←→↑↓</span> {{ activeHint }}
+          <span class="hint-key">{{ selectedId === 'conveyor' || selectedId === 'target' ? 'WHEEL / ←→' : 'WHEEL / ←→↑↓' }}</span> {{ activeHint }}
         </div>
         <div v-else class="stage-hint" aria-hidden="true" data-testid="stage-hint">
           <span class="hint-key">LMB</span> {{ t('app.hintRotate') }}
@@ -616,6 +693,16 @@ onBeforeUnmount(() => {
           <span class="hint-key">RMB</span> {{ t('app.hintPan') }}
           <span class="hint-sep">/</span>
           <span class="hint-key">WHEEL</span> {{ t('app.hintZoom') }}
+        </div>
+        <div
+          v-if="dragDeleteArmed"
+          class="stage-trash-note"
+          role="status"
+          aria-live="polite"
+          data-testid="drag-delete-indicator"
+        >
+          <UiIcon name="trash" :size="16" />
+          <span>{{ t('stage.deleteArmed') }}</span>
         </div>
 
         <div class="stage-corner stage-corner--tl" aria-hidden="true"></div>
@@ -630,14 +717,17 @@ onBeforeUnmount(() => {
         :target="target"
         :target-fields="targetFields"
         :target-presets="targetPresets"
-        :ik-feedback="ikFeedback"
+        :solve-feedback="solveFeedback"
+        :solve-disabled="planState === 'planning' || planState === 'settling'"
         :selection-info="selectionInfo"
         :selection-invalid="selectionInvalid"
         :robot="robot"
         :rotation-mode="Boolean(rotationMode) && rotationMode === selectedId"
+        :run-count="solveRuns.length"
         @update-target="onTargetInput"
         @apply-preset="applyTargetPreset"
-        @solve="solveTarget"
+        @solve="solvePlan"
+        @open-logs="logsOpen = true"
       />
     </main>
 
@@ -653,6 +743,7 @@ onBeforeUnmount(() => {
       :step-kind-label="stepKindLabel"
       :workpiece-label="workpieceLabel"
       :aperture-label="apertureLabel"
+      :can-play="planState === 'ready' && !planDirty"
       @toggle-play="togglePlay"
       @reset="handleReset"
       @seek="handleSeek"
@@ -665,6 +756,18 @@ onBeforeUnmount(() => {
       :max-grip-width="robot.gripper.maxGraspWidth"
       @close="catalogCategory = null"
       @add="handleCatalogAdd"
+    />
+    <LogModal
+      v-if="logsOpen"
+      :operations="operationLogs"
+      :runs="solveRuns"
+      @close="logsOpen = false"
+    />
+    <StageContextMenu
+      :menu="stageMenu"
+      @rotate="handleStageRotate"
+      @delete="handleStageDelete"
+      @close="stageMenu = null"
     />
   </div>
 </template>

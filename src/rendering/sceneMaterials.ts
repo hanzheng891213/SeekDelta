@@ -44,6 +44,10 @@ export class SceneMaterials {
     const material = new MeshStandardMaterial({
       roughness: 0.5,
       metalness: 0.35,
+      // 大面积平面（容器外壁 / 台面）在平行光下只有 1–2 个 8 位色阶的缓慢高光渐变，
+      // 量化后会变成斜向色带，看起来像多余阴影。标准材质默认开启屏幕空间抖动，
+      // 在 8 位输出前打散色阶边界；仍可被 options.dithering=false 显式关闭。
+      dithering: true,
       ...options,
       color: this.palette[role],
     })

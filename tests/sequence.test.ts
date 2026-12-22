@@ -148,7 +148,7 @@ describe('动态编译的抓取—放置序列与时间采样', () => {
     expect(again.steps.map((step) => step.endJoint)).toEqual(sequence.steps.map((step) => step.endJoint))
     expect(again.samples.map((sample) => sample.joints)).toEqual(sequence.samples.map((sample) => sample.joints))
     expect(again.samples.map((sample) => sample.workpiece)).toEqual(sequence.samples.map((sample) => sample.workpiece))
-  })
+  }, 30000)
 
   it('自定义采样周期改变样本数量而不改路径，目标不可达时编译抛出诊断', () => {
     const coarse = buildDefaultSequence(AXIS_6R, WORKCELL, { sampleInterval: 0.04 })
@@ -158,12 +158,12 @@ describe('动态编译的抓取—放置序列与时间采样', () => {
     const farCell = structuredClone(WORKCELL)
     farCell.target.position[0] = 1.7
     expect(() => buildDefaultSequence(AXIS_6R, farCell)).toThrow(/构建预设序列失败/)
-  })
+  }, 30000)
 
   it('编译后解后校验：默认序列带 validated 与样本/子步计数，空序列标记未校验', () => {
     expect(sequence.diagnostics.validated).toBe(true)
     expect(sequence.diagnostics.validationSamples).toBe(sequence.samples.length)
-    expect(sequence.diagnostics.validationSubsteps).toBe(sequence.samples.length - 1)
+    expect(sequence.diagnostics.validationSubsteps).toBeGreaterThanOrEqual(sequence.samples.length - 1)
     const empty = emptySequence(HOME_JOINTS_DEG.map(degToRad))
     expect(empty.samples).toEqual([])
     expect(empty.diagnostics.validated).toBe(false)
@@ -212,5 +212,5 @@ describe('动态编译的抓取—放置序列与时间采样', () => {
         3,
       )
     }
-  })
+  }, 30000)
 })

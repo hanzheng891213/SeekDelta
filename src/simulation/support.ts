@@ -6,7 +6,7 @@ import {
   getWorkbenchRightEdge,
   type AssetInstance,
 } from '../domain/assets'
-import type { CellDefinition } from '../domain/cell'
+import { getConveyorFrame, type CellDefinition } from '../domain/cell'
 import type { Quat, Vec3 } from '../domain/math'
 import { obbAxes, type OBB } from './collision'
 
@@ -26,15 +26,17 @@ export interface WorldRay {
 }
 
 /**
- * 所有可承托物体的水平顶面：台面（随 Z 向宽度）、传送带（随传送带偏移）、料箱内底（随料箱偏移）
+ * 所有可承托物体的水平顶面：台面（随 Z 向宽度）、传送带（随传送带偏移与四向朝向）、料箱内底（随料箱偏移）
  * 与场景中其余物体的顶面。容器只参与碰撞、不参与支撑，因此不在列表中。
  * 传入派生 cell（`getCellForWidth` / `getCellForState`）即可让移动后的传送带/料箱与加宽台面生效。
+ * 传送带支撑面取 `getConveyorFrame(cell).beltBounds`（yaw 仅 90° 倍数，AABB 与旋转后带面精确一致）。
  */
 export function getSupportSurfaces(
   cell: CellDefinition,
   assets: readonly AssetInstance[],
   excludeAssetId?: string,
 ): SupportSurface[] {
+  const conveyor = getConveyorFrame(cell)
   const surfaces: SupportSurface[] = [
     {
       id: 'table',
@@ -48,11 +50,11 @@ export function getSupportSurfaces(
     {
       id: 'conveyor',
       kind: 'conveyor',
-      topY: cell.conveyor.beltTopY,
-      minX: cell.conveyor.startX,
-      maxX: cell.conveyor.endX,
-      minZ: cell.conveyor.centerZ - cell.conveyor.width / 2,
-      maxZ: cell.conveyor.centerZ + cell.conveyor.width / 2,
+      topY: conveyor.beltTopY,
+      minX: conveyor.beltBounds.minX,
+      maxX: conveyor.beltBounds.maxX,
+      minZ: conveyor.beltBounds.minZ,
+      maxZ: conveyor.beltBounds.maxZ,
     },
     {
       id: 'bin-floor',

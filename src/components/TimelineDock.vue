@@ -18,6 +18,7 @@ const props = defineProps<{
   stepKindLabel: string
   workpieceLabel: string
   apertureLabel: string
+  canPlay?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -89,6 +90,7 @@ const eyebrow = computed(() => {
 
 const playLabel = computed(() => {
   if (props.isPlaying) return t('timeline.pauseTask')
+  if (props.canPlay === false) return t('timeline.playSequence')
   if (props.isComplete) return t('timeline.replayTask')
   return props.isManual || props.steps.length === 0 ? t('timeline.playSequence') : t('timeline.playTask')
 })
@@ -154,6 +156,7 @@ function onKeyDown(event: KeyboardEvent): void {
           class="play-button"
           :aria-label="playLabel"
           :title="playLabel"
+          :disabled="canPlay === false"
           data-testid="transport-play"
           @click="emit('toggle-play')"
         >
@@ -331,30 +334,26 @@ function onKeyDown(event: KeyboardEvent): void {
   color: var(--color-on-accent);
   cursor: pointer;
   transition:
-    background-color var(--motion-fast) ease,
-    border-color var(--motion-fast) ease,
-    transform var(--motion-base) var(--ease-spring),
-    box-shadow var(--motion-base) ease;
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    transform var(--motion-fast) var(--ease-out);
 }
 
 .play-button:hover {
   background: var(--color-accent-hover);
   border-color: var(--color-accent-hover);
-  box-shadow: 0 5px 14px color-mix(in srgb, var(--color-accent) 26%, transparent);
-  transform: translateY(-2px) scale(1.03);
 }
 
-.play-button:hover .ui-icon {
-  transform: scale(1.08);
-}
-
-.play-button .ui-icon,
-.reset-button .ui-icon {
-  transition: transform var(--motion-base) var(--ease-spring);
+.play-button:disabled {
+  border-color: var(--color-border-default);
+  background: var(--color-surface-sunken);
+  color: var(--color-text-tertiary);
+  cursor: not-allowed;
+  transform: none;
 }
 
 .play-button:active {
-  transform: translateY(0) scale(0.95);
+  transform: scale(0.98);
   background: var(--color-accent-active);
 }
 
@@ -377,25 +376,20 @@ function onKeyDown(event: KeyboardEvent): void {
   color: var(--color-text-secondary);
   cursor: pointer;
   transition:
-    color var(--motion-fast) ease,
-    border-color var(--motion-fast) ease,
-    background-color var(--motion-fast) ease,
-    transform var(--motion-base) var(--ease-spring);
+    color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out),
+    transform var(--motion-fast) var(--ease-out);
 }
 
 .reset-button:hover {
   color: var(--color-accent);
   border-color: var(--color-accent-border);
   background: var(--color-accent-subtle);
-  transform: translateY(-1px);
-}
-
-.reset-button:hover .ui-icon {
-  transform: rotate(-32deg);
 }
 
 .reset-button:active {
-  transform: scale(0.93);
+  transform: scale(0.98);
 }
 
 .now-copy {
@@ -509,9 +503,9 @@ function onKeyDown(event: KeyboardEvent): void {
   border: 1px solid var(--color-border-subtle);
   background: var(--color-surface-sunken);
   transition:
-    border-color var(--motion-fast) ease,
-    background-color var(--motion-fast) ease,
-    opacity var(--motion-fast) ease;
+    border-color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out),
+    opacity var(--motion-fast) var(--ease-out);
 }
 
 .timeline-segment:hover {
@@ -538,7 +532,7 @@ function onKeyDown(event: KeyboardEvent): void {
   bottom: 0;
   left: 0;
   background: var(--color-accent-subtle);
-  transition: width 80ms linear;
+  transition: width var(--motion-fast) linear;
 }
 
 .timeline-segment.is-done .segment-fill {
@@ -644,20 +638,19 @@ function onKeyDown(event: KeyboardEvent): void {
   font-size: 9.5px;
   cursor: pointer;
   transition:
-    color var(--motion-fast) ease,
-    border-color var(--motion-fast) ease,
-    background-color var(--motion-fast) ease,
-    transform var(--motion-base) var(--ease-spring);
+    color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out),
+    transform var(--motion-fast) var(--ease-out);
 }
 
 .speed-button:hover {
   color: var(--color-text-primary);
   border-color: var(--color-border-default);
-  transform: translateY(-1px);
 }
 
 .speed-button:active {
-  transform: scale(0.95);
+  transform: scale(0.98);
 }
 
 .speed-button[aria-pressed='true'] {
@@ -746,7 +739,7 @@ function onKeyDown(event: KeyboardEvent): void {
     border-bottom: 1px solid var(--color-border-subtle);
     transition:
       padding-bottom var(--motion-base) var(--ease-out),
-      border-color var(--motion-fast) ease;
+      border-color var(--motion-fast) var(--ease-out);
   }
 
   .timeline-dock.is-mobile-collapsed .transport-block {

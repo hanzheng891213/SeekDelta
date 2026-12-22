@@ -147,7 +147,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown))
   justify-content: center;
   padding: 28px;
   background: var(--color-overlay);
-  backdrop-filter: blur(7px);
 }
 
 .catalog-dialog {
@@ -217,6 +216,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown))
   font-size: 25px;
   line-height: 1;
   cursor: pointer;
+  transition:
+    color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out);
 }
 
 .catalog-close:hover,
@@ -224,6 +227,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown))
   border-color: var(--color-accent);
   background: var(--color-accent-subtle);
   color: var(--color-accent);
+}
+
+.catalog-close:active {
+  background: var(--color-surface-active);
 }
 
 .catalog-grid {
@@ -246,14 +253,22 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown))
   font-family: inherit;
   text-align: left;
   cursor: pointer;
-  transition: border-color 140ms ease, background 140ms ease, transform 140ms ease;
+  transition:
+    border-color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out),
+    transform var(--motion-fast) var(--ease-out);
 }
 
 .catalog-card:hover,
 .catalog-card:focus-visible {
   border-color: var(--color-accent);
   background: var(--color-surface-hover);
-  transform: translateY(-2px);
+  transform: translateY(-1px);
+}
+
+.catalog-card:active {
+  transform: translateY(0) scale(0.98);
+  background: var(--color-surface-active);
 }
 
 .catalog-card:focus-visible {

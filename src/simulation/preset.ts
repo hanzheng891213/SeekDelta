@@ -4,6 +4,7 @@ import {
 } from '../domain/assets'
 import {
   WORKCELL,
+  getConveyorFrame,
   getTaskPoints,
   getWorkpieceRestPose,
   type CellDefinition,
@@ -43,18 +44,25 @@ export interface TargetFieldDefinition {
   decimals: number
 }
 
+/** X 向在作业区两侧预留的额外行程（m）；即使当前机型/场景用不到，也给目标位姿留出调整冗余。 */
+export const TARGET_X_RANGE_MARGIN = 0.45
+
 /**
  * 输入范围：基座坐标系，平移 m、方位角 deg；Y 下限为台面安全高度附近。
- * X/Z 随台面宽度与机械臂臂展动态扩展，这样目标既能放在工作台面上，也能被广域 6R 放到更远处。
+ * X 不再被当前臂展或台面边缘夹窄：取作业区映射到基座系后的范围并向两侧各留 0.45 m 冗余，
+ * 同时至少超出该机型臂展 0.5 m。Z 仍随台面宽度扩展。超出臂展/可支撑面的具体目标由求解器给出失败诊断。
  */
 export function getTargetFields(cell: CellDefinition, robot: RobotDefinition = AXIS_6R): TargetFieldDefinition[] {
   const baseX = cell.robotBase[0]
   const baseZ = cell.robotBase[2]
-  const leftEdge = cell.workbench.centerX - cell.workbench.topSize[0] / 2
-  const rightEdge = cell.workbench.centerX + cell.workbench.topSize[0] / 2
   const halfDepth = cell.workbench.topSize[2] / 2
-  const xMin = Math.max(0.15, round2(leftEdge + 0.06 - baseX))
-  const xMax = Math.max(xMin + 0.05, round2(Math.min(rightEdge - 0.06 - baseX, robot.reachRadius - 0.04)))
+  const xMin = round2(cell.workArea.minX - baseX - TARGET_X_RANGE_MARGIN)
+  const xMax = round2(
+    Math.max(
+      cell.workArea.maxX - baseX + TARGET_X_RANGE_MARGIN,
+      robot.reachRadius + 0.5,
+    ),
+  )
   const zMin = round2(-halfDepth + 0.06 - baseZ)
   const zMax = round2(halfDepth - 0.06 - baseZ)
   return [
@@ -92,14 +100,15 @@ export function getTargetPresets(cell: CellDefinition, active?: AssetInstance | 
   const rest = getWorkpieceRestPose(cell)
   const pickWorld = active?.position ?? rest.bin
   const pickYaw = active ? yawDegFromQuaternion(active.quaternion) : PICK_YAW_DEG
-  // 传送带可移动：放置位预设在带面起点附近取一个随带体移动的落点，z 跟随带中心。
-  // 起点 +0.16 m 在默认传送带下即 0.20 m（与原默认目标一致），移动后仍落在 6R / 6RW / 7R 可达范围。
-  const placeX = Math.min(cell.conveyor.endX - 0.15, cell.conveyor.startX + 0.16)
-  const placeWorld: Vec3 = [
-    placeX,
-    cell.conveyor.beltTopY + (activeDefinition?.dims[1] ?? cell.workpiece.size) / 2,
-    cell.conveyor.centerZ,
-  ]
+  // 传送带可移动、可四向旋转：放置位预设在带面起点附近取一个随带体平移/旋转的落点（带局部 along +0.16 m、across 0）。
+  // 起点 +0.16 m 在默认传送带下即 x=0.20（与原默认目标一致）；yaw=90/180/270 时随带体朝向换算世界坐标。
+  const frame = getConveyorFrame(cell)
+  const placeAlong = Math.min(frame.length - 0.15, 0.16)
+  const placeWorld: Vec3 = frame.point(
+    placeAlong,
+    frame.beltTopY + (activeDefinition?.dims[1] ?? cell.workpiece.size) / 2,
+    0,
+  )
   return [
     {
       key: 'pick',

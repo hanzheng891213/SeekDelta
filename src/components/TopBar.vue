@@ -127,14 +127,7 @@ function toggleTheme(): void {
   gap: 18px;
   height: 54px;
   padding: 0 18px;
-  background:
-    repeating-radial-gradient(
-      ellipse 130% 260% at 92% -60%,
-      transparent 0 15px,
-      color-mix(in srgb, var(--color-accent) 7%, transparent) 15px 16px,
-      transparent 16px 29px
-    ),
-    var(--topbar-bg);
+  background: var(--topbar-bg);
   color: var(--topbar-fg);
   border-bottom: 1px solid var(--color-border-subtle);
 }
@@ -292,13 +285,18 @@ function toggleTheme(): void {
   letter-spacing: 0.04em;
   cursor: pointer;
   transition:
-    color var(--motion-fast) ease,
-    border-color var(--motion-fast) ease,
-    background-color var(--motion-fast) ease;
+    color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out),
+    transform var(--motion-fast) var(--ease-out);
 }
 
 .lang-button:hover {
   color: var(--color-text-primary);
+}
+
+.lang-button:active {
+  transform: scale(0.98);
 }
 
 .lang-button[aria-pressed='true'] {
@@ -307,7 +305,7 @@ function toggleTheme(): void {
   color: var(--color-accent);
 }
 
-/* 极简主题按钮：34 px 方形，日 / 月图标 + 等高线径向纹理，禁用复杂拨块与回弹动画。 */
+/* 极简主题按钮：34 px 方形，日 / 月图标；禁用复杂拨块、纹理与回弹动画。 */
 .theme-switch {
   position: relative;
   display: inline-grid;
@@ -323,29 +321,10 @@ function toggleTheme(): void {
   color: var(--color-accent);
   cursor: pointer;
   transition:
-    background-color var(--motion-fast) ease,
-    border-color var(--motion-fast) ease,
-    color var(--motion-fast) ease;
-}
-
-.theme-switch::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  background:
-    repeating-radial-gradient(
-      circle at 82% 18%,
-      transparent 0 4px,
-      color-mix(in srgb, var(--color-accent) 26%, transparent) 4px 5px,
-      transparent 5px 8px
-    ),
-    repeating-radial-gradient(
-      circle at 14% 86%,
-      transparent 0 5px,
-      color-mix(in srgb, var(--color-accent) 18%, transparent) 5px 6px,
-      transparent 6px 9px
-    );
-  pointer-events: none;
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    transform var(--motion-fast) var(--ease-out);
 }
 
 .theme-switch:hover {
@@ -355,15 +334,11 @@ function toggleTheme(): void {
 
 .theme-switch:active {
   background: var(--color-surface-active);
+  transform: scale(0.98);
 }
 
 .theme-switch[aria-checked='true'] {
   border-color: var(--color-accent-border);
-}
-
-.theme-switch-icon {
-  position: relative;
-  z-index: 1;
 }
 
 .lang-button:focus-visible,

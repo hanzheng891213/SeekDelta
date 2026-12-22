@@ -1,11 +1,11 @@
 import {
   CanvasTexture,
-  ConeGeometry,
   CylinderGeometry,
   DoubleSide,
   Group,
   MeshBasicMaterial,
   MeshStandardMaterial,
+  OctahedronGeometry,
   PlaneGeometry,
   RingGeometry,
   type Material,
@@ -17,7 +17,7 @@ import {
   type AssetDefinition,
   type AssetInstance,
 } from '../domain/assets'
-import { getConveyorContainerLayout, type CellDefinition } from '../domain/cell'
+import { getConveyorContainerLayout, getConveyorFrame, type CellDefinition } from '../domain/cell'
 import type { Quat, Vec3 } from '../domain/math'
 import { quatFromTuple } from '../simulation/math'
 import {
@@ -71,48 +71,75 @@ export interface WorkcellObjects {
 export const LABEL_TOP_CLEARANCE = 0.075
 /** 目标圆环相对承托面的抬升量（m）。 */
 export const TARGET_RING_CLEARANCE = 0.004
-/** 目标箭头基准点相对被放置工件顶面的抬升量（m）。 */
-export const TARGET_ARROW_CLEARANCE = 0.2
+/** 目标菱形信标基准点（菱形中心）相对被放置工件顶面的抬升量（m）；较上一版 0.2 m 缩小 10%。 */
+export const TARGET_ARROW_CLEARANCE = 0.18
 /** 目标标签中心相对被放置工件顶面的抬升量（m）。 */
 export const TARGET_LABEL_CLEARANCE = 0.4
-/** 箭头锥尖相对箭头基准点向下的距离（m）；锥体高 0.09、中心在基准点。 */
-export const TARGET_ARROW_TIP_OFFSET = 0.045
-/** 箭杆顶端相对箭头基准点向上的距离（m）。 */
-export const TARGET_ARROW_TOP_OFFSET = 0.125
+/** 菱形信标赤道半径（半宽，m）：金色信标本体约 5.6 cm 宽 × 7.2 cm 高（较上一版缩小约 10%）。 */
+export const TARGET_BEACON_RADIUS = 0.028
+/** 菱形信标半高（m）：信标基准点上下各 0.036 m（较上一版 0.04 m 缩小 10%）。 */
+export const TARGET_BEACON_HALF_HEIGHT = 0.036
+/** 菱形信标底端相对信标基准点向下的距离（m）；保留旧字段名，改指菱形信标底端。 */
+export const TARGET_ARROW_TIP_OFFSET = TARGET_BEACON_HALF_HEIGHT
+/** 菱形信标顶端相对信标基准点向上的距离（m）；保留旧字段名，改指菱形信标顶端。 */
+export const TARGET_ARROW_TOP_OFFSET = TARGET_BEACON_HALF_HEIGHT
+/**
+ * 细竖杆底端相对圆环中心的抬升量（m）：杆悬在圆环上方、不落到底部，底部留出 5 cm 高度。
+ * 上一版杆底只抬升 2 mm 并带落地小轴座，几乎贴住环心；现在整根细杆从环心上方 5 cm 处起。
+ */
+export const TARGET_STEM_BOTTOM_CLEARANCE = 0.05
+/** 细竖杆半径（m）：较上一版 3.2 mm 缩小约 10%。 */
+export const TARGET_STEM_RADIUS = 0.0029
 /** `T-01 / TARGET` Sprite 半高（标签宽 0.4 m，宽高比 4:1）。 */
 export const TARGET_LABEL_HALF_HEIGHT = 0.05
-/** 目标箭头闪烁周期（s）与透明度范围。 */
+/** 目标信标闪烁周期（s）与透明度范围。 */
 export const TARGET_ARROW_PERIOD = 1.05
 export const TARGET_ARROW_MIN_OPACITY = 0.2
 export const TARGET_ARROW_MAX_OPACITY = 1
-/** 目标箭头与标签的水平坐标固定在目标局部 X=Z=0（即圆环正中心正上方）。 */
+/** 目标信标与标签的水平坐标固定在目标局部 X=Z=0（即圆环正中心正上方）。 */
 export const TARGET_ARROW_X = 0
 export const TARGET_ARROW_Z = 0
+/** 容器四角护柱截面边长（m）。 */
+export const CONTAINER_CORNER_POST_SIZE = 0.024
+/**
+ * 四角护柱相对容器外壁的外凸量（m）。
+ * 护柱外侧面不能与 bin 外壁落在同一平面：两套不同明暗的材质共面时会发生 Z-fighting，
+ * 在屏幕上就是沿四个竖角闪烁的黑白像素块。让护柱明确凸出 2 mm，由护柱稳定遮住外壁。
+ */
+export const CONTAINER_CORNER_POST_PROUD = 0.002
 
 export interface TargetMarkerLayout {
   /** 圆环所在局部 Y（相对目标中心；目标中心即被放置工件中心）。 */
   ringY: number
-  /** 箭头基准点局部 Y。 */
+  /** 细竖杆底端局部 Y：位于圆环中心上方 `TARGET_STEM_BOTTOM_CLEARANCE`（5 cm），与底部留出间隙。 */
+  stemBottomY: number
+  /** 菱形信标基准点（菱形中心）局部 Y；旧字段名 arrow 保留。 */
   arrowY: number
+  /** 菱形信标底端局部 Y（旧字段名 arrowTip 保留）。 */
   arrowTipY: number
+  /** 菱形信标顶端局部 Y（旧字段名 arrowTop 保留）。 */
   arrowTopY: number
   /** 标签中心 / 下缘局部 Y。 */
   labelY: number
   labelBottomY: number
+  /** 菱形信标基准点（旧字段名 arrow，布局上等价于信标中心）。 */
   arrow: Vec3
   label: Vec3
 }
 
 /**
  * 目标图标布局（相对目标世界位置 = 被放置工件中心；X/Z 即圆环中心）。
- * 圆环中心严格在局部 (0, ringY, 0)；箭头与标签在圆环正上方 X=Z=0，随支持半高整体平移。
+ * 圆环中心严格在局部 (0, ringY, 0)；菱形信标与标签在圆环正上方 X=Z=0，随支持半高整体平移。
+ * `arrow*` 字段保留旧名，现指向菱形信标（中心 / 底端 / 顶端）。
  */
 export function targetMarkerLayout(supportHalfHeight: number): TargetMarkerLayout {
   const h = Math.max(0, supportHalfHeight)
   const arrowY = h + TARGET_ARROW_CLEARANCE
   const labelY = h + TARGET_LABEL_CLEARANCE
+  const ringY = -h + TARGET_RING_CLEARANCE
   return {
-    ringY: -h + TARGET_RING_CLEARANCE,
+    ringY,
+    stemBottomY: ringY + TARGET_STEM_BOTTOM_CLEARANCE,
     arrowY,
     arrowTipY: arrowY - TARGET_ARROW_TIP_OFFSET,
     arrowTopY: arrowY + TARGET_ARROW_TOP_OFFSET,
@@ -123,7 +150,7 @@ export function targetMarkerLayout(supportHalfHeight: number): TargetMarkerLayou
   }
 }
 
-/** 箭头闪烁透明度：0.2–1.0，正弦周期 TARGET_ARROW_PERIOD（1.05 s）。 */
+/** 信标 / 竖杆闪烁透明度：0.2–1.0，正弦周期 TARGET_ARROW_PERIOD（1.05 s）。 */
 export function targetArrowOpacity(elapsed: number): number {
   const phase = (elapsed / TARGET_ARROW_PERIOD) * Math.PI * 2 - Math.PI / 2
   const unit = 0.5 + 0.5 * Math.sin(phase)
@@ -199,7 +226,7 @@ export function binFloorLayers(floor: number, height: number): BinFloorLayers {
   }
 }
 
-/** 容器计数牌（+Z 外表面）的世界布局；尺寸来自 `getConveyorContainerLayout(cell)`。 */
+/** 容器计数牌（容器局部 +Z 外表面）的世界布局；尺寸来自 `getConveyorContainerLayout(cell)`。 */
 export const CONTAINER_COUNT_PLATE = {
   width: 0.2,
   height: 0.125,
@@ -211,11 +238,14 @@ export const CONTAINER_COUNT_PLATE = {
 } as const
 
 export interface ContainerCountPlateLayout {
+  /** 牌面中心世界坐标（随传送带 yaw 绕 pivot 旋转）。 */
   center: Vec3
   width: number
   height: number
+  /** 牌面 / 容器绕世界 Y 的朝向四元数；yaw=0 时为 [0, 0, 0, 1]。 */
+  quaternion: Quat
   face: '+z'
-  /** 牌面位于容器外壁之外（z > 容器最大 z）。 */
+  /** 牌面位于容器局部 +Z 外壁之外（沿容器外法向凸出）。 */
   outsideFrontFace: boolean
   /** 牌面完全落在容器顶面以下、底面以上（不遮住 / 不被顶沿遮挡）。 */
   withinHeight: boolean
@@ -223,19 +253,21 @@ export interface ContainerCountPlateLayout {
 
 export function containerCountPlateLayout(cell: CellDefinition): ContainerCountPlateLayout {
   const layout = getConveyorContainerLayout(cell)
-  const center: Vec3 = [
-    layout.center[0],
-    layout.baseY + layout.size[1] * CONTAINER_COUNT_PLATE.heightRatio,
-    layout.center[2] + layout.size[2] / 2 + CONTAINER_COUNT_PLATE.surfaceOffset,
-  ]
+  const frame = getConveyorFrame(cell)
+  // 牌面挂容器 +Z 外壁：沿带方向 = 容器中心，跨带方向 = 容器半宽 + 凸出量；由 frame.point 换算世界坐标（含 yaw）。
+  const along = frame.length + cell.conveyor.container.offsetX
+  const across = layout.size[2] / 2 + CONTAINER_COUNT_PLATE.surfaceOffset
+  const center = frame.point(along, layout.baseY + layout.size[1] * CONTAINER_COUNT_PLATE.heightRatio, across)
+  const localCenter = frame.toLocal(center[0], center[2])
   const top = center[1] + CONTAINER_COUNT_PLATE.height / 2
   const bottom = center[1] - CONTAINER_COUNT_PLATE.height / 2
   return {
     center,
     width: CONTAINER_COUNT_PLATE.width,
     height: CONTAINER_COUNT_PLATE.height,
+    quaternion: [...frame.quaternion] as Quat,
     face: CONTAINER_COUNT_PLATE.face,
-    outsideFrontFace: center[2] > layout.center[2] + layout.size[2] / 2,
+    outsideFrontFace: localCenter.across > layout.size[2] / 2,
     withinHeight: bottom >= layout.baseY && top <= layout.baseY + layout.size[1],
   }
 }
@@ -364,12 +396,12 @@ export function createWorkcellObjects(materials: SceneMaterials, initialCell: Ce
     metalness: 0.18,
   })
 
-  // 固定几何只按初始 cell 构建一次；后续 cell 变化只做平移 / 宽度重建。
+  // 固定几何只按初始 cell 构建一次；后续 cell 变化只做平移 / 朝向 / 宽度重建。
   buildBin(bin, m, initialCell)
   bin.position.set(initialCell.bin.position[0], initialCell.bin.position[1], initialCell.bin.position[2])
 
   const conveyorRig = buildConveyor(conveyor, m, materials, initialCell)
-  conveyor.position.set(initialCell.conveyor.startX, 0, initialCell.conveyor.centerZ)
+  updateConveyorPose()
 
   const targetRig = buildTarget(target, m, materials)
 
@@ -416,12 +448,21 @@ export function createWorkcellObjects(materials: SceneMaterials, initialCell: Ce
     workAreaLabel.position.set(cell.workArea.minX + 0.86, 0.14, cell.workArea.maxZ - 0.13)
   }
 
+  /**
+   * 传送带整体绕 belt pivot 旋转：conveyor 组原点 = frame.pivot、rotation.y = yawRad；
+   * 子组 beltFrame 已把旧局部 x∈[0,length] 平移 -length/2，因此世界坐标 = point(along, y, across)。
+   */
+  function updateConveyorPose(): void {
+    const frame = getConveyorFrame(cell)
+    conveyor.position.set(frame.pivot[0], frame.pivot[1], frame.pivot[2])
+    conveyor.rotation.y = frame.yawRad
+  }
+
   function updateStaticLabelAnchors(): void {
-    conveyorLabel.position.set(
-      conveyor.position.x + conveyorRig.labelLocal[0],
-      conveyorRig.labelLocal[1],
-      conveyor.position.z + conveyorRig.labelLocal[2],
-    )
+    // 传送带标签挂在世界标签层：用带局部 along/across + frame.point 换算世界坐标，随 yaw 绕 pivot 旋转。
+    const frame = getConveyorFrame(cell)
+    const conveyorAnchor = frame.point(conveyorRig.labelAlong, conveyorRig.labelY, conveyorRig.labelAcross)
+    conveyorLabel.position.set(conveyorAnchor[0], conveyorAnchor[1], conveyorAnchor[2])
     const marker = targetMarkerWorld([target.position.x, target.position.y, target.position.z], targetSupportHalfHeight)
     targetLabel.position.set(marker.label[0], marker.label[1], marker.label[2])
   }
@@ -509,6 +550,7 @@ export function createWorkcellObjects(materials: SceneMaterials, initialCell: Ce
 
   ensureWorkbench()
   ensureWorkArea()
+  updateConveyorPose()
   updateStaticLabelAnchors()
   applyObjectVisibility()
 
@@ -522,9 +564,9 @@ export function createWorkcellObjects(materials: SceneMaterials, initialCell: Ce
     },
     setCell(nextCell: CellDefinition, assets: readonly AssetInstance[]): void {
       cell = nextCell
-      // 料箱 / 传送带（含容器）只更新 group 平移，不重建几何。
+      // 料箱 / 传送带（含容器、计数牌）只更新 group 平移与绕 pivot 的 yaw，不重建几何。
       bin.position.set(cell.bin.position[0], cell.bin.position[1], cell.bin.position[2])
-      conveyor.position.set(cell.conveyor.startX, 0, cell.conveyor.centerZ)
+      updateConveyorPose()
       ensureWorkbench()
       ensureWorkArea()
       applyAssetPoses(assets)
@@ -679,8 +721,10 @@ function buildBin(group: Group, m: CellMaterials, cell: CellDefinition): void {
 interface ConveyorRig {
   beltTexture: CanvasTexture
   countRig: ContainerCountTexture
-  /** `C-01 / OUTFEED` 标签相对传送带组的局部坐标。 */
-  labelLocal: Vec3
+  /** `C-01 / OUTFEED` 标签的带局部坐标：along 从带起点、across 相对带中心线（m）。 */
+  labelAlong: number
+  labelAcross: number
+  labelY: number
 }
 
 function buildConveyor(
@@ -689,10 +733,16 @@ function buildConveyor(
   materials: SceneMaterials,
   cell: CellDefinition,
 ): ConveyorRig {
-  const { startX, endX, centerZ, width, beltTopY } = cell.conveyor
-  const length = endX - startX
+  const frame = getConveyorFrame(cell)
+  const { length, width, beltTopY } = frame
   const centerX = length / 2
-  group.position.set(startX, 0, centerZ)
+
+  // beltFrame 保留旧局部坐标（x 从带起点 0 到带末端 length），只整体平移 -length/2：
+  // conveyor 组原点位于 pivot，绕 Y 旋转 yaw 后，旧局部 x 恰好映射到 point(along, y, across)。
+  const beltFrame = new Group()
+  beltFrame.name = 'Conveyor belt frame'
+  beltFrame.position.x = -length / 2
+  group.add(beltFrame)
 
   const railZ = width / 2 - 0.02
   const beltWidth = width - 0.075
@@ -707,37 +757,37 @@ function buildConveyor(
     metalness: 0.08,
     roughness: 0.84,
   })
-  group.add(box(length - 0.04, beltThickness, beltWidth, beltMaterial, [centerX, beltCenterY, 0], false, true))
+  beltFrame.add(box(length - 0.04, beltThickness, beltWidth, beltMaterial, [centerX, beltCenterY, 0], false, true))
 
   for (const side of [-1, 1]) {
-    group.add(roundedBox(length + 0.06, railHeight, 0.04, 0.012, m.benchEdge, [centerX, railCenterY, side * railZ]))
-    group.add(box(length - 0.16, 0.007, 0.004, m.accent, [centerX, beltTopY - 0.013, side * (railZ + 0.022)]))
-    group.add(roundedBox(length - 0.12, 0.008, 0.008, 0.003, m.joint, [centerX, beltTopY + 0.016, side * (railZ + 0.022)]))
+    beltFrame.add(roundedBox(length + 0.06, railHeight, 0.04, 0.012, m.benchEdge, [centerX, railCenterY, side * railZ]))
+    beltFrame.add(box(length - 0.16, 0.007, 0.004, m.accent, [centerX, beltTopY - 0.013, side * (railZ + 0.022)]))
+    beltFrame.add(roundedBox(length - 0.12, 0.008, 0.008, 0.003, m.joint, [centerX, beltTopY + 0.016, side * (railZ + 0.022)]))
     for (const x of [0.11, length - 0.11]) {
-      group.add(cylinderY(0.008, 0.008, 0.007, m.steel, [x, beltTopY + 0.022, side * railZ], 12))
+      beltFrame.add(cylinderY(0.008, 0.008, 0.007, m.steel, [x, beltTopY + 0.022, side * railZ], 12))
     }
     for (const x of [0.13, centerX, length - 0.13]) {
-      group.add(roundedBox(0.085, 0.022, 0.07, 0.007, m.joint, [x, 0.791, side * railZ]))
+      beltFrame.add(roundedBox(0.085, 0.022, 0.07, 0.007, m.joint, [x, 0.791, side * railZ]))
     }
   }
 
   for (const x of [0.025, length - 0.025]) {
-    group.add(cylinderAlong(0.046, 0.046, width - 0.09, 'z', m.steel, [x, beltTopY - 0.046, 0]))
+    beltFrame.add(cylinderAlong(0.046, 0.046, width - 0.09, 'z', m.steel, [x, beltTopY - 0.046, 0]))
   }
   for (const x of [centerX - 0.42, centerX, centerX + 0.42]) {
-    group.add(box(0.04, 0.022, beltWidth, m.benchFrame, [x, beltTopY - 0.057, 0]))
+    beltFrame.add(box(0.04, 0.022, beltWidth, m.benchFrame, [x, beltTopY - 0.057, 0]))
   }
 
   // 驱动 / 张紧单元移到容器之前的带侧，避免与末端收集容器穿插。
   const driveX = length - 0.28
   const driveZ = -railZ - 0.075
-  group.add(roundedBox(0.13, 0.14, 0.115, 0.016, m.joint, [driveX, 0.838, driveZ]))
-  group.add(cylinderAlong(0.056, 0.056, 0.105, 'z', m.steel, [driveX, 0.838, driveZ - 0.07]))
-  group.add(cylinderAlong(0.024, 0.024, 0.016, 'z', m.accent, [driveX, 0.838, driveZ - 0.13], 24))
+  beltFrame.add(roundedBox(0.13, 0.14, 0.115, 0.016, m.joint, [driveX, 0.838, driveZ]))
+  beltFrame.add(cylinderAlong(0.056, 0.056, 0.105, 'z', m.steel, [driveX, 0.838, driveZ - 0.07]))
+  beltFrame.add(cylinderAlong(0.024, 0.024, 0.016, 'z', m.accent, [driveX, 0.838, driveZ - 0.13], 24))
   for (const x of [driveX - 0.035, driveX + 0.035]) {
-    group.add(roundedBox(0.012, 0.11, 0.07, 0.006, m.benchFrame, [x, 0.836, driveZ - 0.005]))
+    beltFrame.add(roundedBox(0.012, 0.11, 0.07, 0.006, m.benchFrame, [x, 0.836, driveZ - 0.005]))
   }
-  group.add(
+  beltFrame.add(
     cableTube(
       [
         [driveX, 0.897, driveZ - 0.03],
@@ -749,18 +799,21 @@ function buildConveyor(
     ),
   )
 
-  const container = buildConveyorContainer(group, m, materials, cell)
+  const container = buildConveyorContainer(beltFrame, m, materials, cell)
   pruneSmallShadowCasters(group)
   return {
     beltTexture,
     countRig: container.countRig,
-    labelLocal: [centerX + 0.34, 1.0, -0.05],
+    labelAlong: centerX + 0.34,
+    labelAcross: -0.05,
+    labelY: 1.0,
   }
 }
 
 /**
  * 传送带末端固定收集容器：尺寸 / 位置来自 `getConveyorContainerLayout(cell)`，
- * 属于传送带组（随 group 平移）；+Z 外表面嵌 `OUT NN` 计数牌。
+ * 属于 beltFrame（随传送带平移 / 绕 pivot 旋转）；容器局部 +Z 外表面嵌 `OUT NN` 计数牌。
+ * 几何均用带局部坐标（带起点 x=0、带中心线 z=0）构建，yaw 由外层 conveyor 组旋转。
  */
 function buildConveyorContainer(
   group: Group,
@@ -770,7 +823,11 @@ function buildConveyorContainer(
 ): { countRig: ContainerCountTexture } {
   const layout = getConveyorContainerLayout(cell)
   const plateLayout = containerCountPlateLayout(cell)
-  const centerX = layout.center[0] - cell.conveyor.startX
+  const frame = getConveyorFrame(cell)
+  // center / plate.center 是世界坐标；用 frame.toLocal 逆变换回带局部坐标，yaw≠0 时也不会错位。
+  const centerLocal = frame.toLocal(layout.center[0], layout.center[2])
+  const plateLocal = frame.toLocal(plateLayout.center[0], plateLayout.center[2])
+  const centerX = centerLocal.along
   const baseY = layout.baseY
   const [length, height, width] = layout.size
   const wall = layout.wall
@@ -818,16 +875,19 @@ function buildConveyorContainer(
   )
 
   // 四角立柱。
+  const postHalf = CONTAINER_CORNER_POST_SIZE / 2
+  // 外凸 2 mm：外侧面严格位于 wall 外侧，避免与 bin 外壁共面产生 Z-fighting 闪点。
+  const postInset = postHalf - CONTAINER_CORNER_POST_PROUD
   for (const sx of [-1, 1]) {
     for (const sz of [-1, 1]) {
       group.add(
         roundedBox(
-          0.024,
+          CONTAINER_CORNER_POST_SIZE,
           height + 0.016,
-          0.024,
+          CONTAINER_CORNER_POST_SIZE,
           0.005,
           m.joint,
-          [centerX + sx * (length / 2 - 0.012), baseY + (height + 0.016) / 2, sz * (width / 2 - 0.012)],
+          [centerX + sx * (length / 2 - postInset), baseY + (height + 0.016) / 2, sz * (width / 2 - postInset)],
         ),
       )
     }
@@ -843,9 +903,10 @@ function buildConveyorContainer(
   // +Z 外表面计数牌：深色底板 + `OUT NN` 画布贴图平面（始终可见，不随标签显隐）。
   const countRig = createContainerCountTexture(materials, 0)
   const countMaterial = materials.basic('white', { map: countRig.texture, toneMapped: false })
-  const plateLocalX = plateLayout.center[0] - cell.conveyor.startX
-  const plateY = plateLayout.center[1]
-  const plateLocalZ = plateLayout.center[2] - cell.conveyor.centerZ
+  // 计数牌在带局部系中的位置（along, y, across）；随 beltFrame 绕 pivot 旋转，yaw≠0 仍贴在容器局部 +Z 外壁。
+  const plateLocalX = plateLocal.along
+  const plateY = baseY + height * CONTAINER_COUNT_PLATE.heightRatio
+  const plateLocalZ = plateLocal.across
   group.add(roundedBox(plateLayout.width + 0.012, plateLayout.height + 0.017, 0.008, 0.004, m.joint, [plateLocalX, plateY, plateLocalZ - 0.0046]))
   const plate = mesh(
     new PlaneGeometry(plateLayout.width, plateLayout.height),
@@ -943,66 +1004,91 @@ interface TargetRig {
 }
 
 /**
- * 目标图标：圆环中心严格位于目标 XZ（局部 0,0），悬浮向下箭头位于圆心正上方（局部 X=Z=0）。
- * 整个图标不继承目标偏航 / 倾斜；箭头使用独立材质按 0.2–1.0 透明度持续闪烁。
+ * 目标图标（参考反馈图二）：内环 + 分段外环 + 四向刻度落在目标 XZ（局部 0,0），
+ * 圆环上方的细竖杆（底端悬空、与环心留 5 cm）顶端是一枚缓慢自转的金色菱形信标
+ * （八面体，约 5.6 cm 宽 × 7.2 cm 高，较上一版缩小约 10%）。
+ * 整个图标不继承目标偏航 / 倾斜；信标与竖杆使用独立材质，按 0.2–1.0 透明度持续闪烁。
+ * 不再使用粗大锥形箭头。
  */
 function buildTarget(group: Group, m: CellMaterials, materials: SceneMaterials): TargetRig {
   const pulse = new Group()
   pulse.name = 'Target ring'
   group.add(pulse)
 
-  pulse.add(mesh(new RingGeometry(0.068, 0.074, 64), m.targetBasic, [0, 0.002, 0], [-Math.PI / 2, 0, 0], false, false))
+  // 内环：细金色实环。
+  pulse.add(mesh(new RingGeometry(0.0695, 0.074, 72), m.targetBasic, [0, 0.002, 0], [-Math.PI / 2, 0, 0], false, false))
+  // 分段外环：四段圆弧，缺口正好留给四向刻度。
   for (let index = 0; index < 4; index += 1) {
-    const arc = Math.PI / 2 - 0.36
-    const start = index * (Math.PI / 2) + 0.18
-    pulse.add(mesh(new RingGeometry(0.081, 0.085, 14, 1, start, arc), m.targetSoft, [0, 0.002, 0], [-Math.PI / 2, 0, 0], false, false))
+    const arc = Math.PI / 2 - 0.44
+    const start = index * (Math.PI / 2) + 0.22
+    pulse.add(mesh(new RingGeometry(0.0835, 0.089, 20, 1, start, arc), m.targetSoft, [0, 0.002, 0], [-Math.PI / 2, 0, 0], false, false))
   }
-  for (const [dx, dz] of [
-    [0.091, 0],
-    [-0.091, 0],
-    [0, 0.091],
-    [0, -0.091],
-  ]) {
-    pulse.add(box(0.012, 0.002, 0.003, m.targetBasic, [dx, 0.003, dz], false, false))
-    pulse.add(box(0.003, 0.002, 0.012, m.targetBasic, [dx, 0.003, dz], false, false))
+  // 最外圈细轨道，收住分段环与四向刻度。
+  pulse.add(mesh(new RingGeometry(0.094, 0.096, 72), m.targetSoft, [0, 0.001, 0], [-Math.PI / 2, 0, 0], false, false))
+  // 四向刻度：沿 ±X / ±Z 的径向短划，中心落在 0.102 m 处。
+  for (const [dx, dz, widthX, widthZ] of [
+    [1, 0, 0.016, 0.0036],
+    [-1, 0, 0.016, 0.0036],
+    [0, 1, 0.0036, 0.016],
+    [0, -1, 0.0036, 0.016],
+  ] as const) {
+    pulse.add(box(widthX, 0.002, widthZ, m.targetBasic, [dx * 0.102, 0.003, dz * 0.102], false, false))
   }
-  pulse.add(mesh(new PlaneGeometry(0.057, 0.004), m.targetSoft, [0, 0.003, 0.082], [-Math.PI / 2, 0, 0], false, false))
-  pulse.add(mesh(new PlaneGeometry(0.057, 0.004), m.targetSoft, [0, 0.003, -0.082], [-Math.PI / 2, 0, 0], false, false))
-  pulse.add(box(0.004, 0.002, 0.057, m.targetSoft, [0.082, 0.003, 0], false, false))
-  pulse.add(box(0.004, 0.002, 0.057, m.targetSoft, [-0.082, 0.003, 0], false, false))
 
-  // 独立闪烁材质：与圆环 / 其它目标元素共享主题色，但透明度由 update(elapsed) 单独驱动。
-  const arrowMaterial = materials.basic('target', {
+  // 独立闪烁材质：只读取 --scene-target；信标与竖杆共享透明度，圆环继续使用共享的 m.targetBasic / m.targetSoft。
+  const beaconMaterial = materials.basic('target', {
     transparent: true,
     opacity: TARGET_ARROW_MAX_OPACITY,
     depthWrite: false,
     side: DoubleSide,
     toneMapped: false,
   })
-  const arrow = new Group()
-  arrow.name = 'Target arrow'
-  group.add(arrow)
 
-  // 锥体高 0.09，中心在箭头基准点 → 锥尖在基准点下方 0.045；箭杆从 +0.045 到 +0.125。
-  const head = mesh(new ConeGeometry(0.036, 0.09, 28), arrowMaterial, [0, 0, 0], [Math.PI, 0, 0], false, false)
-  const shaft = mesh(new CylinderGeometry(0.011, 0.011, 0.08, 20), arrowMaterial, [0, 0.085, 0], [0, 0, 0], false, false)
-  head.userData.skipSelectionOverlay = true
-  shaft.userData.skipSelectionOverlay = true
-  head.renderOrder = 2
-  shaft.renderOrder = 2
-  arrow.add(head, shaft)
+  // 细竖杆：底端悬在圆环中心上方（留出 TARGET_STEM_BOTTOM_CLEARANCE），顶端连到菱形底端；
+  // 单位高度圆柱在 setPose 里按支持半高 scale.y，随环心上下移动。不再带落地轴座。
+  const stem = mesh(
+    new CylinderGeometry(TARGET_STEM_RADIUS, TARGET_STEM_RADIUS * 1.25, 1, 14),
+    beaconMaterial,
+    [0, 0, 0],
+    [0, 0, 0],
+    false,
+    false,
+  )
+  stem.name = 'Target stem'
+  stem.userData.skipSelectionOverlay = true
+  stem.renderOrder = 2
+  // 竖杆不跟圆环一起缩放：缩放脉动不会在杆顶与菱形底端之间拉出缝隙。
+  group.add(stem)
+
+  // 菱形信标：八面体沿 Y 拉伸成菱形，中心 = layout.arrow；绕 Y 自转。
+  const beacon = new Group()
+  beacon.name = 'Target beacon'
+  group.add(beacon)
+  const diamondGeometry = new OctahedronGeometry(TARGET_BEACON_RADIUS, 0)
+  diamondGeometry.scale(1, TARGET_BEACON_HALF_HEIGHT / TARGET_BEACON_RADIUS, 1)
+  const diamond = mesh(diamondGeometry, beaconMaterial, [0, 0, 0], [0, Math.PI / 4, 0], false, false)
+  diamond.name = 'Target beacon diamond'
+  diamond.userData.skipSelectionOverlay = true
+  diamond.renderOrder = 2
+  beacon.add(diamond)
   pruneSmallShadowCasters(group)
 
   return {
     setPose(supportHalfHeight: number): void {
       const layout = targetMarkerLayout(supportHalfHeight)
       pulse.position.y = layout.ringY
-      arrow.position.set(layout.arrow[0], layout.arrow[1], layout.arrow[2])
+      beacon.position.set(layout.arrow[0], layout.arrow[1], layout.arrow[2])
+      // 竖杆：底端 = 环心上方 5 cm（与底部留空），顶端 = 菱形底端（arrowTipY）；随支持半高伸缩。
+      const stemBottom = layout.stemBottomY
+      const stemHeight = Math.max(0.02, layout.arrowTipY - stemBottom)
+      stem.scale.y = stemHeight
+      stem.position.y = stemBottom + stemHeight / 2
     },
     update(elapsed: number): void {
       const scale = 1 + 0.035 * Math.sin(elapsed * 2.4)
       pulse.scale.setScalar(scale)
-      arrowMaterial.opacity = targetArrowOpacity(elapsed)
+      beacon.rotation.y = elapsed * 0.85
+      beaconMaterial.opacity = targetArrowOpacity(elapsed)
     },
   }
 }

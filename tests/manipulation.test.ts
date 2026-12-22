@@ -171,6 +171,30 @@ describe('世界轴旋转辅助', () => {
     expect(oldPose.position[1]).toBeCloseTo(tableY + cube45Half + ROTATION_CLEARANCE, 10)
   })
 
+  it('支撑面随传送带朝向更新：yaw=90 带面承托俯仰抬升，旧带面点位回落到台面', () => {
+    // 1.5 m 台面下 yaw=90 的合法落位：带面 x∈[0.53,0.87]、z∈[-0.54,0.78]。
+    const rotated = getCellForWidth(WORKCELL, 1.5, { conveyorOffset: [0, -0.24], conveyorYawDeg: 90 })
+    // (0.70, 0.65) 在旋转后的带面上（cube 从带面高度出发，抬升后底面为 beltTopY + 0.012）。
+    const onRotatedBelt = cubeAt(0.7, beltY + cubeHalf, 0.65)
+    const rotatedPose = rotateAssetPose(onRotatedBelt, rotated, [onRotatedBelt], 'pitch', 45)
+    expect(rotatedPose.position[1]).toBeCloseTo(beltY + cube45Half + ROTATION_CLEARANCE, 10)
+    expect(bottomOf(onRotatedBelt, rotatedPose)).toBeCloseTo(beltY + ROTATION_CLEARANCE, 10)
+    // 默认传送带（z∈[0.19,0.53]）在该点之外，仅台面承托：从台面高度出发的立方体按台面抬升。
+    const onTableAtSamePoint = cubeAt(0.7, tableY + cubeHalf, 0.65)
+    const tablePose = rotateAssetPose(onTableAtSamePoint, WORKCELL, [onTableAtSamePoint], 'pitch', 45)
+    expect(tablePose.position[1]).toBeCloseTo(tableY + cube45Half + ROTATION_CLEARANCE, 10)
+    // 默认带面上的点 (1.20, 0.36)：默认场景按带面抬升；yaw=90 后不在带面 X 范围内，只按台面抬升。
+    const oldTablePoint = cubeAt(1.2, tableY + cubeHalf, 0.36)
+    const oldPointRotated = rotateAssetPose(oldTablePoint, rotated, [oldTablePoint], 'pitch', 45)
+    expect(oldPointRotated.position[1]).toBeCloseTo(tableY + cube45Half + ROTATION_CLEARANCE, 10)
+    const oldBeltPoint = cubeAt(1.2, beltY + cubeHalf, 0.36)
+    const oldPointBase = rotateAssetPose(oldBeltPoint, WORKCELL, [oldBeltPoint], 'pitch', 45)
+    expect(oldPointBase.position[1]).toBeCloseTo(beltY + cube45Half + ROTATION_CLEARANCE, 10)
+    // 偏航旋转不改变位置与高度（即使位于旋转后的带面上）。
+    const yawOnly = rotateAssetPose(onRotatedBelt, rotated, [onRotatedBelt], 'yaw', 90)
+    expect(yawOnly.position).toEqual(onRotatedBelt.position)
+  })
+
   it('旋转始终绕世界轴左乘：先偏航 90° 再俯仰 90° 时局部 X 轴指向世界 +Y', () => {
     const asset = createAssetInstance('tower', 1, [0.5, tableY + 0.17, -0.2], yawQuaternion(Math.PI / 2))
     const pitch = rotateAssetPose(asset, WORKCELL, [asset], 'pitch', 90)

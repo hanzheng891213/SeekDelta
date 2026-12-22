@@ -196,7 +196,7 @@ export interface ShadowCasterPruneLimits {
 
 /**
  * 只影响阴影 pass 的轻量优化：把微小 / 细长装饰件的 castShadow 关掉，主体块体仍正常投影。
- * 在 1024 阴影贴图（约 8.6 mm / texel）下，这些零件原本也投不出可辨识的阴影。
+ * 在 2048 阴影贴图（约 4.3 mm / texel）下，这些零件原本也投不出可辨识的阴影。
  */
 export const SHADOW_CASTER_PRUNE_LIMITS: ShadowCasterPruneLimits = {
   maxSize: 0.03,

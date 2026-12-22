@@ -105,6 +105,67 @@ describe('统一主题色源', () => {
     }
   })
 
+  it('两套主题按各自明暗选择目标金色：blueprint #F7DD4E / #DFBB57，paper #FFC853 / #CEBD73', () => {
+    const expected: Record<(typeof THEME_NAMES)[number], Record<string, string>> = {
+      blueprint: { 'scene-target': '#f7dd4e', 'scene-target-dim': '#dfbb57' },
+      paper: { 'scene-target': '#ffc853', 'scene-target-dim': '#cebd73' },
+    }
+    for (const theme of THEME_NAMES) {
+      const tokens = parseTokens(theme)
+      for (const [name, value] of Object.entries(expected[theme])) {
+        expect(resolveToken(tokens, name).toLowerCase(), `${theme} --${name}`).toBe(value)
+      }
+    }
+    // 2026-12-21 外部配色更新后不再要求两主题同色：深色舞台用亮金，浅色舞台用暖金。
+    expect(resolveToken(parseTokens('paper'), 'scene-target')).not.toBe(resolveToken(parseTokens('blueprint'), 'scene-target'))
+  })
+
+  it('轨迹使用独立于目标的青绿主线 + 反明暗描边；每个主题的关键场景底色上至少有一层达到 3:1', () => {
+    const expected: Record<(typeof THEME_NAMES)[number], { line: string; halo: string }> = {
+      blueprint: { line: '#5fffd7', halo: '#10171b' },
+      paper: { line: '#00b38c', halo: '#10171b' },
+    }
+    const backgrounds = [
+      'scene-stage-bg',
+      'scene-robot',
+      'scene-robot-secondary',
+      'scene-metal',
+      'scene-bench-top',
+      'scene-bench-edge',
+      'scene-floor',
+      'scene-bin',
+      'scene-robot-joint',
+      'scene-belt',
+    ]
+    for (const theme of THEME_NAMES) {
+      const tokens = parseTokens(theme)
+      expect(resolveToken(tokens, 'scene-trajectory').toLowerCase(), `${theme} --scene-trajectory`).toBe(expected[theme].line)
+      expect(resolveToken(tokens, 'scene-trajectory-halo').toLowerCase(), `${theme} --scene-trajectory-halo`).toBe(expected[theme].halo)
+      // 轨迹已与目标分色：不再是旧的 palette.target 金色。
+      expect(resolveToken(tokens, 'scene-trajectory')).not.toBe(resolveToken(tokens, 'scene-target'))
+      const line = parseColor(resolveToken(tokens, 'scene-trajectory'))
+      const halo = parseColor(resolveToken(tokens, 'scene-trajectory-halo'))
+      for (const name of backgrounds) {
+        const background = parseColor(resolveToken(tokens, name))
+        const best = Math.max(contrast(line, background), contrast(halo, background))
+        expect(best, `${theme} --scene-trajectory/halo on --${name} = ${best.toFixed(2)}`).toBeGreaterThanOrEqual(3)
+      }
+    }
+  })
+
+  it('桌面坐标轴 token 已移除（palette 与两套主题）', () => {
+    const tokens = Object.values(SCENE_PALETTE_TOKENS)
+    for (const removed of ['--scene-axis-x', '--scene-axis-y', '--scene-axis-z']) {
+      expect(tokens).not.toContain(removed)
+    }
+    for (const theme of THEME_NAMES) {
+      const parsed = parseTokens(theme)
+      expect([...parsed.keys()].filter((key) => key.startsWith('scene-axis')), theme).toEqual([])
+    }
+    // 源码不再引用坐标轴颜色变量（配色已随坐标轴一起删除）。
+    expect(themeCss).not.toContain('--scene-axis-')
+  })
+
   it('除去主题文件，组件、三维代码、入口 HTML 与静态资源不再保存颜色字面量', () => {
     const targets = ['src', 'css', 'public', 'index.html']
     const files: string[] = []

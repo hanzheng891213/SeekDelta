@@ -1,5 +1,5 @@
 import type { CellDefinition } from './cell'
-import { getWorkpieceRestPose } from './cell'
+import { getWorkpieceRestPose, normalizeConveyorYawDeg } from './cell'
 import { degToRad, type Quat, type Vec3 } from './math'
 
 export type AssetCategory = 'workpiece' | 'obstacle'
@@ -70,6 +70,8 @@ export interface WorkcellState {
   workbenchWidth: number
   /** 传送带在台面 XZ 上的附加平移（m），容器随传送带一起移动。 */
   conveyorOffset: [number, number]
+  /** 传送带绕 Y 轴的水平朝向（度）：仅 0/90/180/270；写入派生 cell 的 `conveyor.yawDeg`。 */
+  conveyorYawDeg: number
   /** 物料箱在台面 XZ 上的附加平移（m）。 */
   binOffset: [number, number]
   conveyorLocked: boolean
@@ -132,6 +134,7 @@ export function createInitialWorkcellState(cell: CellDefinition): WorkcellState 
   return {
     workbenchWidth: cell.workbench.topSize[2],
     conveyorOffset: [0, 0],
+    conveyorYawDeg: 0,
     binOffset: [0, 0],
     conveyorLocked: false,
     binLocked: false,
@@ -171,6 +174,8 @@ export function findAsset(state: WorkcellState, id: string): AssetInstance | nul
  */
 export type CellOffsets = {
   conveyorOffset?: readonly [number, number]
+  /** 传送带朝向（度，0/90/180/270）；缺省沿用 base 的 yawDeg（默认 0）。 */
+  conveyorYawDeg?: number
   binOffset?: readonly [number, number]
 }
 
@@ -201,6 +206,8 @@ export function getCellForWidth(
     cell.conveyor.endX += conveyorDx
     cell.conveyor.centerZ += conveyorDz
   }
+  // 朝向只绕皮带中心旋转：startX/endX/centerZ 保持未旋转基准位移，由 getConveyorFrame 换算世界坐标。
+  cell.conveyor.yawDeg = normalizeConveyorYawDeg(offsets.conveyorYawDeg ?? base.conveyor.yawDeg ?? 0)
   const [binDx, binDz] = offsets.binOffset ?? [0, 0]
   if (binDx !== 0 || binDz !== 0) {
     cell.bin.position[0] += binDx
@@ -214,10 +221,14 @@ export const getCellForWidthWithOffsets = getCellForWidth
 
 export function getCellForState(
   base: CellDefinition,
-  state: Pick<WorkcellState, 'workbenchWidth' | 'conveyorOffset' | 'binOffset'>,
+  state: Pick<WorkcellState, 'workbenchWidth' | 'conveyorOffset' | 'binOffset'> & {
+    /** 旧调用可省略，缺省按 0 处理。 */
+    conveyorYawDeg?: number
+  },
 ): CellDefinition {
   return getCellForWidth(base, state.workbenchWidth, {
     conveyorOffset: state.conveyorOffset,
+    conveyorYawDeg: state.conveyorYawDeg ?? 0,
     binOffset: state.binOffset,
   })
 }

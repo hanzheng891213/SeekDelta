@@ -18,12 +18,12 @@ html[data-theme="blueprint"] {
   color-scheme: dark;
 
   /* 01 · 表面 ------------------------------------------------------------- */
-  --color-canvas: #243b3b;             /* 应用外画布底色 */
-  --color-surface: #1f2d30;            /* 顶栏、侧栏、底栏等常规面板 */
-  --color-surface-raised: #1e3b3e;     /* 浮层、菜单、抬起的卡片 */
+  --color-canvas: #121b1b;             /* 应用外画布底色 */
+  --color-surface: #11181a;            /* 顶栏、侧栏、底栏等常规面板 */
+  --color-surface-raised: #1e3133;     /* 浮层、菜单、抬起的卡片 */
   --color-surface-sunken: #030303;     /* 内嵌区、输入槽、场景树底 */
-  --color-surface-hover: #16303b;      /* 悬停底色 */
-  --color-surface-active: #124048;     /* 按下、当前项底色 */
+  --color-surface-hover: #06233b;      /* 悬停底色 */
+  --color-surface-active: #06363f;     /* 按下、当前项底色 */
   --color-overlay: rgba(1, 4, 8, 0.72);/* 模态遮罩 */
 
   /* 02 · 文字 ------------------------------------------------------------- */
@@ -164,8 +164,10 @@ html[data-theme="blueprint"] {
   --scene-asset-warm: #e5b986;         /* 暖色工件的差异化材质 */
   --scene-selection: #56dcff;          /* 选中物体的外覆颜色遮罩 */
   --scene-invalid: #ff5d58;            /* 拖拽位置不合法时的红色遮罩 */
-  --scene-target: #E7B84A;             /* 目标点圆环、靶标、信标与目标轨道 */
-  --scene-target-dim: #937e45;         /* 目标辅助环、刻度、夹爪标记 */
+  --scene-target: #f7dd4e;             /* 目标点圆环、靶标、信标与目标轨道 */
+  --scene-target-dim: #dfbb57;         /* 目标辅助环、刻度、夹爪标记 */
+  --scene-trajectory: #5fffd7;         /* 动态规划 TCP 轨迹主线 */
+  --scene-trajectory-halo: #10171b;    /* 轨迹主线描边：压住浅色机体 / 台面，避免亮色主线被冲淡 */
   --scene-hazard: #E7B84A;             /* 障碍物警示斜纹的亮条 */
   --scene-hazard-ink: #071018;         /* 障碍物警示斜纹的暗条 */
   --scene-bin: #6d7978;                /* 物料箱外壁 */
@@ -179,9 +181,6 @@ html[data-theme="blueprint"] {
   --scene-area: #a2e6d5;               /* 作业区域边框、角标与刻线 */
   --scene-area-fill: #3e4b4a;          /* 作业区域半透明填充 */
   --scene-obstacle: #646f6f;           /* 障碍物块体 */
-  --scene-axis-x: #0b6497;             /* 基座系 X 轴与标签 */
-  --scene-axis-y: #8ec4c5;             /* 基座系 Y 轴与标签 */
-  --scene-axis-z: #4a5fe7;             /* 基座系 Z 轴与标签 */
   --scene-label: #ECF4FF;              /* 三维标签主文字 */
   --scene-label-muted: #abb3ba;        /* 三维编号与弱提示文字 */
   --scene-white: #FFFFFF;              /* 带贴图材质的白色混合系数 */
@@ -339,9 +338,11 @@ html[data-theme="paper"] {
   --scene-asset-warm: #c29358;         /* 暖色工件的差异化材质 */
   --scene-selection: #087fa6;          /* 选中物体的外覆颜色遮罩 */
   --scene-invalid: #c32c2c;            /* 拖拽位置不合法时的红色遮罩 */
-  --scene-target: #5fa38f;             /* 目标点圆环、靶标、信标与目标轨道 */
-  --scene-target-dim: #7dada0;         /* 目标辅助环、刻度、夹爪标记 */
-  --scene-hazard: #ffe14a;             /* 障碍物警示斜纹的亮条 */
+  --scene-target: #ffc853;             /* 目标点圆环、菱形信标与目标轨道（纸面主题暖金） */
+  --scene-target-dim: #cebd73;         /* 目标辅助环、刻度、竖杆与夹爪标记（纸面主题暗金） */
+  --scene-trajectory: #00b38c;         /* 动态规划 TCP 轨迹主线 */
+  --scene-trajectory-halo: #10171b;    /* 轨迹主线描边：深色描边在浅色台面/机体上形成清晰外缘，暗色关节由主线本身拉开对比 */
+  --scene-hazard: #ffed4a;             /* 障碍物警示斜纹的亮条 */
   --scene-hazard-ink: #11110E;         /* 障碍物警示斜纹的暗条 */
   --scene-bin: #b5c6bf;                /* 物料箱外壁 */
   --scene-bin-inside: #a7beb7;         /* 物料箱内底 */
@@ -354,9 +355,6 @@ html[data-theme="paper"] {
   --scene-area: #67B397;               /* 作业区域边框、角标与刻线 */
   --scene-area-fill: #9ab8b0;          /* 作业区域半透明填充 */
   --scene-obstacle: #b2c4bd;           /* 障碍物块体 */
-  --scene-axis-x: #0666b0;             /* 基座系 X 轴与标签 */
-  --scene-axis-y: #0D1B18;             /* 基座系 Y 轴与标签 */
-  --scene-axis-z: #3c3d81;             /* 基座系 Z 轴与标签 */
   --scene-label: #0D1B18;              /* 三维标签主文字 */
   --scene-label-muted: #1F4038;        /* 三维编号与弱提示文字 */
   --scene-white: #FFFFFF;              /* 带贴图材质的白色混合系数 */

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { IKFeedback } from '../composables/useWorkcell'
+import type { SolveFeedback } from '../composables/useWorkcell'
 import { useMobileDisclosure } from '../composables/useMobileDisclosure'
 import type { Vec3 } from '../domain/math'
 import type { RobotDefinition } from '../domain/robot'
@@ -37,19 +37,22 @@ const props = withDefaults(
     target: TargetFields
     targetFields: TargetFieldDefinition[]
     targetPresets: TargetPreset[]
-    ikFeedback: IKFeedback
+    solveFeedback: SolveFeedback
+    solveDisabled?: boolean
     selectionInfo: SelectionInfo | null
     selectionInvalid: boolean
     robot?: RobotDefinition
     rotationMode?: boolean
+    runCount?: number
   }>(),
-  { robot: undefined, rotationMode: false },
+  { robot: undefined, rotationMode: false, solveDisabled: false, runCount: 0 },
 )
 
 const emit = defineEmits<{
   (event: 'update-target', field: TargetField, value: number): void
   (event: 'apply-preset', key: TargetPresetKey): void
   (event: 'solve'): void
+  (event: 'open-logs'): void
 }>()
 
 const { t } = useI18n()
@@ -60,6 +63,7 @@ const selectionToggleLabel = computed(() => t(selectionExpanded.value ? 'panel.c
 const poseToggleLabel = computed(() => t(poseExpanded.value ? 'panel.collapse' : 'panel.expand', { label: t('inspector.tcpHeading') }))
 const targetToggleLabel = computed(() => t(targetExpanded.value ? 'panel.collapse' : 'panel.expand', { label: t('inspector.targetHeading') }))
 const isTargetCompact = computed(() => isMobile.value && !targetExpanded.value)
+const runCountDisplay = computed(() => (Number.isFinite(props.runCount) ? Math.max(0, Math.trunc(props.runCount)) : 0))
 
 const robotDef = computed<RobotWithCatalog | null>(() => (props.robot ?? null) as RobotWithCatalog | null)
 const robotDof = computed(() => robotDef.value?.dof ?? robotDef.value?.joints.length ?? 6)
@@ -110,7 +114,13 @@ const rotateHintText = computed(() => {
   const info = selection.value
   if (!info || !canRotate.value) return ''
   if (isRotating.value) return t('selection.rotateModeHint')
-  return t(info.isTarget ? 'selection.rotateHintTarget' : 'selection.rotateHint')
+  return t(
+    info.isTarget
+      ? 'selection.rotateHintTarget'
+      : info.isConveyor
+        ? 'selection.rotateHintConveyor'
+        : 'selection.rotateHint',
+  )
 })
 const dragHintText = computed(() => {
   const info = selection.value
@@ -135,8 +145,8 @@ const activePreset = computed<TargetPresetKey | null>(() => {
 })
 
 const feedbackIcon = computed(() => {
-  if (props.ikFeedback.tone === 'success') return 'check' as const
-  if (props.ikFeedback.tone === 'warning' || props.ikFeedback.tone === 'danger') return 'warn' as const
+  if (props.solveFeedback.tone === 'success') return 'check' as const
+  if (props.solveFeedback.tone === 'warning' || props.solveFeedback.tone === 'danger') return 'warn' as const
   return 'info' as const
 })
 
@@ -155,11 +165,6 @@ function fmt(value: number, digits: number): string {
 
 function fieldDisplay(field: TargetFieldDefinition, value: number): string {
   return fmt(value, field.decimals)
-}
-
-function rangePercent(field: TargetFieldDefinition): string {
-  const pct = ((props.target[field.key] - field.min) / (field.max - field.min)) * 100
-  return `--pct: ${Math.max(0, Math.min(100, pct))}%`
 }
 
 function readNumber(event: Event): number {
@@ -250,7 +255,6 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
                 :max="field.max"
                 :step="field.step"
                 :value="target[field.key]"
-                :style="rangePercent(field)"
                 :aria-label="t('inspector.targetFieldAria', { label: field.label, unit: field.unit })"
                 :data-testid="`target-${field.key}-range`"
                 @input="onRangeInput(field, $event)"
@@ -279,24 +283,30 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
         </div>
       </div>
 
-      <button type="button" class="solve-button" data-testid="solve-ik" @click="emit('solve')">
+      <button
+        type="button"
+        class="solve-button"
+        data-testid="solve-ik"
+        :disabled="solveDisabled"
+        @click="emit('solve')"
+      >
         <UiIcon name="target" :size="14" />
         <span>{{ t('inspector.solve') }}</span>
-        <span class="solve-button-code">SOLVE IK <i>→</i></span>
+        <span class="solve-button-code">{{ t('inspector.solveCode') }} <i>→</i></span>
       </button>
 
       <div
         class="ik-feedback"
-        :class="[`tone-${ikFeedback.tone}`, { 'is-compact': isTargetCompact }]"
+        :class="[`tone-${solveFeedback.tone}`, { 'is-compact': isTargetCompact }]"
         role="status"
         aria-live="polite"
         data-testid="ik-status"
-        :data-tone="ikFeedback.tone"
+        :data-tone="solveFeedback.tone"
       >
         <span class="feedback-icon"><UiIcon :name="feedbackIcon" :size="13" /></span>
         <div class="feedback-copy">
-          <strong>{{ ikFeedback.title }}</strong>
-          <p v-if="!isTargetCompact" :title="ikFeedback.detail">{{ ikFeedback.detail }}</p>
+          <strong>{{ solveFeedback.title }}</strong>
+          <p v-if="!isTargetCompact" :title="solveFeedback.detail">{{ solveFeedback.detail }}</p>
         </div>
       </div>
 
@@ -389,6 +399,8 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
               class="selection-orientation"
               data-testid="selection-orientation"
               :data-target="selectionInfo.isTarget ? 'true' : 'false'"
+              :data-ry="orientationDisplay?.ry ?? (selectionInfo.isTarget ? fmt(target.yawDeg, 1) : '')"
+              :data-conveyor-yaw="selectionInfo.isConveyor ? fmt(selectionInfo.orientation?.[1] ?? 0, 1) : undefined"
             >
               <span class="coord-caption">{{ t('selection.orientation') }}</span>
               <div v-if="selectionInfo.isTarget" class="selection-orientation-values">
@@ -510,6 +522,22 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
         </div>
       </div>
     </section>
+
+    <!-- 4 · 任务日志入口 -->
+    <button
+      type="button"
+      class="log-entry"
+      data-testid="open-logs"
+      aria-haspopup="dialog"
+      :aria-label="t('logs.openAria', { count: runCountDisplay })"
+      :title="t('logs.openTitle')"
+      @click="emit('open-logs')"
+    >
+      <UiIcon name="log" :size="14" />
+      <span class="log-entry-title">{{ t('logs.open') }}</span>
+      <span class="log-entry-count">{{ runCountDisplay }}</span>
+      <UiIcon name="chevronRight" :size="13" />
+    </button>
   </aside>
 </template>
 
@@ -679,11 +707,7 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 
 .target-range::-webkit-slider-runnable-track {
   height: 3px;
-  background: linear-gradient(
-    to right,
-    var(--color-accent) 0 var(--pct),
-    var(--color-border-subtle) var(--pct) 100%
-  );
+  background: var(--color-border-subtle);
 }
 
 .target-range::-webkit-slider-thumb {
@@ -698,7 +722,7 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
   box-shadow: 0 0 0 2px var(--color-surface-sunken);
   transform: rotate(45deg);
   transition:
-    transform var(--motion-fast) var(--ease-spring),
+    transform var(--motion-base) var(--ease-out),
     box-shadow var(--motion-fast) ease;
 }
 
@@ -816,6 +840,11 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 
 .solve-button:active {
   background: var(--color-accent-active);
+}
+
+.solve-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
 }
 
 .solve-button:focus-visible {
@@ -1034,6 +1063,79 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
   white-space: nowrap;
 }
 
+/* ------------------------------------------------------------ log entry */
+
+.log-entry {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+  width: 100%;
+  height: 34px;
+  padding: 0 9px 0 10px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 1px;
+  background: var(--color-surface-sunken);
+  color: var(--color-text-secondary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-fast) ease,
+    border-color var(--motion-fast) ease,
+    color var(--motion-fast) ease;
+}
+
+.log-entry > .ui-icon:first-child {
+  color: var(--color-accent);
+}
+
+.log-entry-title {
+  min-width: 0;
+  color: var(--color-text-primary);
+}
+
+.log-entry-count {
+  margin-left: auto;
+  color: var(--color-text-secondary);
+  font-family: var(--font-numeric);
+  font-size: 11px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.log-entry > .ui-icon:last-child {
+  color: var(--color-text-tertiary);
+  transition: color var(--motion-fast) ease;
+}
+
+.log-entry:hover {
+  border-color: var(--color-accent-border);
+  background: var(--color-accent-subtle);
+  color: var(--color-accent);
+}
+
+.log-entry:hover .log-entry-title {
+  color: var(--color-accent);
+}
+
+.log-entry:hover > .ui-icon:last-child {
+  color: var(--color-accent);
+}
+
+.log-entry:active {
+  transform: scale(0.98);
+}
+
+.log-entry:focus-visible {
+  outline: 2px solid var(--color-focus-ring);
+  outline-offset: 2px;
+}
+
 @media (max-width: 1024px) {
   .inspector {
     overflow: visible;
@@ -1044,6 +1146,16 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 
   .data-panel {
     padding: 10px 12px;
+  }
+
+  .log-entry {
+    height: 42px;
+    padding: 0 11px 0 12px;
+    font-size: 12px;
+  }
+
+  .log-entry-count {
+    font-size: 12px;
   }
 
   .data-panel.is-body-collapsed .section-heading {
@@ -1127,6 +1239,15 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 
   .data-panel {
     padding: 6px 9px 7px;
+  }
+
+  .log-entry {
+    height: 27px;
+    font-size: 10.5px;
+  }
+
+  .log-entry-count {
+    font-size: 10.5px;
   }
 
   .data-panel .section-heading {
@@ -1289,6 +1410,17 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 
   .pose-note {
     display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .log-entry,
+  .log-entry > .ui-icon:last-child {
+    transition: none;
+  }
+
+  .log-entry:active {
+    transform: none;
   }
 }
 </style>

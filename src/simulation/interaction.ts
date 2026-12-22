@@ -99,6 +99,24 @@ export function isAssetOffWorkbench(asset: AssetInstance, cell: CellDefinition):
   return bottom < cell.tableTopY - OFF_WORKBENCH_DROP_TOLERANCE
 }
 
+/**
+ * 拖拽指针（已投影到台面高度）是否位于工作台 XZ 矩形之外。
+ * 台面外的区域是删除投放区：调用方在拖拽资产时用它决定“松开删除”，目标/固定设备不适用。
+ */
+export function isPointOutsideWorkbench(
+  x: number,
+  z: number,
+  cell: CellDefinition,
+  tolerance = 0,
+): boolean {
+  return (
+    x < getWorkbenchLeftEdge(cell) - tolerance ||
+    x > getWorkbenchRightEdge(cell) + tolerance ||
+    z < getWorkbenchBackEdge(cell) - tolerance ||
+    z > getWorkbenchFrontEdge(cell) + tolerance
+  )
+}
+
 export interface TargetDragResult {
   hoverPosition: Vec3
   restPosition: Vec3

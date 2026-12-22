@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { createAssetInstance, getCellForWidth } from '../src/domain/assets'
-import { WORKCELL, getConveyorContainerLayout } from '../src/domain/cell'
+import { WORKCELL, getConveyorContainerLayout, getConveyorFrame } from '../src/domain/cell'
 import { uprightCosine } from '../src/simulation/collision'
 import { AssetPhysicsWorld, simulateSettle } from '../src/simulation/physics'
 import { getSupportSurfaces } from '../src/simulation/support'
@@ -138,5 +138,62 @@ describe('浏览器内刚体物理：叠加、稳定支撑与越界倾倒', () =
     const oldPoses = oldWorld.simulate(480)
     expect(oldWorld.isSettled()).toBe(true)
     expect(oldPoses['P-02'].position[1]).toBeCloseTo(WORKCELL.tableTopY + 0.026, 2)
+  })
+
+  it('旋转后的传送带静态体生效：yaw=90 带面沿 Z 承托、旧带面位置落到台面；旋转后的容器挡住工件', () => {
+    // 1.5 m 台面下 yaw=90 的合法落位：pivot z≈0.12（z 偏移 -0.24）。带面 x∈[0.53,0.87]、z∈[-0.54,0.78]。
+    const rotated = getCellForWidth(WORKCELL, 1.5, { conveyorOffset: [0, -0.24], conveyorYawDeg: 90 })
+    const frame = getConveyorFrame(rotated)
+    expect(frame.pivot[2]).toBeCloseTo(0.12, 12)
+    const onNewBeltPos = frame.point(0.6, frame.beltTopY + 0.026 + 0.03, 0)
+    expect(onNewBeltPos[0]).toBeCloseTo(0.7, 12)
+    expect(onNewBeltPos[2]).toBeCloseTo(0.18, 12)
+    const onNewBelt = createAssetInstance('cube', 1, [...onNewBeltPos])
+    // 旧带面上的工件（x=1.2, z=0.36）：旋转 90° 后不在带面 x∈[0.53,0.87] 内，只能落到台面。
+    const onOldBelt = createAssetInstance('cube', 2, [1.2, WORKCELL.conveyor.beltTopY + 0.026 + 0.04, 0.36])
+    const beltWorld = new AssetPhysicsWorld(rotated, [onNewBelt, onOldBelt])
+    const beltPoses = beltWorld.simulate(480)
+    expect(beltWorld.isSettled()).toBe(true)
+    // 新带面承托：停在 0.86 + 0.026，X 保持带中心线 0.70，Z 保持 0.18。
+    expect(beltPoses['P-01'].position[1]).toBeCloseTo(WORKCELL.conveyor.beltTopY + 0.026, 2)
+    expect(beltPoses['P-01'].position[0]).toBeCloseTo(0.7, 2)
+    expect(beltPoses['P-01'].position[2]).toBeCloseTo(0.18, 2)
+    // 旧带面位置：没有带体，落到台面 0.78 + 0.026。
+    expect(beltPoses['P-02'].position[1]).toBeCloseTo(WORKCELL.tableTopY + 0.026, 2)
+    expect(beltPoses['P-02'].position[0]).toBeCloseTo(1.2, 2)
+    expect(beltPoses['P-02'].position[2]).toBeCloseTo(0.36, 2)
+
+    // 容器随 yaw=90 转到 [0.70, 0.93, -0.66]，顶面 1.08；旧容器位置 [1.48, 0.93, 0.36] 只剩台面。
+    expect(frame.container.center[0]).toBeCloseTo(0.7, 12)
+    expect(frame.container.center[2]).toBeCloseTo(-0.66, 12)
+    const onNewContainer = createAssetInstance('cube', 3, [0.7, frame.container.topY + 0.026 + 0.04, -0.66])
+    const onOldContainer = createAssetInstance('cube', 4, [1.48, frame.container.topY + 0.026 + 0.04, 0.36])
+    const containerWorld = new AssetPhysicsWorld(rotated, [onNewContainer, onOldContainer])
+    const containerPoses = containerWorld.simulate(480)
+    expect(containerWorld.isSettled()).toBe(true)
+    expect(containerPoses['P-03'].position[1]).toBeCloseTo(frame.container.topY + 0.026, 2)
+    expect(containerPoses['P-03'].position[0]).toBeCloseTo(0.7, 2)
+    expect(containerPoses['P-03'].position[2]).toBeCloseTo(-0.66, 2)
+    expect(containerPoses['P-04'].position[1]).toBeCloseTo(WORKCELL.tableTopY + 0.026, 2)
+    expect(containerPoses['P-04'].position[0]).toBeCloseTo(1.48, 2)
+    expect(containerPoses['P-04'].position[2]).toBeCloseTo(0.36, 2)
+  })
+
+  it('yaw=270 合法落位（z 偏移 -0.48）：带面沿 +Z 承托，容器位于 +Z 端', () => {
+    const rotated = getCellForWidth(WORKCELL, 1.5, { conveyorOffset: [0, -0.48], conveyorYawDeg: 270 })
+    const frame = getConveyorFrame(rotated)
+    expect(frame.pivot[2]).toBeCloseTo(-0.12, 12)
+    expect(frame.startCenter[2]).toBeCloseTo(-0.78, 12)
+    expect(frame.endCenter[2]).toBeCloseTo(0.54, 12)
+    expect(frame.container.center[2]).toBeCloseTo(0.66, 12)
+    // 放在带面 along=0.6（世界 z=-0.18）上方 0.03 m；yaw=270 时带面承托住。
+    const cubePos = frame.point(0.6, frame.beltTopY + 0.026 + 0.03, 0)
+    const cube = createAssetInstance('cube', 1, [...cubePos])
+    const world = new AssetPhysicsWorld(rotated, [cube])
+    const poses = world.simulate(480)
+    expect(world.isSettled()).toBe(true)
+    expect(poses['P-01'].position[1]).toBeCloseTo(WORKCELL.conveyor.beltTopY + 0.026, 2)
+    expect(poses['P-01'].position[0]).toBeCloseTo(0.7, 2)
+    expect(poses['P-01'].position[2]).toBeCloseTo(-0.18, 2)
   })
 })

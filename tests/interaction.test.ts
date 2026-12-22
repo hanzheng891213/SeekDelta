@@ -14,7 +14,7 @@ import {
   getWorkbenchRightEdge,
   yawQuaternion,
 } from '../src/domain/assets'
-import { WORKCELL } from '../src/domain/cell'
+import { WORKCELL, getConveyorFrame } from '../src/domain/cell'
 import { degToRad, type Vec3 } from '../src/domain/math'
 import { AXIS_6R, HOME_JOINTS_DEG } from '../src/domain/robot'
 import { assetOBB, buildStaticColliders, obbOverlaps } from '../src/simulation/collision'
@@ -25,6 +25,7 @@ import {
   findSpawnPose,
   findSpawnPosition,
   isAssetOffWorkbench,
+  isPointOutsideWorkbench,
   resolveAssetDragPosition,
   resolveTargetDragPosition,
 } from '../src/simulation/interaction'
@@ -125,6 +126,88 @@ describe('工作台射线拖拽与新增物体落点', () => {
     )
     expect(onOldBelt.onSupport).toBe(true)
     expect(onOldBelt.surfaceY).toBeCloseTo(tableY, 6)
+  })
+
+  it('支撑面随传送带四向朝向更新：yaw=90 时带面只覆盖旋转后的矩形，旧带面点与目标落点回落到台面', () => {
+    // 1.5 m 台面下 yaw=90 的合法落位：pivot z≈0.12（z 偏移 -0.24）；带面 x∈[0.53,0.87]、z∈[-0.54,0.78]。
+    const rotated = getCellForWidth(WORKCELL, 1.5, { conveyorOffset: [0, -0.24], conveyorYawDeg: 90 })
+    const frame = getConveyorFrame(rotated)
+    const surfaces = getSupportSurfaces(rotated, [])
+    const beltSurface = surfaces.find((surface) => surface.kind === 'conveyor')!
+    expect(beltSurface.topY).toBeCloseTo(beltY, 12)
+    expect(beltSurface.minX).toBeCloseTo(frame.beltBounds.minX, 12)
+    expect(beltSurface.maxX).toBeCloseTo(frame.beltBounds.maxX, 12)
+    expect(beltSurface.minZ).toBeCloseTo(frame.beltBounds.minZ, 12)
+    expect(beltSurface.maxZ).toBeCloseTo(frame.beltBounds.maxZ, 12)
+    expect(beltSurface.minX).toBeCloseTo(0.53, 12)
+    expect(beltSurface.maxX).toBeCloseTo(0.87, 12)
+    expect(beltSurface.minZ).toBeCloseTo(-0.54, 12)
+    expect(beltSurface.maxZ).toBeCloseTo(0.78, 12)
+
+    const cubeAsset = createAssetInstance('cube', 1, [0.7, beltY + 0.026, 0.65])
+    // 旋转后带面上的点 (0.70, 0.65)：命中带面（默认场景同点 z=0.65 在带外，只命中台面）。
+    const onRotatedBelt = resolveAssetDragPosition(
+      { origin: [0.7, 2, 0.65], direction: [0, -1, 0] },
+      cubeAsset,
+      surfaces,
+      rotated.tableTopY,
+    )
+    expect(onRotatedBelt.onSupport).toBe(true)
+    expect(onRotatedBelt.surfaceY).toBeCloseTo(beltY, 6)
+    expect(onRotatedBelt.position[1]).toBeCloseTo(beltY + 0.026 + 0.025, 6)
+    const onBaseAtSamePoint = resolveAssetDragPosition(
+      { origin: [0.7, 2, 0.65], direction: [0, -1, 0] },
+      cubeAsset,
+      getSupportSurfaces(WORKCELL, []),
+      tableY,
+    )
+    expect(onBaseAtSamePoint.onSupport).toBe(true)
+    expect(onBaseAtSamePoint.surfaceY).toBeCloseTo(tableY, 6)
+
+    // 默认传送带上的点 (1.20, 0.36)：在 yaw=90 后落到台面（带面 X 只到 0.87）。
+    const onOldBeltPoint = resolveAssetDragPosition(
+      { origin: [1.2, 2, 0.36], direction: [0, -1, 0] },
+      cubeAsset,
+      surfaces,
+      rotated.tableTopY,
+    )
+    expect(onOldBeltPoint.onSupport).toBe(true)
+    expect(onOldBeltPoint.surfaceY).toBeCloseTo(tableY, 6)
+    expect(onOldBeltPoint.position[1]).toBeCloseTo(tableY + 0.026 + 0.025, 6)
+    // 同一旧带面点在默认场景命中带面。
+    const onBaseBelt = resolveAssetDragPosition(
+      { origin: [1.2, 2, 0.36], direction: [0, -1, 0] },
+      cubeAsset,
+      getSupportSurfaces(WORKCELL, []),
+      tableY,
+    )
+    expect(onBaseBelt.surfaceY).toBeCloseTo(beltY, 6)
+
+    // 目标拖拽沿用同一套支撑面：旋转后的带面点可稳定放置到带面高度。
+    const targetOnRotatedBelt = resolveTargetDragPosition(
+      { origin: [0.7, 2, 0.65], direction: [0, -1, 0] },
+      cube,
+      -19.8,
+      surfaces,
+      rotated.tableTopY,
+      [0.2, 0.886, 0.36],
+    )
+    expect(targetOnRotatedBelt.onSupport).toBe(true)
+    expect(targetOnRotatedBelt.supported).toBe(true)
+    expect(targetOnRotatedBelt.surfaceY).toBeCloseTo(beltY, 6)
+    expect(targetOnRotatedBelt.restPosition[1]).toBeCloseTo(beltY + 0.026, 6)
+    // 旧带面点在旋转后落到台面（仍可稳定放在台面，但不再是带面高度）。
+    const targetOnOldBelt = resolveTargetDragPosition(
+      { origin: [1.2, 2, 0.36], direction: [0, -1, 0] },
+      cube,
+      -19.8,
+      surfaces,
+      rotated.tableTopY,
+      [0.2, 0.886, 0.36],
+    )
+    expect(targetOnOldBelt.onSupport).toBe(true)
+    expect(targetOnOldBelt.surfaceY).toBeCloseTo(tableY, 6)
+    expect(targetOnOldBelt.restPosition[1]).toBeCloseTo(tableY + 0.026, 6)
   })
 
   it('目标可稳定放在台面（含加宽扩展区与四角）、带面、箱底与其他物体顶面；越界不支持', () => {
@@ -409,5 +492,25 @@ describe('掉出工作台判定', () => {
         moved,
       ),
     ).toBe(false)
+  })
+
+  it('拖拽指针离开台面 XZ 区域即进入垃圾桶判定；区域内、边界内缩/容差与加宽 Z 均正确', () => {
+    const left = getWorkbenchLeftEdge(WORKCELL)
+    const right = getWorkbenchRightEdge(WORKCELL)
+    const back = getWorkbenchBackEdge(WORKCELL)
+    const front = getWorkbenchFrontEdge(WORKCELL)
+    expect(isPointOutsideWorkbench(0.2, 0, WORKCELL)).toBe(false)
+    expect(isPointOutsideWorkbench(left, 0, WORKCELL)).toBe(false)
+    expect(isPointOutsideWorkbench(left - 1e-3, 0, WORKCELL)).toBe(true)
+    expect(isPointOutsideWorkbench(right + 1e-3, 0, WORKCELL)).toBe(true)
+    expect(isPointOutsideWorkbench(0.2, back - 1e-3, WORKCELL)).toBe(true)
+    expect(isPointOutsideWorkbench(0.2, front + 1e-3, WORKCELL)).toBe(true)
+    // tolerance 只用于边界容差，不改变“台面外即删除”的默认严格边界。
+    expect(isPointOutsideWorkbench(left - 0.01, 0, WORKCELL, 0.02)).toBe(false)
+    expect(isPointOutsideWorkbench(left - 0.03, 0, WORKCELL, 0.02)).toBe(true)
+    // 加宽后的 Z 扩展区域可放置，默认 1.5 m 台面同一点视为台面外。
+    const wide = getCellForWidth(WORKCELL, 3.0)
+    expect(isPointOutsideWorkbench(0.2, 1.35, WORKCELL)).toBe(true)
+    expect(isPointOutsideWorkbench(0.2, 1.35, wide)).toBe(false)
   })
 })

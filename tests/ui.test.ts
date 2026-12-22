@@ -16,6 +16,27 @@ function expectBetween(haystack: string, first: string, second: string, message:
 }
 
 describe('响应式面板与控件契约', () => {
+  it('工业控制台不使用装饰性 CSS 渐变或弹簧过冲曲线', () => {
+    const files = [
+      'src/components/TopBar.vue',
+      'src/components/ObjectPanel.vue',
+      'src/components/JointPanel.vue',
+      'src/components/InspectorPanel.vue',
+      'src/components/TimelineDock.vue',
+      'src/components/SimulationStage.vue',
+      'src/components/CatalogModal.vue',
+      'src/components/StageContextMenu.vue',
+      'src/components/AssetPreview.vue',
+      'src/components/LogModal.vue',
+      'src/styles/app.css',
+    ]
+    for (const file of files) {
+      expect(read(file), `${file} 不应包含 CSS gradient`).not.toContain('gradient(')
+      expect(read(file), `${file} 不应包含 spring 过冲`).not.toContain('--ease-spring')
+      expect(read(file), `${file} 不应使用玻璃模糊`).not.toContain('backdrop-filter: blur')
+    }
+  })
+
   it('字体按钮已移除，排版采用固定字族', () => {
     const topbar = read('src/components/TopBar.vue')
     const messages = read('src/i18n/messages.ts')
@@ -110,15 +131,23 @@ describe('左栏：关节点动置顶、双列场景对象与机械臂选择器'
     expect(objectPanel).toContain("emit('toggle-lock', id)")
   })
 
-  it('资产行右键菜单为旋转 / 删除，组标题右键为新增 / 删除', () => {
+  it('资产行右键菜单为旋转 90° / 删除，组标题右键为新增 / 删除', () => {
     expect(objectPanel).toContain('data-testid="context-add"')
     expect(objectPanel).toContain('data-testid="context-rotate"')
     expect(objectPanel).toContain('data-testid="context-delete"')
-    expect(objectPanel).toContain("t('objects.contextRotate'")
+    // 旋转项文案为“旋转 90°”，语义为直接旋转：组件只派发 rotate-asset，由 App 执行 rotateSelected(90, 'yaw')。
+    expect(objectPanel).toContain("t('objects.contextRotate')")
+    expect(objectPanel).not.toContain("t('objects.contextRotate', {")
     expect(objectPanel).toContain("emit('rotate-asset', targetId)")
     expect(objectPanel).toContain('10 + itemCount * 32')
     expect(objectPanel).toContain('getBoundingClientRect()')
     expect(objectPanel).toContain('to="body"')
+    // 固定设备（传送带 / 物料箱）右键菜单仍保留锁定 / 解锁，不被资产菜单的旋转项影响。
+    expect(objectPanel).toContain('data-testid="context-toggle-lock"')
+    expect(objectPanel).toContain("if (id !== 'conveyor' && id !== 'bin') return")
+    expect(zh['objects.contextRotate']).toBe('旋转 90°')
+    expect(en['objects.contextRotate']).toBe('Rotate 90°')
+    expect(zh['objects.contextRotate']).not.toContain('15')
   })
 
   it('工作台宽度滑块 1.5–4.0，提示改为前后对称扩展且保持 2.80 m', () => {
@@ -219,7 +248,7 @@ describe('右栏：目标位姿 → 选中对象 → 末端位姿', () => {
   })
 })
 
-describe('顶栏：动态机械臂品牌与极简等高线主题按钮', () => {
+describe('顶栏：动态机械臂品牌与极简主题按钮', () => {
   const topbar = read('src/components/TopBar.vue')
 
   it('品牌显示 robot.shortName，SOLVER 显示 robot.dof DOF', () => {
@@ -230,12 +259,12 @@ describe('顶栏：动态机械臂品牌与极简等高线主题按钮', () => {
     expect(topbar).toContain('robot-brand')
   })
 
-  it('主题按钮为 34px 极简方形，保留 switch 语义，移除拨块 / 回弹 / 肋条', () => {
+  it('主题按钮为 34px 极简方形，保留 switch 语义，移除渐变纹理 / 拨块 / 回弹', () => {
     expect(topbar).toContain('data-testid="theme-switch"')
     expect(topbar).toContain('role="switch"')
     expect(topbar).toContain(':aria-checked="theme === \'paper\'"')
     expect(topbar).toMatch(/\.theme-switch\s*\{[^}]*width:\s*34px;[^}]*height:\s*34px;/s)
-    expect(topbar).toContain('repeating-radial-gradient')
+    expect(topbar).not.toContain('gradient(')
     expect(topbar).not.toContain('theme-switch-thumb')
     expect(topbar).not.toContain('theme-switch-ribs')
     expect(topbar).not.toContain('theme-switch-track')
@@ -311,6 +340,17 @@ describe('i18n：新增交互文案与 plan 错误码', () => {
       'joints.3r.passiveNote',
       'joints.7r.note',
       'joints.robotBadge',
+      'plan.solve',
+      'plan.solveTitle',
+      'plan.statusStale',
+      'plan.staleTitle',
+      'stage.contextRotate',
+      'stage.contextDelete',
+      'stage.contextMenuAria',
+      'stage.contextCloseTitle',
+      'app.hintRotateConveyor',
+      'app.hintRotateTarget',
+      'selection.rotateHintConveyor',
     ] as const
     for (const key of required) {
       expect(zh[key], `zh.${key}`).toBeTruthy()
@@ -326,5 +366,278 @@ describe('i18n：新增交互文案与 plan 错误码', () => {
     expect(en['app.planValidationFailed']).toContain('Collision check failed')
     expect(zh['objects.locked']).toBe('已锁定')
     expect(zh['objects.locked']).not.toBe(zh['objects.unlocked'])
+  })
+})
+
+describe('舞台右键菜单：StageContextMenu 组件契约', () => {
+  const menuPath = 'src/components/StageContextMenu.vue'
+  const menu = read(menuPath)
+
+  it('组件存在，Teleport 到 body，role=menu 与 testid / data-object-id 契约齐备', () => {
+    expect(existsSync(join(root, menuPath))).toBe(true)
+    expect(menu).toContain('<Teleport to="body">')
+    expect(menu).toContain('role="menu"')
+    expect(menu).toContain('data-testid="stage-context-menu"')
+    expect(menu).toContain(':data-object-id="menu.id"')
+    expect(menu).toContain('data-testid="stage-context-rotate"')
+    expect(menu).toContain('data-testid="stage-context-delete"')
+    expect(menu).toContain(':aria-label="menuAria"')
+    expect(menu).toContain("t('stage.contextMenuAria'")
+    expect(menu).toContain("t('stage.contextRotate')")
+    expect(menu).toContain("t('stage.contextDelete')")
+    expect(menu).toContain("t('stage.contextRotateAria'")
+    expect(menu).toContain("t('stage.contextDeleteAria'")
+    expect(menu).toContain("t('stage.contextCloseTitle')")
+    expect(menu).toContain('menu.code')
+    expect(menu).toContain('menu.name')
+  })
+
+  it('资产显示旋转 90° + 删除；传送带只显示旋转 90°（删除项受 canDelete 守卫）', () => {
+    expect(menu).toContain("kind: 'asset' | 'conveyor'")
+    expect(menu).toContain("const canDelete = computed(() => props.menu?.kind === 'asset')")
+    expect(menu).toContain('v-if="canDelete"')
+    const guardIndex = menu.indexOf('v-if="canDelete"')
+    const deleteIndex = menu.indexOf('data-testid="stage-context-delete"')
+    const rotateIndex = menu.indexOf('data-testid="stage-context-rotate"')
+    expect(guardIndex).toBeGreaterThanOrEqual(0)
+    expect(rotateIndex).toBeGreaterThanOrEqual(0)
+    // 旋转项始终渲染；删除项位于 canDelete 的模板分支内。
+    expect(rotateIndex).toBeLessThan(guardIndex)
+    expect(guardIndex).toBeLessThan(deleteIndex)
+    expect(menu).toContain("if (action === 'delete' && current.kind !== 'asset') return")
+    expect(menu).toContain('stage-context-item--danger')
+  })
+
+  it('props / emits 与父组件接线约定一致：rotate(id) / delete(id) / close()', () => {
+    expect(menu).toContain('export interface StageContextMenuTarget')
+    expect(menu).toContain('menu: StageContextMenuTarget | null')
+    expect(menu).toContain("(event: 'rotate', id: string): void")
+    expect(menu).toContain("(event: 'delete', id: string): void")
+    expect(menu).toContain("(event: 'close'): void")
+    expect(menu).toContain("if (action === 'rotate') emit('rotate', current.id)")
+    expect(menu).toContain("else emit('delete', current.id)")
+    expect(menu).toContain("emit('close')")
+    // 动作先派发、close 后派发，父组件可只在动作里执行旋转 / 删除。
+    expect(menu.indexOf("emit('rotate', current.id)")).toBeLessThan(
+      menu.indexOf("emit('close')", menu.indexOf('function choose')),
+    )
+    expect(menu.indexOf("emit('delete', current.id)")).toBeLessThan(
+      menu.indexOf("emit('close')", menu.indexOf('function choose')),
+    )
+  })
+
+  it('靠近视口边缘自动夹取：先估算上屏，再 nextTick 实测真实尺寸校正', () => {
+    expect(menu).toContain('nextTick')
+    expect(menu).toContain('window.innerWidth')
+    expect(menu).toContain('window.innerHeight')
+    expect(menu).toContain('getBoundingClientRect()')
+    expect(menu).toContain('clampToViewport(')
+    expect(menu).toContain('ESTIMATED_WIDTH')
+    expect(menu.indexOf('ESTIMATED_WIDTH')).toBeLessThan(menu.indexOf('getBoundingClientRect()'))
+    expect(menu).toContain(':style="{ left: `${position.left}px`, top: `${position.top}px` }"')
+  })
+
+  it('Esc / 外部 pointerdown / scroll / resize / blur 关闭，并支持键盘移动焦点', () => {
+    for (const eventName of ['pointerdown', 'scroll', 'resize', 'blur', 'keydown']) {
+      expect(menu, `缺少 ${eventName} 监听`).toContain(`window.addEventListener('${eventName}'`)
+    }
+    expect(menu).toContain("event.key === 'Escape'")
+    expect(menu).toContain("event.key === 'ArrowDown'")
+    expect(menu).toContain("event.key === 'ArrowUp'")
+    expect(menu).toContain("event.key === 'Home'")
+    expect(menu).toContain("event.key === 'End'")
+    expect(menu).toContain('role="menuitem"')
+    expect(menu).toContain('focusItemAt(0)')
+    expect(menu).toContain('removeEventListener')
+    // 捕获阶段处理 Esc 与方向键，避免同一次按键触发 App 的取消选中 / 舞台旋转。
+    expect(menu).toContain("window.addEventListener('keydown', onWindowKeyDown, true)")
+    expect(menu).toContain('event.stopPropagation()')
+    // 外部 pointerdown 判定菜单容器包含关系
+    expect(menu).toContain('root.contains(event.target)')
+  })
+})
+
+describe('样式：求解按钮、stale 徽标与舞台右键菜单', () => {
+  const css = read('src/styles/app.css')
+
+  it('.stage-solve-button 为主按钮：pointer-events:auto、主色填充、禁用态与焦点态', () => {
+    expect(css).toMatch(/\.stage-solve-button\s*\{[^}]*pointer-events:\s*auto;[^}]*\}/s)
+    expect(css).toMatch(
+      /\.stage-solve-button\s*\{[^}]*background:\s*var\(--stage-accent\);[^}]*color:\s*var\(--stage-on-accent\);/s,
+    )
+    expect(css).toMatch(/\.stage-solve-button:disabled\s*\{[^}]*cursor:\s*not-allowed;[^}]*\}/s)
+    expect(css).toMatch(/\.stage-solve-button:disabled\s*\{[^}]*opacity:\s*0\.[0-9]+;/s)
+    expect(css).toMatch(/\.stage-solve-button:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--stage-accent\);/s)
+  })
+
+  it('.stage-plan-badge.is-stale 使用 warning 主题 token', () => {
+    expect(css).toMatch(
+      /\.stage-plan-badge\.is-stale\s*\{[^}]*color:\s*var\(--hud-warning\);[^}]*border-color:\s*var\(--hud-warning-border\);[^}]*\}/s,
+    )
+  })
+
+  it('.stage-context-menu 含条目 / 危险项 / 分隔 / 焦点样式，且 app.css 不含颜色字面量', () => {
+    expect(css).toMatch(/\.stage-context-menu\s*\{[^}]*position:\s*fixed;[^}]*z-index:\s*\d+;/s)
+    expect(css).toMatch(
+      /\.stage-context-menu\s*\{[^}]*background:\s*var\(--color-surface-raised\);[^}]*box-shadow:\s*var\(--hud-shadow\);/s,
+    )
+    expect(css).toMatch(/\.stage-context-item\s*\{[^}]*display:\s*flex;[^}]*cursor:\s*pointer;/s)
+    expect(css).toMatch(/\.stage-context-item:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--color-focus-ring\);/s)
+    expect(css).toMatch(/\.stage-context-item--danger[^{]*\{[^}]*color:\s*var\(--color-danger\);/s)
+    expect(css).toMatch(/\.stage-context-separator\s*\{[^}]*background:\s*var\(--color-border-subtle\);/s)
+    expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(/)
+  })
+})
+
+describe('App：舞台 / 左栏菜单接线（旋转 90° 与删除）', () => {
+  const app = read('src/App.vue')
+
+  it('StageContextMenu 已接入：menu 绑定与 rotate / delete / close 三事件', () => {
+    expect(app).toContain("import StageContextMenu, { type StageContextMenuTarget } from './components/StageContextMenu.vue'")
+    expect(app).toContain('<StageContextMenu')
+    expect(app).toContain(':menu="stageMenu"')
+    expect(app).toContain('@rotate="handleStageRotate"')
+    expect(app).toContain('@delete="handleStageDelete"')
+    expect(app).toContain('@close="stageMenu = null"')
+    expect(app).toContain('@context-menu="handleStageContextMenu"')
+  })
+
+  it('左栏 rotate-asset 与舞台右键旋转都直接 rotateSelected(90, yaw)，不再只是进入旋转模式', () => {
+    expect(app).toContain('@rotate-asset="handleRotateAsset"')
+    const rotateAsset = app.slice(app.indexOf('function handleRotateAsset'), app.indexOf('function stageMenuTarget'))
+    expect(rotateAsset).toContain("rotateSelected(90, 'yaw')")
+    expect(rotateAsset).not.toContain('startRotation')
+    const stageRotate = app.slice(app.indexOf('function handleStageRotate'), app.indexOf('function handleStageDelete'))
+    expect(stageRotate).toContain("rotateSelected(90, 'yaw')")
+    const stageDelete = app.slice(app.indexOf('function handleStageDelete'), app.indexOf('function handleSelectRobot'))
+    expect(stageDelete).toContain('removeAsset(id)')
+  })
+
+  it('舞台菜单只对资产 / 传送带开放：资产 kind=asset，传送带 kind=conveyor，其余忽略', () => {
+    const target = app.slice(app.indexOf('function stageMenuTarget'), app.indexOf('function handleStageContextMenu'))
+    expect(target).toContain("kind: 'conveyor'")
+    expect(target).toContain("kind: 'asset'")
+    expect(target).toContain('state.workpieces.find')
+    expect(target).toContain('state.obstacles.find')
+    const handler = app.slice(app.indexOf('function handleStageContextMenu'), app.indexOf('function handleStageRotate'))
+    expect(handler).toContain('if (!target) {')
+    expect(handler).toContain('stageMenu.value = null')
+    expect(handler).toContain('stageMenu.value = { ...target, x, y }')
+  })
+
+  it('日志入口位于末端位姿之后，App 接入真实操作与求解记录', () => {
+    const inspector = read('src/components/InspectorPanel.vue')
+    expectBetween(inspector, 'data-testid="pose-panel"', 'data-testid="open-logs"', '日志入口应在末端位姿之后')
+    expect(inspector).toContain("(event: 'open-logs'): void")
+    expect(inspector).toContain('runCount')
+    expect(app).toContain("import LogModal from './components/LogModal.vue'")
+    expect(app).toContain(':operations="operationLogs"')
+    expect(app).toContain(':runs="solveRuns"')
+    expect(app).toContain(':run-count="solveRuns.length"')
+    expect(app).toContain('@open-logs="logsOpen = true"')
+    expect(app).toContain('@close="logsOpen = false"')
+  })
+})
+
+describe('本轮反馈：统一求解、刷新复位、X 冗余与拖出台面删除', () => {
+  const app = read('src/App.vue')
+  const inspector = read('src/components/InspectorPanel.vue')
+  const workcell = read('src/composables/useWorkcell.ts')
+
+  it('舞台与右侧按钮接入同一个 solvePlan，旧的独立求解位姿入口已移除', () => {
+    expect(app).not.toMatch(/\bsolveTarget\b/)
+    expect(workcell).not.toMatch(/\bsolveTarget\b/)
+    expect(workcell).not.toMatch(/\bikResult\b/)
+    expect(app).toContain('@click="solvePlan"')
+    expect(app).toContain('@solve="solvePlan"')
+    expect(inspector).toContain(':disabled="solveDisabled"')
+    expect(inspector).toContain('{{ t(\'inspector.solve\') }}')
+    expect(inspector).not.toContain('SOLVE IK')
+    expect(zh['inspector.solve']).toBe(zh['plan.solve'])
+    expect(en['inspector.solve']).toBe(en['plan.solve'])
+    expect(zh['inspector.solve']).toBe('求解轨迹')
+    expect(en['inspector.solve']).toBe('Solve plan')
+    for (const key of [
+      'feedback.planningTitle',
+      'feedback.settlingTitle',
+      'feedback.staleTitle',
+      'feedback.planFailedTitle',
+      'feedback.successDetail',
+    ] as const) {
+      expect(zh[key], `zh.${key}`).toBeTruthy()
+      expect(en[key], `en.${key}`).toBeTruthy()
+    }
+  })
+
+  it('求解不再清空容器计数；刷新恢复上次求解位置快照/清零计数并刷新轨迹', () => {
+    const plan = workcell.slice(workcell.indexOf('function scheduleReplan'), workcell.indexOf('function markPlanStale'))
+    expect(plan).not.toContain('containerCount')
+    expect(plan).toContain('直到用户点击底部刷新按钮')
+    expect(plan).toContain('captureSolveSnapshot(startJoints)')
+    const reset = workcell.slice(workcell.indexOf('function resetSequence'), workcell.indexOf('function seek'))
+    expect(reset).toContain('const snapshot = lastSolveSnapshot')
+    expect(reset).toContain('Object.assign(state, snapshotWorkcellState(snapshot.state))')
+    expect(reset).toContain('state.containerCount = 0')
+    expect(reset).toContain('Object.assign(target, snapshot.target)')
+    expect(reset).toContain('robotId.value = snapshot.robotId')
+    expect(reset).toContain('Object.assign(visibility, snapshot.visibility)')
+    expect(reset).toContain('const start = cloneJoints(snapshot.joints)')
+    expect(reset).toContain("scheduleReplan(start, 'reset')")
+    expect(reset).not.toContain('createInitialWorkcellState')
+    expect(reset).not.toContain('defaultTargetFields')
+    expect(app).toContain('@reset="handleReset"')
+    expect(app).toContain('resetSequence()')
+  })
+
+  it('资产拖出台面进入松开删除态；移回台面清除，松手删除并保留计数', () => {
+    expect(workcell).toContain('isPointOutsideWorkbench')
+    expect(workcell).toContain('session.deleteArmed = true')
+    expect(workcell).toContain('dragDeleteArmed.value = true')
+    expect(workcell).toContain('session.deleteArmed = false')
+    const end = workcell.slice(workcell.indexOf('function endDrag'), workcell.indexOf('function moveDrag'))
+    expect(end).toContain("const deleteArmed = session.kind === 'asset' && session.deleteArmed === true")
+    expect(end).toContain('if (deleteArmed)')
+    expect(end).toContain('deleteAssetsFromState(new Set([session.id]))')
+    expect(end).toContain('startSettle(session.startJoints)')
+    expect(end).not.toContain('containerCount')
+    expect(app).toContain('data-testid="drag-delete-indicator"')
+    expect(app).toContain("t('stage.deleteArmed')")
+    expect(zh['stage.deleteArmed']).toContain('松开')
+    expect(en['stage.deleteArmed']).toContain('release')
+  })
+})
+
+describe('V0.1 任务日志 demo：双主页、诊断、快照与导出契约', () => {
+  const modal = read('src/components/LogModal.vue')
+
+  it('操作与求解两个主页面具备稳定测试标识和双语语义', () => {
+    for (const id of [
+      'log-modal',
+      'close-logs',
+      'log-tab-operations',
+      'log-tab-solves',
+      'operation-list',
+      'run-list',
+      'solve-detail',
+      'simulation-events',
+      'snapshot-toggle',
+      'snapshot-content',
+      'export-experiment',
+      'export-failure-case',
+    ]) {
+      expect(modal, `缺少 ${id}`).toContain(id)
+    }
+    expect(modal).toContain('role="dialog"')
+    expect(modal).toContain('aria-modal="true"')
+    expect(modal).toContain("<Teleport to=\"body\">")
+    expect(modal).toContain('serializeExperiment')
+    expect(modal).toContain('serializeFailureCase')
+  })
+
+  it('弹窗支持 Esc、焦点圈定与减少动态效果偏好，不引入渐变', () => {
+    expect(modal).toContain("event.key === 'Escape'")
+    expect(modal).toContain("event.key === 'Tab'")
+    expect(modal).toContain('prefers-reduced-motion')
+    expect(modal).not.toContain('gradient(')
   })
 })

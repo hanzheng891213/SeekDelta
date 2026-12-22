@@ -1,6 +1,18 @@
+import { isAbsolute, relative, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { codeInspectorPlugin } from 'code-inspector-plugin'
+
+const projectRoot = fileURLToPath(new URL('.', import.meta.url))
+const devWatchPath = /^(?:src|css|public)(?:\/|$)|^(?:index\.html|vite\.config\.ts|package\.json|package-lock\.json)$/
+
+function isIgnoredWatchPath(filePath: string) {
+  const relativePath = relative(projectRoot, filePath).split(sep).join('/')
+  if (!relativePath) return false
+  if (relativePath === '..' || relativePath.startsWith('../') || isAbsolute(relativePath)) return true
+  return !devWatchPath.test(relativePath)
+}
 
 export default defineConfig({
   plugins: [
@@ -15,8 +27,9 @@ export default defineConfig({
     port: 5690,
     strictPort: true,
     watch: {
-      // 文档、参考与测试产物不参与前端构建；同时跳过编辑器原子写入产生的瞬态目录。
-      ignored: ['**/*.tmpdir', '**/*.tmpdir/**', '**/docs/**', '**/references/**', '**/test-results/**'],
+      // 只监听真正参与前端开发的源码、样式、静态资源与入口配置；
+      // 文档、归档、测试产物以及编辑器原子写入的瞬态文件不进入监听，避免 Windows EBUSY 中断服务。
+      ignored: isIgnoredWatchPath,
     },
   },
   preview: {

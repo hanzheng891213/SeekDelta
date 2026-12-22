@@ -144,7 +144,7 @@ export const AXIS_3R: RobotDefinition = {
   family: '3r-level',
   orientationMode: 'yaw-coupled',
   joints: [
-    joint('J1', '基座回转', 'BASE YAW', AXIS_Y, [0, 0, 0], -175, 175),
+    joint('J1', '基座回转', 'BASE YAW', AXIS_Y, [0, 0, 0], -180, 180),
     joint('J2', '大臂俯仰', 'SHOULDER', AXIS_Z, [0, 0.38, 0], -115, 115),
     joint('J3', '小臂俯仰', 'ELBOW', AXIS_Z, [0.5, 0, 0], -155, 155),
   ],
@@ -161,12 +161,13 @@ export const AXIS_3R: RobotDefinition = {
   toolOffset: [0.14, 0, 0],
   reachRadius: 0,
   gripper: { ...STANDARD_GRIPPER },
-  homeJointsDeg: [0, -35, 100],
+  homeJointsDeg: [0, -15, 20],
   linkVolumes: [
-    { id: 'upperArm', from: 1, to: 2, radius: 0.062 },
-    { id: 'forearm', from: 2, to: 3, radius: 0.052 },
+    { id: 'turret', from: 0, to: 1, radius: 0.15 },
+    { id: 'upperArm', from: 1, to: 2, radius: 0.075 },
+    { id: 'forearm', from: 2, to: 3, radius: 0.062 },
     // 被动腕心处的球状胶囊，覆盖腕壳并搭接夹爪包络（工具下垂 0.14 m）。
-    { id: 'wrist', from: 3, to: 3, radius: 0.055 },
+    { id: 'wrist', from: 3, to: 3, radius: 0.057 },
   ],
 }
 
@@ -184,8 +185,8 @@ export const AXIS_6R: RobotDefinition = {
   family: '6r',
   orientationMode: 'full',
   joints: [
-    joint('J1', '基座回转', 'BASE YAW', AXIS_Y, [0, 0, 0], -175, 175),
-    joint('J2', '大臂俯仰', 'SHOULDER', AXIS_Z, [0, 0.34, 0], -125, 125),
+    joint('J1', '基座回转', 'BASE YAW', AXIS_Y, [0, 0, 0], -180, 180),
+    joint('J2', '大臂俯仰', 'SHOULDER', AXIS_Z, [0, 0.34, 0], -180, 180),
     joint('J3', '小臂俯仰', 'ELBOW', AXIS_Z, [0.41, 0, 0], -155, 155),
     joint('J4', '小臂滚转', 'FOREARM ROLL', AXIS_X, [0.355, 0, 0], -180, 180),
     joint('J5', '腕部俯仰', 'WRIST PITCH', AXIS_Z, [0.115, 0, 0], -160, 160),
@@ -194,11 +195,15 @@ export const AXIS_6R: RobotDefinition = {
   toolOffset: [0.115, 0, 0],
   reachRadius: 0,
   gripper: { ...STANDARD_GRIPPER },
-  homeJointsDeg: [6, -16, 78, 0, -142, 0],
+  // 旧安全位的 J5=-142° 会让腕节与夹爪折回嵌入小臂；改为小幅折腕、工具朝前下方的无碰撞待机位。
+  homeJointsDeg: [6, -20, 40, 0, -45, 0],
   linkVolumes: [
-    { id: 'upperArm', from: 1, to: 2, radius: 0.078 },
-    { id: 'forearm', from: 2, to: 3, radius: 0.057 },
-    { id: 'wrist', from: 3, to: 5, radius: 0.047 },
+    { id: 'turret', from: 0, to: 1, radius: 0.15 },
+    { id: 'upperArm', from: 1, to: 2, radius: 0.094 },
+    { id: 'forearm', from: 2, to: 3, radius: 0.077 },
+    // J4→J5（滚转腕筒）与 J5→J6（腕部俯仰短节）分开建模：单根 J4→J6 弦胶囊在 J5 折弯时会漏掉腕节自交。
+    { id: 'wristRoll', from: 3, to: 4, radius: 0.06 },
+    { id: 'wristLink', from: 4, to: 5, radius: 0.054 },
   ],
 }
 
@@ -215,8 +220,8 @@ export const AXIS_6RW: RobotDefinition = {
   family: '6r-wide',
   orientationMode: 'full',
   joints: [
-    joint('J1', '基座回转', 'BASE YAW', AXIS_Y, [0, 0, 0], -175, 175),
-    joint('J2', '大臂俯仰', 'SHOULDER', AXIS_Z, [0, 0.4, 0], -125, 125),
+    joint('J1', '基座回转', 'BASE YAW', AXIS_Y, [0, 0, 0], -180, 180),
+    joint('J2', '大臂俯仰', 'SHOULDER', AXIS_Z, [0, 0.4, 0], -180, 180),
     joint('J3', '小臂俯仰', 'ELBOW', AXIS_Z, [0.56, 0, 0], -155, 155),
     joint('J4', '小臂滚转', 'FOREARM ROLL', AXIS_X, [0.48, 0, 0], -180, 180),
     joint('J5', '腕部俯仰', 'WRIST PITCH', AXIS_Z, [0.16, 0, 0], -160, 160),
@@ -225,11 +230,13 @@ export const AXIS_6RW: RobotDefinition = {
   toolOffset: [0.15, 0, 0],
   reachRadius: 0,
   gripper: { ...STANDARD_GRIPPER },
-  homeJointsDeg: [6, -18, 78, 0, -150, 0],
+  homeJointsDeg: [6, -20, 40, 0, -45, 0],
   linkVolumes: [
-    { id: 'upperArm', from: 1, to: 2, radius: 0.084 },
-    { id: 'forearm', from: 2, to: 3, radius: 0.062 },
-    { id: 'wrist', from: 3, to: 5, radius: 0.05 },
+    { id: 'turret', from: 0, to: 1, radius: 0.16 },
+    { id: 'upperArm', from: 1, to: 2, radius: 0.102 },
+    { id: 'forearm', from: 2, to: 3, radius: 0.084 },
+    { id: 'wristRoll', from: 3, to: 4, radius: 0.066 },
+    { id: 'wristLink', from: 4, to: 5, radius: 0.059 },
   ],
 }
 
@@ -247,8 +254,8 @@ export const AXIS_7R: RobotDefinition = {
   family: '7r',
   orientationMode: 'full',
   joints: [
-    joint('J1', '基座回转', 'BASE YAW', AXIS_Y, [0, 0, 0], -175, 175),
-    joint('J2', '肩部俯仰', 'SHOULDER', AXIS_Z, [0, 0.38, 0], -120, 120),
+    joint('J1', '基座回转', 'BASE YAW', AXIS_Y, [0, 0, 0], -180, 180),
+    joint('J2', '肩部俯仰', 'SHOULDER', AXIS_Z, [0, 0.38, 0], -180, 180),
     joint('J3', '肘部俯仰', 'ELBOW', AXIS_Z, [0.42, 0, 0], -150, 150),
     joint('J4', '前臂俯仰', 'FOREARM PITCH', AXIS_Z, [0.36, 0, 0], -150, 150),
     joint('J5', '腕部滚转', 'WRIST ROLL', AXIS_X, [0.16, 0, 0], -180, 180),
@@ -258,14 +265,15 @@ export const AXIS_7R: RobotDefinition = {
   toolOffset: [0.12, 0, 0],
   reachRadius: 0,
   gripper: { ...STANDARD_GRIPPER },
-  homeJointsDeg: [6, -22, 68, 12, 0, -148, 0],
+  homeJointsDeg: [6, -20, 45, 10, 0, -45, 0],
   linkVolumes: [
-    { id: 'upperArm', from: 1, to: 2, radius: 0.07 },
-    { id: 'forearm', from: 2, to: 3, radius: 0.058 },
+    { id: 'turret', from: 0, to: 1, radius: 0.15 },
+    { id: 'upperArm', from: 1, to: 2, radius: 0.088 },
+    { id: 'forearm', from: 2, to: 3, radius: 0.068 },
     // J4→J5→J6（0.16 + 0.09）：前臂末端到腕部俯仰轴。
     { id: 'wrist', from: 3, to: 5, radius: 0.048 },
     // J6→J7（0.08）：腕部俯仰到末端回转；夹爪包络自 J7 起 0.025 m 内搭接。
-    { id: 'toolLink', from: 5, to: 6, radius: 0.042 },
+    { id: 'toolLink', from: 5, to: 6, radius: 0.06 },
   ],
 }
 

@@ -23,6 +23,7 @@ import {
   type RobotDefinition,
 } from '../domain/robot'
 import {
+  armSweepStepCount,
   buildStaticColliders,
   inspectArmCollisions,
   inspectObjectPlacement,
@@ -54,6 +55,7 @@ export type PlanFailureCode =
   | 'joint-limit'
   | 'validation-failed'
   | 'scene-changed'
+  | 'worker-failed'
   | 'workpiece-collected'
 
 export interface PlanFailure {
@@ -82,6 +84,7 @@ export type PlanResult = { ok: true; sequence: CompiledSequence } | { ok: false;
 
 interface PhaseChecker {
   phase: 'beforeGrip' | 'carry' | 'afterRelease' | 'final' | 'manual'
+  robot: RobotDefinition
   free(joints: readonly number[]): boolean
   hits(joints: readonly number[]): ArmCollisionHit[]
 }
@@ -123,16 +126,16 @@ function inverseSmoothStep(s: number): number {
   return 0.5 - Math.sin(Math.asin(1 - 2 * value) / 3)
 }
 
+function lerpJoints(a: readonly number[], b: readonly number[], t: number): number[] {
+  return a.map((value, index) => value + ((b[index] ?? value) - value) * t)
+}
+
 function maxJointDelta(a: readonly number[], b: readonly number[]): number {
   let largest = 0
   for (let index = 0; index < a.length; index += 1) {
     largest = Math.max(largest, Math.abs((a[index] ?? 0) - (b[index] ?? 0)))
   }
   return largest
-}
-
-function lerpJoints(a: readonly number[], b: readonly number[], t: number): number[] {
-  return a.map((value, index) => value + ((b[index] ?? value) - value) * t)
 }
 
 function cloneJoints(joints: readonly number[]): number[] {
@@ -253,12 +256,13 @@ function createPhaseChecker(
   }
   return {
     phase,
+    robot,
     free(joints: readonly number[]): boolean {
       if (!isWithinLimits(robot, joints)) return false
       const key = keyOf(joints)
       const cached = cache.get(key)
       if (cached !== undefined) return cached
-      const ok = hits(joints).length === 0
+      const ok = inspectArmCollisions({ ...options(), joints, stopAtFirstHit: true }).length === 0
       cache.set(key, ok)
       return ok
     },
@@ -270,9 +274,10 @@ function segmentFree(
   checker: PhaseChecker,
   from: readonly number[],
   to: readonly number[],
-  maxRadStep = 0.035,
+  maxRadStep = 0.006,
 ): boolean {
   if (!checker.free(from) || !checker.free(to)) return false
+  // 搜索阶段角度粗扫；最终轨迹由 validateCompiledSequence 做线位移细扫验收。
   const steps = Math.max(1, Math.ceil(maxJointDelta(from, to) / maxRadStep))
   for (let index = 0; index <= steps; index += 1) {
     if (!checker.free(lerpJoints(from, to, index / steps))) return false
@@ -304,6 +309,7 @@ function solveAtPose(
   const minY = cell.tableTopY - cell.robotBase[1] - 0.005
   let offset = 0
   let lastFailure: PlanFailure | null = null
+  let lastBlockedFailure: PlanFailure | null = null
   let solvedButBlocked = 0
   while (offset < seeds.length) {
     const result = solveIK(robot, target, {
@@ -335,16 +341,18 @@ function solveAtPose(
       }
     }
     solvedButBlocked += 1
-    lastFailure = {
+    lastBlockedFailure = {
       code: failureCode,
       stage: label,
-      detail: `${label}: IK 解与环境碰撞 (${describeHits(checker.hits(result.joints))})`,
+      detail: `${label}: IK 收敛解均被碰撞排除 (${describeHits(checker.hits(result.joints))})`,
     }
     offset = usedSeed + 1
   }
   return {
     ok: false,
     failure:
+      // 已经有收敛解、只是全部被碰撞排除时，优先报告碰撞诊断，而不是后续种子未收敛的残差。
+      lastBlockedFailure ??
       lastFailure ??
       {
         code: failureCode,
@@ -366,7 +374,7 @@ function extendTree(
   let next: number[]
   if (distance <= stepSize) next = cloneJoints(target)
   else next = lerpJoints(nearest, target, stepSize / distance)
-  if (!segmentFree(checker, nearest, next, 0.04)) return -1
+  if (!segmentFree(checker, nearest, next, 0.006)) return -1
   nodes.push({ q: next, parent: nearestIndex })
   return nodes.length - 1
 }
@@ -409,7 +417,7 @@ function simplifyPath(
     let b = a + 1 + Math.floor(rng() * (current.length - a - 1))
     if (a > b) [a, b] = [b, a]
     if (b <= a + 1) continue
-    if (segmentFree(checker, current[a], current[b], 0.032)) {
+    if (segmentFree(checker, current[a], current[b], 0.006)) {
       current = [...current.slice(0, a + 1), ...current.slice(b)]
     }
   }
@@ -419,7 +427,7 @@ function simplifyPath(
   while (index < current.length - 1) {
     let next = index + 1
     for (let candidate = current.length - 1; candidate > index + 1; candidate -= 1) {
-      if (segmentFree(checker, current[index], current[candidate], 0.032)) {
+      if (segmentFree(checker, current[index], current[candidate], 0.006)) {
         next = candidate
         break
       }
@@ -442,7 +450,7 @@ function planJointPath(
   options: JointPathOptions = {},
 ): number[][] | null {
   if (!checker.free(start) || !checker.free(goal)) return null
-  if (segmentFree(checker, start, goal, 0.032)) return [cloneJoints(start), cloneJoints(goal)]
+  if (segmentFree(checker, start, goal, 0.006)) return [cloneJoints(start), cloneJoints(goal)]
 
   if (options.viaHome !== undefined) {
     const homePath = options.viaHome
@@ -450,8 +458,8 @@ function planJointPath(
       !sameJoints(start, homePath) &&
       !sameJoints(goal, homePath) &&
       checker.free(homePath) &&
-      segmentFree(checker, start, homePath, 0.032) &&
-      segmentFree(checker, homePath, goal, 0.032)
+      segmentFree(checker, start, homePath, 0.006) &&
+      segmentFree(checker, homePath, goal, 0.006)
     ) {
       return [cloneJoints(start), cloneJoints(homePath), cloneJoints(goal)]
     }
@@ -493,8 +501,15 @@ function planJointPath(
       while (currentB2 >= 0) {
         const d = jointDistance(treeB[currentB2].q, treeA[extended].q)
         if (d <= 1e-6) {
-          const fromStart = reconstruct(treeA, extended).reverse()
-          const toGoal = reconstruct(treeB, currentB2)
+          // 双树每轮交换，连接时必须按根节点身份而不是变量名判断方向。
+          // 旧版在奇数轮把 goal→start 当成正向路径，MoveJ 会从当前位置朝反方向穿模。
+          const treeAIsStart = sameJoints(treeA[0].q, start)
+          const fromStart = treeAIsStart
+            ? reconstruct(treeA, extended).reverse()
+            : reconstruct(treeB, currentB2).reverse()
+          const toGoal = treeAIsStart
+            ? reconstruct(treeB, currentB2)
+            : reconstruct(treeA, extended)
           const raw = [...fromStart, ...toGoal.slice(1)]
           return simplifyPath(raw, checker, 0x51a7e)
         }
@@ -766,10 +781,9 @@ export function validateCompiledSequence(options: SequenceValidationOptions): Se
     }
   }
 
-  let substeps = 0
   const samples = sequence.samples
-  for (let index = 0; index < samples.length; index += 1) {
-    const sample = samples[index]
+  // 先定位直接样本错误，避免自适应子步的重复诊断淹没真正的超限/碰撞端点。
+  for (const sample of samples) {
     checkPose(
       `sample step=${sample.stepIndex} t=${sample.time.toFixed(3)}`,
       sample.stepIndex,
@@ -778,21 +792,31 @@ export function validateCompiledSequence(options: SequenceValidationOptions): Se
       sample.aperture,
     )
     if (failures.length >= VALIDATION_FAILURE_LIMIT) break
+  }
+
+  let substeps = 0
+  for (let index = 0; failures.length === 0 && index < samples.length - 1; index += 1) {
+    const sample = samples[index]
     const next = samples[index + 1]
-    if (!next) continue
-    const midJoints = sample.joints.map((value, axis) => value + ((next.joints[axis] ?? value) - value) * 0.5)
+    const adaptiveSteps = armSweepStepCount(robot, sample.joints, next.joints, 0.006, 0.006)
+    // 保持偶数细分，ratio=0.5 的中点始终包含在最终验收内。
+    const steps = Math.max(2, adaptiveSteps % 2 === 0 ? adaptiveSteps : adaptiveSteps + 1)
     const midStepIndex = next.stepIndex >= sample.stepIndex ? next.stepIndex : sample.stepIndex
     const midWorkpiece = next.stepIndex >= sample.stepIndex ? next.workpiece : sample.workpiece
-    const midAperture = (sample.aperture + next.aperture) / 2
-    substeps += 1
-    checkPose(
-      `midpoint step=${sample.stepIndex}→${next.stepIndex} t=${((sample.time + next.time) / 2).toFixed(3)}`,
-      midStepIndex,
-      midWorkpiece,
-      midJoints,
-      midAperture,
-    )
-    if (failures.length >= VALIDATION_FAILURE_LIMIT) break
+    for (let substep = 1; substep < steps; substep += 1) {
+      const ratio = substep / steps
+      const midJoints = sample.joints.map((value, axis) => value + ((next.joints[axis] ?? value) - value) * ratio)
+      const midAperture = sample.aperture + (next.aperture - sample.aperture) * ratio
+      substeps += 1
+      checkPose(
+        `substep ${substep}/${steps} step=${sample.stepIndex}→${next.stepIndex} t=${(sample.time + (next.time - sample.time) * ratio).toFixed(3)}`,
+        midStepIndex,
+        midWorkpiece,
+        midJoints,
+        midAperture,
+      )
+      if (failures.length >= VALIDATION_FAILURE_LIMIT) break
+    }
   }
 
   const ok = failures.length === 0
@@ -964,14 +988,14 @@ export function planWorkcellMotion(request: PlanRequest): PlanResult {
       pickFailure = grasp.failure
       continue
     }
-    if (!segmentFree(beforeGrip, above.solution.joints, grasp.solution.joints, 0.03)) {
+    if (!segmentFree(beforeGrip, above.solution.joints, grasp.solution.joints, 0.006)) {
       pickFailure = { code: 'no-safe-approach', stage: 'pick-approach', detail: `取件下降段 +${clearance.toFixed(2)} m 与场景碰撞` }
       continue
     }
     if (
       !carry.free(grasp.solution.joints) ||
       !carry.free(above.solution.joints) ||
-      !segmentFree(carry, grasp.solution.joints, above.solution.joints, 0.03)
+      !segmentFree(carry, grasp.solution.joints, above.solution.joints, 0.006)
     ) {
       const hits = carry.hits(grasp.solution.joints)
       pickFailure = { code: 'no-safe-approach', stage: 'pick-lift', detail: `夹持抬升段受碰撞阻挡：${describeHits(hits) || '路径碰撞'}` }
@@ -988,16 +1012,23 @@ export function planWorkcellMotion(request: PlanRequest): PlanResult {
   let qPlaceAbove: number[] | null = null
   let qPlace: number[] | null = null
   let placeFailure: PlanFailure | null = null
-  for (const clearance of APPROACH_CLEARANCES) {
+  const placeApproaches = APPROACH_CLEARANCES.flatMap((clearance) => [
+    { clearance, dx: 0, dz: 0 },
+    { clearance, dx: 0.1, dz: 0 },
+    { clearance, dx: -0.1, dz: 0 },
+    { clearance, dx: 0, dz: 0.1 },
+    { clearance, dx: 0, dz: -0.1 },
+  ])
+  for (const { clearance, dx, dz } of placeApproaches) {
     const above = solveAtPose(
       robot,
       cell,
-      [request.target.position[0], request.target.position[1] + clearance, request.target.position[2]],
+      [request.target.position[0] + dx, request.target.position[1] + clearance, request.target.position[2] + dz],
       qToolPlace,
       carry,
       [qPickAbove, qPick],
       home,
-      `放置上方 +${Math.round(clearance * 1000)} mm`,
+      `放置上方 +${Math.round(clearance * 1000)} mm / 水平偏移 [${dx.toFixed(2)},${dz.toFixed(2)}] m`,
       'place-unreachable',
     )
     if (!above.ok) {
@@ -1019,14 +1050,14 @@ export function planWorkcellMotion(request: PlanRequest): PlanResult {
       placeFailure = place.failure
       continue
     }
-    if (!segmentFree(carry, above.solution.joints, place.solution.joints, 0.03)) {
+    if (!segmentFree(carry, above.solution.joints, place.solution.joints, 0.006)) {
       placeFailure = { code: 'no-safe-approach', stage: 'place-descent', detail: `放置下降段 +${clearance.toFixed(2)} m 与场景碰撞` }
       continue
     }
     if (
       !afterRelease.free(place.solution.joints) ||
       !afterRelease.free(above.solution.joints) ||
-      !segmentFree(afterRelease, place.solution.joints, above.solution.joints, 0.03)
+      !segmentFree(afterRelease, place.solution.joints, above.solution.joints, 0.006)
     ) {
       placeFailure = {
         code: 'no-safe-approach',
@@ -1270,7 +1301,12 @@ function compilePlannedSequence(input: {
       else if (k === frames) joints = cloneJoints(goal)
       else {
         const pose = lerpPose(startPose, goalPose, u)
-        const result = solveIK(robot, pose, {
+        if (robot.orientationMode === 'yaw-coupled') {
+          // 3R 工具偏航严格等于 TCP/腕心方位角；通用 sl erp 会插出该机型无法实现的姿态。
+          // 对这类被动调平臂，按当前平面位置重建合法的工具朝下姿态。
+          pose.quaternion = toolDownQuaternion(Math.atan2(-pose.position[2], pose.position[0]))
+        }
+        let result = solveIK(robot, pose, {
           seeds: [seed],
           minY,
           maxIterations: 120,
@@ -1278,6 +1314,18 @@ function compilePlannedSequence(input: {
           positionTolerance: 5e-4,
           orientationTolerance: 2e-3,
         })
+        if (result.status !== 'solved') {
+          // 连续种子在限位/局部停滞附近可能失败；保留同一目标与误差门槛，
+          // 回退到该机型确定性的解析/多分支种子，而不是跳过这一帧或放宽容差。
+          result = solveIK(robot, pose, {
+            seeds: generateDefaultSeeds(robot, pose),
+            minY,
+            maxIterations: 120,
+            maxStepRad: 0.18,
+            positionTolerance: 5e-4,
+            orientationTolerance: 2e-3,
+          })
+        }
         if (result.status !== 'solved' || !result.joints) {
           throw new PlanCompileError({
             code: 'moveL-failed',

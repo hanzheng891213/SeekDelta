@@ -219,4 +219,47 @@ describe('资产库体积、夹持范围与工作台宽度', () => {
     expect(Math.abs(quaternion[3] - Math.cos(yaw / 2))).toBeLessThan(1e-12)
     expect(getWorkpieceRestPose(WORKCELL).placed[0]).toBe(WORKCELL.target.position[0])
   })
+
+  it('传送带朝向：初始 conveyorYawDeg=0；getCellForWidth/getCellForState 写入 yaw 并吸附到 0/90/180/270', () => {
+    const state = createInitialWorkcellState(WORKCELL)
+    expect(state.conveyorYawDeg).toBe(0)
+    // 旧调用省略 conveyorYawDeg 时按 0 处理；默认派生 cell 的 yawDeg 为 0。
+    expect(
+      getCellForState(WORKCELL, { workbenchWidth: 1.5, conveyorOffset: [0, 0], binOffset: [0, 0] }).conveyor.yawDeg,
+    ).toBe(0)
+    expect(getCellForWidth(WORKCELL, 1.5).conveyor.yawDeg).toBe(0)
+    for (const yaw of [0, 90, 180, 270]) {
+      const derived = getCellForWidth(WORKCELL, 1.5, { conveyorYawDeg: yaw })
+      expect(derived.conveyor.yawDeg).toBe(yaw)
+      // 朝向只改变 frame 的世界换算；startX/endX/centerZ 仍是未旋转基准值。
+      expect(derived.conveyor.startX).toBe(WORKCELL.conveyor.startX)
+      expect(derived.conveyor.endX).toBe(WORKCELL.conveyor.endX)
+      expect(derived.conveyor.centerZ).toBe(WORKCELL.conveyor.centerZ)
+      const viaState = getCellForState(WORKCELL, {
+        workbenchWidth: 1.5,
+        conveyorOffset: [0, 0],
+        binOffset: [0, 0],
+        conveyorYawDeg: yaw,
+      })
+      expect(viaState).toEqual(derived)
+    }
+    // 非 90° 倍数吸附到最近四向；非法输入按 0；缺省沿用 base 的 yaw。
+    expect(getCellForWidth(WORKCELL, 1.5, { conveyorYawDeg: 46 }).conveyor.yawDeg).toBe(90)
+    expect(getCellForWidth(WORKCELL, 1.5, { conveyorYawDeg: 314 }).conveyor.yawDeg).toBe(270)
+    expect(getCellForWidth(WORKCELL, 1.5, { conveyorYawDeg: 135 }).conveyor.yawDeg).toBe(180)
+    expect(getCellForWidth(WORKCELL, 1.5, { conveyorYawDeg: Number.NaN }).conveyor.yawDeg).toBe(0)
+    const base90 = getCellForWidth(WORKCELL, 1.5, { conveyorYawDeg: 90 })
+    expect(getCellForWidth(base90, 2.4).conveyor.yawDeg).toBe(90)
+    expect(getCellForWidth(base90, 2.4, { conveyorYawDeg: 180 }).conveyor.yawDeg).toBe(180)
+    // 朝向 + 偏移 + 宽度可叠加，原 WORKCELL 不被修改。
+    const shifted = getCellForWidth(WORKCELL, 2.4, { conveyorOffset: [0.1, -0.2], conveyorYawDeg: 270 })
+    expect(shifted.conveyor.startX).toBeCloseTo(WORKCELL.conveyor.startX + 0.1, 12)
+    expect(shifted.conveyor.endX).toBeCloseTo(WORKCELL.conveyor.endX + 0.1, 12)
+    expect(shifted.conveyor.centerZ).toBeCloseTo(WORKCELL.conveyor.centerZ - 0.2, 12)
+    expect(shifted.conveyor.yawDeg).toBe(270)
+    expect(shifted.workbench.topSize[2]).toBeCloseTo(2.4, 12)
+    expect(WORKCELL.conveyor.yawDeg).toBe(0)
+    // 初始状态仍默认 yaw=0：派生 cell 与 WORKCELL 几何一致。
+    expect(getCellForState(WORKCELL, state)).toEqual(WORKCELL)
+  })
 })

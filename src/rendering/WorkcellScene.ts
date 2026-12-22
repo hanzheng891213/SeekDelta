@@ -1,13 +1,10 @@
 import {
   ACESFilmicToneMapping,
-  BufferGeometry,
   Color,
   DirectionalLight,
-  Float32BufferAttribute,
-  GridHelper,
   Group,
+  GridHelper,
   HemisphereLight,
-  Line,
   LineBasicMaterial,
   Mesh,
   MeshBasicMaterial,
@@ -22,17 +19,19 @@ import {
   Vector3,
   WebGLRenderer,
   type Object3D,
-  type Sprite,
 } from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
+import { Line2 } from 'three/addons/lines/Line2.js'
+import { LineGeometry } from 'three/addons/lines/LineGeometry.js'
+import { LineMaterial } from 'three/addons/lines/LineMaterial.js'
 import { MAX_WORKBENCH_WIDTH, MIN_WORKBENCH_WIDTH, type AssetInstance } from '../domain/assets'
-import type { CellDefinition } from '../domain/cell'
+import { getConveyorFrame, type CellDefinition } from '../domain/cell'
 import { degToRad, type Quat, type Vec3 } from '../domain/math'
 import { AXIS_6R, type RobotDefinition } from '../domain/robot'
-import { createLabelSprite, SceneMaterials } from './sceneMaterials'
+import { SceneMaterials } from './sceneMaterials'
 import { resolveScenePalette, type ScenePalette, type ThemeName } from './palette'
-import { coneAlong, cylinderY, mesh, pruneSmallShadowCasters } from './primitives'
+import { mesh, pruneSmallShadowCasters } from './primitives'
 import { createRobotRig, type RobotRig } from './robotRig'
 import { createWorkcellObjects, type WorkcellObjects } from './workcellObjects'
 
@@ -52,8 +51,14 @@ export interface WorkcellSceneCallbacks {
   onDragStart?(id: string, ray: SceneRay): void
   onDragMove?(ray: SceneRay): void
   onDragEnd?(): void
-  /** 选中资产 / 目标后，滚轮（Shift=roll）按 ±15° 步进触发；目标只允许 yaw。 */
+  /** 选中资产 / 目标后，滚轮（Shift=roll）按 ±15° 步进触发；传送带 ±90° 且只允许 yaw；目标只允许 yaw。 */
   onRotate?(axis: RotateAxis, deltaDeg: number): void
+  /**
+   * 舞台右键菜单：仅在“未发生右键拖拽”时触发。
+   * 命中资产 / 传送带时优先回传命中 id（必要时先 onSelect）；否则回退到当前选中的可操作对象。
+   * x / y 为视口坐标（event.clientX / clientY），供 fixed 定位的菜单使用。
+   */
+  onContextMenu?(payload: { id: string; x: number; y: number }): void
 }
 
 export interface WorkcellSceneOptions {
@@ -98,8 +103,9 @@ interface CameraTween {
 export const SHADOW_CONFIG = {
   type: PCFShadowMap,
   autoUpdate: false,
-  // 1024 + 软半径：阴影 pass 成本约为 2048 的 1/4；实测 bin 内底 / 台面阴影无条纹、无明显锯齿。
-  mapSize: 1024,
+  // 2048 + 软半径：约 4.3 mm / texel（1024 为 8.6 mm），移动中的容器 / 工件投影边缘抖动明显减轻。
+  // 阴影贴图仍只在脏帧重绘（autoUpdate=false），静态场景不增加持续成本；bias / normalBias 保持经验值，无明显条纹 / 漏光。
+  mapSize: 2048,
   bias: -0.0004,
   normalBias: 0.02,
   radius: 2.5,
@@ -107,6 +113,18 @@ export const SHADOW_CONFIG = {
   cameraNear: 0.5,
   cameraFar: 14,
 } as const
+
+/**
+ * 动态规划 TCP 轨迹的屏幕线宽（屏幕像素）。
+ * 旧的 LineBasicMaterial 在所有主流 WebGL 实现上都只画 1 px，linewidth 属性被忽略；
+ * 现在用 Line2 / LineMaterial 真正绘制屏幕空间宽线：主线由 1 px 加粗 1 px 至 2 px。
+ */
+export const TRAJECTORY_LINE_WIDTH_PX = 2
+/**
+ * 轨迹深/浅色描边宽度（屏幕像素）。主线只为当前主题挑一种高饱和色，
+ * 描边取与主线相反的明暗，保证同一根轨迹跨过亮色机体与暗色台面时都有一层可辨。
+ */
+export const TRAJECTORY_HALO_WIDTH_PX = 4
 
 /** 选中机器人 / 夹爪 / 工作台 / 作业区不生成任何着色外壳；只有资产、目标、bin、conveyor 生成。 */
 export const SELECTION_OVERLAY_EXCLUDED_IDS = ['robot', 'gripper', 'workbench', 'workArea'] as const
@@ -118,8 +136,19 @@ export function shouldShowSelectionOverlay(id: string | null): boolean {
 
 /** 滚轮旋转步进（度）、累计阈值（像素当量）与空闲重置时间（ms）。 */
 export const WHEEL_ROTATE_STEP_DEG = 15
+/** 选中传送带时的滚轮步进（度）：一次一格即旋转 90°（四向吸附由 useWorkcell 完成）。 */
+export const CONVEYOR_WHEEL_ROTATE_STEP_DEG = 90
 export const WHEEL_ROTATE_THRESHOLD = 80
 export const WHEEL_ROTATE_IDLE_MS = 220
+/** 左键从“按下选中”进入“真正拖拽”的位移阈值（px）：单击选中不触发 onDragStart，避免场景变更。 */
+export const DRAG_START_THRESHOLD_PX = 4
+/** 右键拖拽超过该位移（px）视为平移相机，不弹出舞台菜单。 */
+export const CONTEXT_MENU_DRAG_THRESHOLD_PX = 6
+
+/** 按选中对象给出滚轮步进：传送带 90°，资产 / 目标 15°。 */
+export function wheelRotateStepDeg(selectedId: string | null): number {
+  return selectedId === 'conveyor' ? CONVEYOR_WHEEL_ROTATE_STEP_DEG : WHEEL_ROTATE_STEP_DEG
+}
 
 /**
  * 把 WheelEvent 的 delta 规范化为“向上滚为正”的像素当量。
@@ -149,9 +178,9 @@ export function accumulateWheelRotation(
   return { accumulator: 0, steps: direction }
 }
 
-/** 默认 yaw；Shift 为 roll；目标只允许 yaw。 */
-export function rotateAxisForWheel(shiftKey: boolean, targetOnly: boolean): RotateAxis {
-  return shiftKey && !targetOnly ? 'roll' : 'yaw'
+/** 默认 yaw；Shift 为 roll；目标 / 传送带只允许 yaw（Shift 不改轴）。 */
+export function rotateAxisForWheel(shiftKey: boolean, targetOnly: boolean, conveyorOnly = false): RotateAxis {
+  return shiftKey && !targetOnly && !conveyorOnly ? 'roll' : 'yaw'
 }
 
 export const CAMERA_FOV = 35
@@ -236,6 +265,81 @@ function structureKey(assets: readonly AssetInstance[]): string {
   return assets.map((asset) => `${asset.id}:${asset.kind}`).join('|')
 }
 
+function shadowNumber(value: number): string {
+  if (!Number.isFinite(value)) return String(value)
+  const rounded = Math.round(value * 1e6) / 1e6
+  return Object.is(rounded, -0) ? '0' : String(rounded)
+}
+
+/**
+ * 阴影脏检测签名：只包含真正影响阴影贴图内容的字段（固定结构布局 + 资产几何 / 位姿）。
+ * - 拖动工件 / 障碍物（position / quaternion）、拖动料箱 / 传送带（pivot）、旋转传送带（yaw）、
+ *   加宽台面（workbench topSize / workArea）都会改变签名 → setWorkcell / setAssets 标脏阴影；
+ * - 同值重复 set（Vue 重渲染 / 回放同一状态）签名不变 → 不重绘阴影，静态帧稳定；
+ * - 目标点不投影，其位置 / 朝向不计入签名（setTargetPose 不标脏阴影）。
+ */
+export function shadowSignature(cell: CellDefinition, assets: readonly AssetInstance[]): string {
+  const frame = getConveyorFrame(cell)
+  const layout = [
+    cell.tableTopY,
+    ...cell.robotBase,
+    cell.workbench.centerX,
+    ...cell.workbench.topSize,
+    cell.workbench.thickness,
+    cell.workbench.topY,
+    ...cell.bin.position,
+    ...cell.bin.outer,
+    cell.bin.wall,
+    cell.bin.floor,
+    ...frame.pivot,
+    frame.length,
+    frame.width,
+    frame.beltTopY,
+    frame.yawDeg,
+    ...frame.container.center,
+    ...frame.container.size,
+    frame.container.topY,
+    frame.container.baseY,
+    frame.container.wall,
+    cell.workArea.minX,
+    cell.workArea.maxX,
+    cell.workArea.minZ,
+    cell.workArea.maxZ,
+  ]
+    .map(shadowNumber)
+    .join('|')
+  const assetPart = assets
+    .map(
+      (asset) =>
+        `${asset.id}:${asset.kind}:${asset.category}:${[...asset.position, ...asset.quaternion].map(shadowNumber).join(',')}`,
+    )
+    .join(';')
+  return `${layout}#${assetPart}`
+}
+
+/**
+ * 右键菜单目标解析：优先命中资产 / 传送带；否则回退到当前选中的可操作对象。
+ * 目标 / 料箱 / 机械臂 / 工作台 / 作业区等不可操作对象不会成为菜单目标。
+ */
+export function resolveContextMenuTarget(
+  hitId: string | null,
+  selectedId: string | null,
+  assets: readonly AssetInstance[],
+): string | null {
+  const actionable = (id: string | null): id is string =>
+    id !== null && (id === 'conveyor' || assets.some((asset) => asset.id === id))
+  if (actionable(hitId)) return hitId
+  if (actionable(selectedId)) return selectedId
+  return null
+}
+
+function visibilitySignature(visibility: Record<string, boolean>): string {
+  return Object.keys(visibility)
+    .sort()
+    .map((key) => `${key}:${visibility[key] ? 1 : 0}`)
+    .join('|')
+}
+
 function disposeRigGeometries(root: Object3D): void {
   root.traverse((object) => {
     const node = object as Object3D & { geometry?: { dispose(): void } }
@@ -243,12 +347,11 @@ function disposeRigGeometries(root: Object3D): void {
   })
 }
 
-function disposeSprite(sprite: Sprite): void {
-  const entry = sprite as Sprite & { userData: { disposeRefresh?: () => void } }
-  entry.userData.disposeRefresh?.()
-  const material = sprite.material as { map?: { dispose(): void }; dispose(): void }
-  material.map?.dispose()
-  material.dispose()
+/** 一根轨迹由主线 + 描边两条屏幕空间宽线组成，同属一个组用于显隐 / 释放。 */
+interface TrajectoryRig {
+  group: Group
+  halo: Line2
+  core: Line2
 }
 
 /**
@@ -271,8 +374,6 @@ export class WorkcellScene {
   private readonly controls: OrbitControls
   private readonly materials: SceneMaterials
   private readonly workcellObjects: WorkcellObjects
-  private readonly axesGroup: Group
-  private readonly axisLabels: Sprite[] = []
   private readonly environmentTexture: { dispose(): void } | null
   private readonly hemiLight: HemisphereLight
   private readonly keyLight: DirectionalLight
@@ -286,11 +387,11 @@ export class WorkcellScene {
   private readonly overlayMeshes: Mesh[] = []
 
   private grid: GridHelper | null = null
-  private trajectory: Line | null = null
+  private trajectory: TrajectoryRig | null = null
   private trajectoryVisible = false
-  private axisVisible = true
-  private labelsVisible = true
   private palette: ScenePalette
+  private shadowKey = ''
+  private visibilityKey = ''
   private cameraTween: CameraTween | null = null
   private currentView: CameraView | null = null
   private animationHandle = 0
@@ -302,6 +403,11 @@ export class WorkcellScene {
   private selectionInvalid = false
   private activePointerId: number | null = null
   private pointerOrigin: { x: number; y: number; id: number } | null = null
+  /** 左键“按下待定拖拽”：超过 DRAG_START_THRESHOLD_PX 才正式 onDragStart。 */
+  private pendingDrag: { id: string; pointerId: number; startX: number; startY: number } | null = null
+  /** 右键起点与拖拽标志：右键平移超过阈值时只平移相机，不弹菜单。 */
+  private rightPointerOrigin: { x: number; y: number; id: number } | null = null
+  private rightDragExceeded = false
   private wheelAccumulator = 0
   private wheelAxis: RotateAxis = 'yaw'
   private wheelResetTimer: ReturnType<typeof setTimeout> | null = null
@@ -318,10 +424,10 @@ export class WorkcellScene {
     this.cell = options.cell
     this.assets = options.assets
     this.assetKey = structureKey(options.assets)
+    this.shadowKey = shadowSignature(options.cell, options.assets)
     this.visibility = { ...options.visibility }
     this.selectedId = options.selectionId ?? null
     this.selectionInvalid = options.selectionInvalid ?? false
-    this.labelsVisible = options.labelsVisible ?? true
     this.movableIds = new Set(options.movableIds ?? [...options.assets.map((asset) => asset.id), 'target'])
     this.callbacks = options.callbacks ?? {}
     this.palette = resolveScenePalette()
@@ -436,6 +542,7 @@ export class WorkcellScene {
     this.scene.add(this.workcellObjects.root)
     this.workcellObjects.setCell(this.cell, this.assets)
     this.workcellObjects.setContainerCount(options.containerCount ?? 0)
+    this.workcellObjects.setLabelsVisible(options.labelsVisible ?? true)
 
     this.robotRig = createRobotRig(this.materials, this.cell.robotBase, this.robot)
     // 阴影 pass 优化：机械臂上的螺栓 / 线缆 / 小饰环等微小件不投影，外壳与连杆仍正常投影。
@@ -443,9 +550,6 @@ export class WorkcellScene {
     this.robotRig.root.userData.selectableId = 'robot'
     this.robotRig.gripper.userData.selectableId = 'gripper'
     this.scene.add(this.robotRig.root)
-
-    this.axesGroup = this.buildAxes()
-    this.scene.add(this.axesGroup)
 
     this.applyVisibility(this.visibility)
     this.refreshSelectionOverlay()
@@ -455,6 +559,7 @@ export class WorkcellScene {
     canvas.addEventListener('pointermove', this.handlePointerMove)
     canvas.addEventListener('pointerup', this.handlePointerEnd)
     canvas.addEventListener('pointercancel', this.handlePointerEnd)
+    canvas.addEventListener('contextmenu', this.handleContextMenu)
 
     this.resizeObserver = new ResizeObserver(() => this.resize())
     this.resizeObserver.observe(container)
@@ -559,7 +664,6 @@ export class WorkcellScene {
     rig.setAperture(this.lastAperture)
     this.applyRobotVisibility(this.visibility)
     this.workcellObjects.setObjectVisibility(this.visibility)
-    this.applyAxesLabelVisibility()
     if (this.selectedId && !shouldShowSelectionOverlay(this.selectedId)) this.refreshSelectionOverlay()
     this.markShadowDirty()
   }
@@ -567,6 +671,7 @@ export class WorkcellScene {
   setWorkcell(cell: CellDefinition, assets: readonly AssetInstance[]): void {
     const previousWidth = this.cell.workbench.topSize[2]
     const nextWidth = cell.workbench.topSize[2]
+    const previousShadowKey = this.shadowKey
     const nextKey = structureKey(assets)
     const structuralChange = nextKey !== this.assetKey
     this.cell = cell
@@ -574,32 +679,38 @@ export class WorkcellScene {
     this.assetKey = nextKey
     this.workcellObjects.setCell(cell, assets)
     this.applyVisibility(this.visibility)
+    // 位置 / 朝向 / 布局 / 资产位姿真实变化才重绘阴影：拖动、沉降、传送带 / 容器移动与旋转都覆盖，
+    // 同值重复 set 不刷（白名单 id / 目标位姿不参与签名），保持静态帧阴影稳定。
+    this.shadowKey = shadowSignature(cell, assets)
+    if (structuralChange || this.shadowKey !== previousShadowKey) this.markShadowDirty()
     // 仅偏移 / 宽度变化时保留已有选中遮罩（拖动传送带 / 料箱时保留选中与红色非法遮罩）：
-    // 遮罩网格是 bin / conveyor / asset 网格的子节点，随 group 平移自动跟随。
+    // 遮罩网格是 bin / conveyor / asset 网格的子节点，随 group 平移 / 旋转自动跟随。
     if (structuralChange) this.refreshSelectionOverlay()
     if (nextWidth !== previousWidth && this.currentView !== null) this.setView(this.currentView)
   }
 
   setAssets(assets: readonly AssetInstance[]): void {
+    const previousShadowKey = this.shadowKey
     const nextKey = structureKey(assets)
     const structuralChange = nextKey !== this.assetKey
     this.assetKey = nextKey
     this.assets = assets
     this.workcellObjects.setAssets(assets)
     this.applyVisibility(this.visibility)
+    // 工件 / 障碍物的位置 / 朝向 / 形状 / 数量变化才会改变签名 → 标脏阴影；同值重复 set 不刷。
+    this.shadowKey = shadowSignature(this.cell, assets)
+    if (structuralChange || this.shadowKey !== previousShadowKey) this.markShadowDirty()
     if (structuralChange) this.refreshSelectionOverlay()
   }
 
   setTargetPose(worldPosition: Vec3, quaternion: Quat, supportHalfHeight: number): void {
-    // 目标图标 / 标签不参与阴影贴图（全部 castShadow=false），因此目标移动与箭头闪烁都不标脏阴影。
+    // 目标图标 / 标签不参与阴影贴图（全部 castShadow=false），因此目标移动与信标闪烁都不标脏阴影。
     this.workcellObjects.setTargetPose(worldPosition, quaternion, supportHalfHeight)
     this.markRenderDirty()
   }
 
   setLabelsVisible(visible: boolean): void {
-    this.labelsVisible = visible
     this.workcellObjects.setLabelsVisible(visible)
-    this.applyAxesLabelVisibility()
     this.markRenderDirty()
   }
 
@@ -616,29 +727,19 @@ export class WorkcellScene {
     this.robotRig.gripper.visible = visibility.gripper ?? true
   }
 
-  private applyAxesLabelVisibility(): void {
-    for (const label of this.axisLabels) label.visible = this.labelsVisible && this.axisVisible
-  }
-
   private applyVisibility(visibility: Record<string, boolean>): void {
+    const nextKey = visibilitySignature(visibility)
+    const changed = nextKey !== this.visibilityKey
+    this.visibilityKey = nextKey
     this.visibility = { ...visibility }
     this.applyRobotVisibility(this.visibility)
     this.workcellObjects.setObjectVisibility(this.visibility)
-    this.applyAxesLabelVisibility()
-    this.markShadowDirty()
+    // 仅显隐真实变化时标脏阴影（标签 / 目标显隐不影响阴影，但额外一次阴影片段开销可忽略）。
+    if (changed) this.markShadowDirty()
   }
 
   setVisibility(visibility: Record<string, boolean>): void {
     this.applyVisibility(visibility)
-  }
-
-  setAxesVisible(visible: boolean): void {
-    if (this.axisVisible === visible) return
-    this.axisVisible = visible
-    this.axesGroup.visible = visible
-    this.applyAxesLabelVisibility()
-    // 坐标轴几何体会投射阴影，显隐变化需要重绘阴影贴图。
-    this.markShadowDirty()
   }
 
   /* ---------------------------------------------------------------- 选择 / 遮罩 / 交互 */
@@ -705,14 +806,17 @@ export class WorkcellScene {
   private isRotatableSelection(): boolean {
     const id = this.selectedId
     if (!id) return false
-    if (id === 'target') return true
+    // 传送带与目标只允许 yaw；资产支持 yaw / roll。
+    if (id === 'target' || id === 'conveyor') return true
     return this.assets.some((asset) => asset.id === id)
   }
 
   private handleWheel = (event: WheelEvent): void => {
     if (this.disposed) return
-    if (this.activePointerId !== null) return
+    // 左键 pending / 正式拖拽期间不旋转对象。
+    if (this.activePointerId !== null || this.pendingDrag !== null) return
     const targetOnly = this.selectedId === 'target'
+    const conveyorOnly = this.selectedId === 'conveyor'
     const rotating = this.isRotatableSelection() && Boolean(this.callbacks.onRotate)
     // 未选中可旋转对象，或触控板捏合（ctrlKey）时交还 OrbitControls 缩放。
     if (!rotating || event.ctrlKey) {
@@ -724,7 +828,7 @@ export class WorkcellScene {
     if (delta === 0) return
     event.preventDefault()
     event.stopImmediatePropagation()
-    const axis = rotateAxisForWheel(event.shiftKey, targetOnly)
+    const axis = rotateAxisForWheel(event.shiftKey, targetOnly, conveyorOnly)
     if (axis !== this.wheelAxis) {
       this.wheelAccumulator = 0
       this.wheelAxis = axis
@@ -737,13 +841,14 @@ export class WorkcellScene {
       this.wheelResetTimer = null
     }, WHEEL_ROTATE_IDLE_MS)
     if (result.steps !== 0) {
-      this.callbacks.onRotate?.(axis, result.steps * WHEEL_ROTATE_STEP_DEG)
+      // 传送带 90°/步（四向吸附由 useWorkcell 完成）；资产 / 目标 15°/步。
+      this.callbacks.onRotate?.(axis, result.steps * wheelRotateStepDeg(this.selectedId))
     }
   }
 
   /* ---------------------------------------------------------------- 指针拾取 / 拖拽 */
 
-  private rayFromEvent(event: PointerEvent): SceneRay {
+  private rayFromEvent(event: { clientX: number; clientY: number; shiftKey?: boolean }): SceneRay {
     const rect = this.canvas.getBoundingClientRect()
     const ndc = new Vector2(
       ((event.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1,
@@ -754,7 +859,7 @@ export class WorkcellScene {
     return {
       origin: [origin.x, origin.y, origin.z],
       direction: [direction.x, direction.y, direction.z],
-      freeLift: event.shiftKey,
+      freeLift: event.shiftKey ?? false,
     }
   }
 
@@ -767,7 +872,7 @@ export class WorkcellScene {
     return true
   }
 
-  private pickSelectableId(event: PointerEvent): string | null {
+  private pickSelectableId(event: { clientX: number; clientY: number }): string | null {
     const ray = this.rayFromEvent(event)
     this.raycaster.set(new Vector3(...ray.origin), new Vector3(...ray.direction).normalize())
     const hits = this.raycaster.intersectObjects(this.scene.children, true)
@@ -787,7 +892,20 @@ export class WorkcellScene {
 
   private handlePointerDown = (event: PointerEvent): void => {
     this.pointerOrigin = { x: event.clientX, y: event.clientY, id: event.pointerId }
-    if (event.pointerType === 'mouse' && event.button !== 0) return
+    // 右键：记录起点用于“拖拽平移不弹菜单”的判定；OrbitControls 继续处理右键平移。
+    if (event.pointerType === 'mouse' && event.button !== 0) {
+      if (event.button === 2) {
+        this.rightPointerOrigin = { x: event.clientX, y: event.clientY, id: event.pointerId }
+        this.rightDragExceeded = false
+      } else {
+        this.rightPointerOrigin = null
+        this.rightDragExceeded = false
+      }
+      return
+    }
+    // 新的左键 / 触摸手势开始：丢弃可能残留的右键状态，避免影响之后键盘触发的 contextmenu。
+    this.rightPointerOrigin = null
+    this.rightDragExceeded = false
     const id = this.pickSelectableId(event)
     if (!id) {
       this.callbacks.onSelect?.(null)
@@ -795,18 +913,18 @@ export class WorkcellScene {
     }
     this.callbacks.onSelect?.(id)
     if (!this.movableIds.has(id) || !this.callbacks.onDragStart) return
+    // 左键按下只进入 pending：先选中并阻止 OrbitControls 抢占；位移超过阈值才 onDragStart。
+    // 单击（未拖动）不产生场景变更 / stale，也不调用 onDragEnd。
     event.preventDefault()
     event.stopImmediatePropagation()
-    this.activePointerId = event.pointerId
     this.wheelAccumulator = 0
     this.controls.enabled = false
+    this.pendingDrag = { id, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY }
     try {
       this.canvas.setPointerCapture(event.pointerId)
     } catch {
-      // 指针捕获失败时仍按 canvas 内移动继续拖拽。
+      // 指针捕获失败时仍按 canvas 内移动继续判定 / 拖拽。
     }
-    this.canvas.style.cursor = 'grabbing'
-    this.callbacks.onDragStart(id, this.rayFromEvent(event))
   }
 
   private handlePointerMove = (event: PointerEvent): void => {
@@ -817,12 +935,55 @@ export class WorkcellScene {
         this.currentView = null
       }
     }
+    const rightOrigin = this.rightPointerOrigin
+    if (rightOrigin && rightOrigin.id === event.pointerId) {
+      if (Math.hypot(event.clientX - rightOrigin.x, event.clientY - rightOrigin.y) > CONTEXT_MENU_DRAG_THRESHOLD_PX) {
+        // 右键平移相机：只移动相机，不弹舞台菜单。
+        this.rightDragExceeded = true
+      }
+    }
+    const pending = this.pendingDrag
+    if (pending && pending.pointerId === event.pointerId) {
+      if (Math.hypot(event.clientX - pending.startX, event.clientY - pending.startY) < DRAG_START_THRESHOLD_PX) return
+      // 超过阈值：此刻才正式进入拖拽，并立即同步一次 onDragMove，避免首次跟手延迟。
+      this.pendingDrag = null
+      this.activePointerId = event.pointerId
+      this.wheelAccumulator = 0
+      this.canvas.style.cursor = 'grabbing'
+      const ray = this.rayFromEvent(event)
+      this.callbacks.onDragStart?.(pending.id, ray)
+      this.callbacks.onDragMove?.(ray)
+      return
+    }
     if (this.activePointerId !== event.pointerId) return
     this.callbacks.onDragMove?.(this.rayFromEvent(event))
   }
 
   private handlePointerEnd = (event: PointerEvent): void => {
     if (this.pointerOrigin && this.pointerOrigin.id === event.pointerId) this.pointerOrigin = null
+    const rightOrigin = this.rightPointerOrigin
+    if (rightOrigin && rightOrigin.id === event.pointerId) {
+      // 保留右键起点 / 拖拽标志到 contextmenu 消费：Windows 上 contextmenu 可能晚于 pointerup。
+      if (
+        event.type === 'pointercancel' ||
+        Math.hypot(event.clientX - rightOrigin.x, event.clientY - rightOrigin.y) > CONTEXT_MENU_DRAG_THRESHOLD_PX
+      ) {
+        this.rightDragExceeded = true
+      }
+    }
+    const pending = this.pendingDrag
+    if (pending && pending.pointerId === event.pointerId) {
+      // 未超过阈值：仅完成选中，不触发任何拖拽回调，并恢复控件状态。
+      this.pendingDrag = null
+      try {
+        if (this.canvas.hasPointerCapture(event.pointerId)) this.canvas.releasePointerCapture(event.pointerId)
+      } catch {
+        // 指针捕获已经释放时忽略。
+      }
+      this.controls.enabled = true
+      this.canvas.style.cursor = ''
+      return
+    }
     if (this.activePointerId !== event.pointerId) return
     this.activePointerId = null
     try {
@@ -833,6 +994,28 @@ export class WorkcellScene {
     this.controls.enabled = true
     this.canvas.style.cursor = ''
     this.callbacks.onDragEnd?.()
+  }
+
+  private handleContextMenu = (event: MouseEvent): void => {
+    // 右键始终阻止浏览器默认菜单（包括右键拖动平移后的 contextmenu）。
+    event.preventDefault()
+    if (this.disposed) return
+    const origin = this.rightPointerOrigin
+    const dragged =
+      this.rightDragExceeded ||
+      (origin !== null &&
+        event.button === 2 &&
+        Math.hypot(event.clientX - origin.x, event.clientY - origin.y) > CONTEXT_MENU_DRAG_THRESHOLD_PX)
+    this.rightPointerOrigin = null
+    this.rightDragExceeded = false
+    if (dragged) return
+    if (!this.callbacks.onContextMenu) return
+    const hitId = this.pickSelectableId(event)
+    const targetId = resolveContextMenuTarget(hitId, this.selectedId, this.assets)
+    if (!targetId) return
+    // 命中可操作对象且尚未选中时先 onSelect；右键空白 / 不可操作对象回退当前选中，不改变选中。
+    if (hitId === targetId && this.selectedId !== targetId) this.callbacks.onSelect?.(targetId)
+    this.callbacks.onContextMenu({ id: targetId, x: event.clientX, y: event.clientY })
   }
 
   /* ---------------------------------------------------------------- 阴影 / 主题 / 轨迹 */
@@ -872,71 +1055,42 @@ export class WorkcellScene {
     this.grid = grid
   }
 
-  private buildAxes(): Group {
-    const group = new Group()
-    group.name = 'Base coordinate axes'
-    const originX = this.cell.robotBase[0] - 0.42
-    const originY = this.cell.tableTopY + 0.014
-    const originZ = this.cell.robotBase[2] + 0.28
-    group.position.set(originX, originY, originZ)
-
-    const axisLength = 0.2
-    const axisData: Array<{ role: 'axisX' | 'axisY' | 'axisZ'; rotation: [number, number, number]; labelOffset: [number, number, number]; label: string }> = [
-      { role: 'axisX', rotation: [0, 0, -Math.PI / 2], labelOffset: [0.26, 0, 0], label: 'X' },
-      { role: 'axisY', rotation: [0, 0, 0], labelOffset: [0, 0.27, 0], label: 'Y' },
-      { role: 'axisZ', rotation: [Math.PI / 2, 0, 0], labelOffset: [0, 0, 0.26], label: 'Z' },
-    ]
-
-    for (const item of axisData) {
-      const material = this.materials.standard(item.role, { metalness: 0.2, roughness: 0.4 }, { role: item.role, intensity: 0.55 })
-      const axis = new Group()
-      axis.rotation.set(...item.rotation)
-      axis.add(cylinderY(0.0055, 0.0055, axisLength, material, [0, axisLength / 2, 0], 12))
-      axis.add(coneAlong(0.017, 0.052, 'y', material, [0, axisLength + 0.026, 0]))
-      group.add(axis)
-      const label = createLabelSprite(this.materials, item.label, { width: 0.115, panel: false, role: item.role })
-      label.position.set(...item.labelOffset)
-      group.add(label)
-      this.axisLabels.push(label)
-    }
-    const caption = createLabelSprite(this.materials, 'BASE FRAME', { width: 0.38, role: 'labelMuted' })
-    caption.position.set(0.04, -0.045, 0.08)
-    group.add(caption)
-    this.axisLabels.push(caption)
-    return group
-  }
-
   setTrajectory(worldPoints: Vec3[]): void {
     this.markRenderDirty()
-    if (this.trajectory) {
-      this.scene.remove(this.trajectory)
-      this.trajectory.geometry.dispose()
-      const material = this.trajectory.material as LineBasicMaterial
-      material.dispose()
-      this.trajectory = null
-    }
+    this.disposeTrajectory()
     if (worldPoints.length < 2) return
-    const geometry = new BufferGeometry()
     const values: number[] = []
     for (const point of worldPoints) values.push(point[0], point[1], point[2])
-    geometry.setAttribute('position', new Float32BufferAttribute(values, 3))
-    const material = new LineBasicMaterial({
-      color: this.palette.target,
-      transparent: true,
-      opacity: 0.76,
-      depthWrite: false,
-      depthTest: false,
-    })
-    const line = new Line(geometry, material)
-    line.renderOrder = 3
-    line.visible = this.trajectoryVisible
-    this.scene.add(line)
-    this.trajectory = line
+    // 同一路径画两层：较宽的明暗描边在下、2 px 主色线在上。两者都关闭深度测试，
+    // 始终像 HUD 叠层一样压在机体 / 台面上；透明层不写深度，描边不会污染后续绘制。
+    const buildStroke = (color: string, linewidth: number, renderOrder: number): Line2 => {
+      const geometry = new LineGeometry()
+      geometry.setPositions(values)
+      const material = new LineMaterial({
+        color,
+        linewidth,
+        transparent: true,
+        opacity: 1,
+        depthWrite: false,
+        depthTest: false,
+      })
+      const line = new Line2(geometry, material)
+      line.renderOrder = renderOrder
+      return line
+    }
+    const halo = buildStroke(this.palette.trajectoryHalo, TRAJECTORY_HALO_WIDTH_PX, 2)
+    const core = buildStroke(this.palette.trajectory, TRAJECTORY_LINE_WIDTH_PX, 3)
+    const group = new Group()
+    group.name = 'Planned TCP trajectory'
+    group.visible = this.trajectoryVisible
+    group.add(halo, core)
+    this.scene.add(group)
+    this.trajectory = { group, halo, core }
   }
 
   setTrajectoryVisible(visible: boolean): void {
     this.trajectoryVisible = visible
-    if (this.trajectory) this.trajectory.visible = visible
+    if (this.trajectory) this.trajectory.group.visible = visible
     this.markRenderDirty()
   }
 
@@ -948,10 +1102,25 @@ export class WorkcellScene {
     this.hemiLight.groundColor.set(this.palette.stageBg)
     this.keyLight.color.set(this.palette.keyLight)
     this.rimLight.color.set(this.palette.stageAccent)
-    if (this.trajectory) (this.trajectory.material as LineBasicMaterial).color.set(this.palette.target)
+    if (this.trajectory) {
+      this.trajectory.halo.material.color.set(this.palette.trajectoryHalo)
+      this.trajectory.core.material.color.set(this.palette.trajectory)
+    }
     this.rebuildGrid(this.palette)
     // 标签 / 计数牌贴图通过 SceneMaterials.onRefresh 重绘；阴影贴图随之更新一次。
     this.markShadowDirty()
+  }
+
+  /** 移除并释放主线 / 描边；几何与材质都是轨迹独占，主题切换只改颜色不重建。 */
+  private disposeTrajectory(): void {
+    const trajectory = this.trajectory
+    if (!trajectory) return
+    this.scene.remove(trajectory.group)
+    for (const line of [trajectory.halo, trajectory.core]) {
+      line.geometry.dispose()
+      line.material.dispose()
+    }
+    this.trajectory = null
   }
 
   /* ---------------------------------------------------------------- 主循环 / 释放 */
@@ -968,13 +1137,12 @@ export class WorkcellScene {
       if (u >= 1) this.cameraTween = null
     }
     this.controls.update()
-    // 动画（皮带纹理偏移、目标箭头闪烁）始终按真实时间推进；是否真正渲染由 dirty / 空闲节流决定。
+    // 动画（皮带纹理偏移、目标信标闪烁 / 自转）始终按真实时间推进；是否真正渲染由 dirty / 空闲节流决定。
     this.workcellObjects.update((now - this.startedAt) / 1000)
-    this.axesGroup.visible = this.axisVisible
     const idleAnimationDue = now - this.lastRenderAt >= IDLE_RENDER_INTERVAL_MS
     // 按需渲染：状态 / 相机变化立即渲染；空闲时只以约 15 fps 渲染闪烁箭头与皮带纹理。
     if (this.renderDirty || idleAnimationDue) {
-      // 按需阴影：只有标脏的帧才让 WebGLShadowMap 重绘；相机环绕 / 箭头闪烁 / 皮带纹理都不标脏。
+      // 按需阴影：只有标脏的帧才让 WebGLShadowMap 重绘；相机环绕 / 信标闪烁 / 皮带纹理都不标脏。
       if (this.shadowDirty) {
         this.renderer.shadowMap.needsUpdate = true
         this.shadowDirty = false
@@ -1003,25 +1171,21 @@ export class WorkcellScene {
     this.canvas.removeEventListener('pointermove', this.handlePointerMove)
     this.canvas.removeEventListener('pointerup', this.handlePointerEnd)
     this.canvas.removeEventListener('pointercancel', this.handlePointerEnd)
+    this.canvas.removeEventListener('contextmenu', this.handleContextMenu)
 
     this.clearSelectionOverlay()
     this.workcellObjects.dispose()
     disposeRigGeometries(this.robotRig.root)
-    for (const label of this.axisLabels) disposeSprite(label)
-    this.axisLabels.length = 0
-    this.scene.remove(this.axesGroup)
+    this.pendingDrag = null
+    this.activePointerId = null
+    this.rightPointerOrigin = null
     if (this.grid) {
       this.scene.remove(this.grid)
       this.grid.geometry.dispose()
       ;(this.grid.material as LineBasicMaterial).dispose()
       this.grid = null
     }
-    if (this.trajectory) {
-      this.scene.remove(this.trajectory)
-      this.trajectory.geometry.dispose()
-      ;(this.trajectory.material as LineBasicMaterial).dispose()
-      this.trajectory = null
-    }
+    this.disposeTrajectory()
     this.materials.dispose()
     this.environmentTexture?.dispose()
     this.scene.environment = null

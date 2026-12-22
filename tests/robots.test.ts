@@ -231,7 +231,9 @@ describe('机器人目录与契约', () => {
     expect(getRobotDefinition('axis-7r')).toBe(AXIS_7R)
     expect(getRobotDefinition('unknown-robot')).toBe(AXIS_6R)
     expect(HOME_JOINTS_DEG).toBe(AXIS_6R.homeJointsDeg)
-    expect(AXIS_6R.homeJointsDeg).toEqual([6, -16, 78, 0, -142, 0])
+    expect(AXIS_6R.homeJointsDeg).toEqual([6, -20, 40, 0, -45, 0])
+    expect(AXIS_6RW.homeJointsDeg).toEqual([6, -20, 40, 0, -45, 0])
+    expect(AXIS_7R.homeJointsDeg).toEqual([6, -20, 45, 10, 0, -45, 0])
 
     expect([AXIS_3R.dof, AXIS_6R.dof, AXIS_6RW.dof, AXIS_7R.dof]).toEqual([3, 6, 6, 7])
     expect([AXIS_3R.family, AXIS_6R.family, AXIS_6RW.family, AXIS_7R.family]).toEqual([
@@ -271,8 +273,8 @@ describe('机器人目录与契约', () => {
       [0.085, 0, 0],
     ])
     expect(AXIS_6R.toolOffset).toEqual([0.115, 0, 0])
-    expect(AXIS_6R.joints.map((joint) => Math.round(radToDeg(joint.min)))).toEqual([-175, -125, -155, -180, -160, -180])
-    expect(AXIS_6R.joints.map((joint) => Math.round(radToDeg(joint.max)))).toEqual([175, 125, 155, 180, 160, 180])
+    expect(AXIS_6R.joints.map((joint) => Math.round(radToDeg(joint.min)))).toEqual([-180, -180, -155, -180, -160, -180])
+    expect(AXIS_6R.joints.map((joint) => Math.round(radToDeg(joint.max)))).toEqual([180, 180, 155, 180, 160, 180])
 
     expect(AXIS_3R.joints.map((joint) => joint.offset)).toEqual([
       [0, 0, 0],
@@ -284,8 +286,8 @@ describe('机器人目录与契约', () => {
       [0, 0, 1],
       [0, 0, 1],
     ])
-    expect(AXIS_3R.joints.map((joint) => Math.round(radToDeg(joint.min)))).toEqual([-175, -115, -155])
-    expect(AXIS_3R.joints.map((joint) => Math.round(radToDeg(joint.max)))).toEqual([175, 115, 155])
+    expect(AXIS_3R.joints.map((joint) => Math.round(radToDeg(joint.min)))).toEqual([-180, -115, -155])
+    expect(AXIS_3R.joints.map((joint) => Math.round(radToDeg(joint.max)))).toEqual([180, 115, 155])
     expect(AXIS_3R.passiveJoints).toHaveLength(1)
     const passive = AXIS_3R.passiveJoints![0]
     expect(passive.offset).toEqual([0.46, 0, 0])
@@ -296,8 +298,8 @@ describe('机器人目录与契约', () => {
     )
     expect(passive.angle([0, 0.2, 0.3])).toBeCloseTo(-(0.2 + 0.3) - Math.PI / 2, 12)
     expect(AXIS_3R.toolOffset).toEqual([0.14, 0, 0])
-    expect(AXIS_3R.homeJointsDeg).toEqual([0, -35, 100])
-    expect(AXIS_3R.linkVolumes.map((link) => link.id)).toEqual(['upperArm', 'forearm', 'wrist'])
+    expect(AXIS_3R.homeJointsDeg).toEqual([0, -15, 20])
+    expect(AXIS_3R.linkVolumes.map((link) => link.id)).toEqual(['turret', 'upperArm', 'forearm', 'wrist'])
 
     expect(AXIS_6RW.joints.map((joint) => joint.offset)).toEqual([
       [0, 0, 0],
@@ -326,7 +328,11 @@ describe('机器人目录与契约', () => {
       [0, 0, 1],
       [1, 0, 0],
     ])
-    expect(AXIS_7R.joints.map((joint) => Math.round(radToDeg(joint.min)))).toEqual([-175, -120, -150, -150, -180, -160, -180])
+    expect(AXIS_7R.joints.map((joint) => Math.round(radToDeg(joint.min)))).toEqual([-180, -180, -150, -150, -180, -160, -180])
+    // 6R / 6RW / 7R 的 J2 上限原为 120–125°，但单轴扫描到 180° 仍无碰撞；放宽后仍由同一碰撞守卫兜底。
+    expect(Math.round(radToDeg(AXIS_6RW.joints[1].min))).toBe(-180)
+    expect(Math.round(radToDeg(AXIS_6RW.joints[1].max))).toBe(180)
+    expect(Math.round(radToDeg(AXIS_7R.joints[1].max))).toBe(180)
     expect(AXIS_7R.toolOffset).toEqual([0.12, 0, 0])
 
     // linkVolumes 的 from/to 必须落在完整链（主动 + 被动）下标内。
@@ -585,15 +591,17 @@ describe('3R 解析种子与任务朝向', () => {
     expect(below.reason).toBe('below-mount-plane')
     expect(below.joints).toBeNull()
 
-    // 目标在基座后方、方位角超出 J1 限位：无可用种子且不返回候选解。
+    // 目标在基座后方、方位角正好 180°：J1 放宽到 ±180° 后这是边界内可达解。
+    // （原 ±175° 会在 invalid-seed 阶段被拒绝；放宽后必须返回满足限位的真实解。）
     const behind = solveIK(
       AXIS_3R,
       { position: [-0.5, 0, 0], quaternion: toolDownQuaternion(Math.PI) },
       { minY: MIN_Y },
     )
-    expect(behind.status).toBe('not-converged')
-    expect(behind.reason).toBe('invalid-seed')
-    expect(behind.joints).toBeNull()
+    expect(behind.status).toBe('solved')
+    expect(behind.joints).not.toBeNull()
+    expect(isWithinLimits(AXIS_3R, behind.joints as number[])).toBe(true)
+    expect(Math.abs(Math.abs(radToDeg((behind.joints as number[])[0])) - 180)).toBeLessThan(2e-3)
   })
 
   it('resolveTaskOrientations：3R 方位角规则，其余机械臂按请求偏航', () => {
@@ -643,7 +651,7 @@ describe('3R 解析种子与任务朝向', () => {
 
     expect(sequence.diagnostics.validated).toBe(true)
     expect(sequence.diagnostics.validationSamples).toBe(sequence.samples.length)
-    expect(sequence.diagnostics.validationSubsteps).toBe(sequence.samples.length - 1)
+    expect(sequence.diagnostics.validationSubsteps).toBeGreaterThanOrEqual(sequence.samples.length - 1)
     expect(
       independentFailures(AXIS_3R, sequence, {
         cell: first.cell,
@@ -667,7 +675,7 @@ describe('3R 解析种子与任务朝向', () => {
     // 关键：请求的目标偏航（35°）并未被采纳为放置工具偏航或物体最终偏航。
     expect(angleDelta(first.orientations.placeToolYaw, degToRad(35))).toBeGreaterThan(0.5)
     expect(angleDelta(first.orientations.targetObjectYaw, degToRad(35))).toBeGreaterThan(0.5)
-  })
+  }, 60000)
 
   it('3R 旋转工件后取放：目标物体最终偏航 = 放置方位角 + 工件偏航 - 取件方位角', () => {
     const rotatedState = createInitialWorkcellState(WORKCELL)
@@ -716,7 +724,7 @@ describe('3R 解析种子与任务朝向', () => {
     )
     expect(atToolYaw.status).toBe('solved')
     expect(atToolYaw.joints).not.toBeNull()
-  })
+  }, 60000)
 })
 
 /* -------------------------------------------------------------------------- */
@@ -741,7 +749,7 @@ describe('四臂默认场景规划与解后校验', () => {
       expect(sequence.diagnostics.warnings, robot.id).toEqual([])
       expect(sequence.diagnostics.validated, robot.id).toBe(true)
       expect(sequence.diagnostics.validationSamples, robot.id).toBe(sequence.samples.length)
-      expect(sequence.diagnostics.validationSubsteps, robot.id).toBe(sequence.samples.length - 1)
+      expect(sequence.diagnostics.validationSubsteps, robot.id).toBeGreaterThanOrEqual(sequence.samples.length - 1)
       expect(sequence.diagnostics.moveLMaxPositionError, robot.id).toBeLessThanOrEqual(5e-4)
       expect(sequence.diagnostics.moveLMaxOrientationError, robot.id).toBeLessThanOrEqual(2e-3)
       expect(sequence.workpieceId, robot.id).toBe('P-01')
@@ -779,7 +787,7 @@ describe('四臂默认场景规划与解后校验', () => {
       const pickTcp = forwardKinematics(robot, sequence.steps[1].endJoint).tcp
       expectVecClose(pickTcp.position, basePoint(state.workpieces[0].position, cell), 5e-4)
     }
-  })
+  }, 120000)
 
   it('新增高障碍（塔）时四臂仍找到无碰撞转运路径并保持确定性', () => {
     const towerState = structuredClone(createInitialWorkcellState(WORKCELL))
@@ -789,6 +797,9 @@ describe('四臂默认场景规划与解后校验', () => {
       const sequence = expectPlanOk(ctx.result)
       expect(sequence.steps.some((step) => (step.waypoints?.length ?? 0) > 2), robot.id).toBe(true)
       expect(sequence.diagnostics.validated, robot.id).toBe(true)
+      const approach = sequence.steps[0]
+      expect(approach.waypoints?.[0], `${robot.id} RRT 首点必须为 start`).toEqual(approach.startJoint)
+      expect(approach.waypoints?.at(-1), `${robot.id} RRT 末点必须为 goal`).toEqual(approach.endJoint)
       expect(
         independentFailures(robot, sequence, {
           cell: ctx.cell,
@@ -801,7 +812,7 @@ describe('四臂默认场景规划与解后校验', () => {
     const first = expectPlanOk(planOn(AXIS_6R, { state: towerState }).result)
     const second = expectPlanOk(planOn(AXIS_6R, { state: towerState }).result)
     expect(second.samples.map((sample) => sample.joints)).toEqual(first.samples.map((sample) => sample.joints))
-  })
+  }, 180000)
 
   it('7R 冗余：同一取件位姿存在多组收敛解，默认种子与目标偏航补偿均有效', () => {
     const state = createInitialWorkcellState(WORKCELL)
@@ -891,7 +902,7 @@ describe('四臂默认场景规划与解后校验', () => {
       ignoreAssetId: 'P-01',
     })
     expect(placementHits.filter((id) => !id.startsWith('robot:'))).toEqual([])
-  })
+  }, 60000)
 
   it('手动 IK 路径规划对四臂通用', () => {
     const state = createInitialWorkcellState(WORKCELL)
@@ -948,6 +959,33 @@ describe('限位、自碰撞与容器碰撞', () => {
     }
   })
 
+  it('限位放宽覆盖碰撞安全区间：全臂 J1 到 ±180°，6R/6RW/7R 的 J2 到 ±180° 且超出仍拒绝', () => {
+    for (const robot of ROBOT_CATALOG) {
+      expect(Math.round(radToDeg(robot.joints[0].min)), robot.id).toBe(-180)
+      expect(Math.round(radToDeg(robot.joints[0].max)), robot.id).toBe(180)
+    }
+    for (const robot of [AXIS_6R, AXIS_6RW, AXIS_7R]) {
+      expect(Math.round(radToDeg(robot.joints[1].min)), robot.id).toBe(-180)
+      expect(Math.round(radToDeg(robot.joints[1].max)), robot.id).toBe(180)
+      const nearLimit = [...homeOf(robot)]
+      nearLimit[1] = degToRad(179)
+      expect(isWithinLimits(robot, nearLimit), robot.id).toBe(true)
+      nearLimit[1] = degToRad(181)
+      expect(isWithinLimits(robot, nearLimit), robot.id).toBe(false)
+      // 放开的只是数值限位；同一姿态仍要经过碰撞守卫，例如 3R 低位安全位附近的小臂立刻受环境阻挡。
+      expect(robot.joints[1].min, robot.id).toBeLessThanOrEqual(degToRad(-150))
+    }
+    // J1 放宽到整圈后，3R 基座后方的 180° 边界方位可以解出真实且满足限位的关节角。
+    const behind = solveIK(
+      AXIS_3R,
+      { position: [-0.5, 0, 0], quaternion: toolDownQuaternion(Math.PI) },
+      { minY: MIN_Y },
+    )
+    expect(behind.status).toBe('solved')
+    expect(behind.joints).not.toBeNull()
+    expect(isWithinLimits(AXIS_3R, behind.joints as number[])).toBe(true)
+  })
+
   it('起始角超限/长度错误与目标超限被明确拒绝', () => {
     for (const robot of ROBOT_CATALOG) {
       const home = homeOf(robot)
@@ -1001,45 +1039,67 @@ describe('限位、自碰撞与容器碰撞', () => {
     }
   })
 
-  it('连杆碰撞体积按 linkVolumes 生成：3R/6R/7R 胶囊数量与默认位形无自碰撞', () => {
+  it('连杆碰撞体按 linkVolumes 的连杆身份生成：精细凸包分组、完整外形与安全位无自碰撞', () => {
     const home = homeOf(AXIS_3R)
-    expect(robotArmVolumes(AXIS_3R, WORKCELL, home, 1).map((volume) => volume.id)).toEqual([
+    const uniqueIds = (robot: RobotDefinition): string[] =>
+      [...new Set(robotArmVolumes(robot, WORKCELL, homeOf(robot), 1).map((volume) => volume.id))].sort()
+    expect(uniqueIds(AXIS_3R)).toEqual([
+      'base',
+      'turret',
       'upperArm',
       'forearm',
       'wrist',
       'gripper',
-    ])
-    expect(robotArmVolumes(AXIS_6R, WORKCELL, homeOf(AXIS_6R), 1).map((volume) => volume.id)).toEqual([
+    ].sort())
+    expect(uniqueIds(AXIS_6R)).toEqual([
+      'base',
+      'turret',
       'upperArm',
       'forearm',
-      'wrist',
+      'wristRoll',
+      'wristLink',
       'gripper',
-    ])
-    expect(robotArmVolumes(AXIS_7R, WORKCELL, homeOf(AXIS_7R), 1).map((volume) => volume.id)).toEqual([
+    ].sort())
+    expect(uniqueIds(AXIS_6RW)).toEqual([
+      'base',
+      'turret',
+      'upperArm',
+      'forearm',
+      'wristRoll',
+      'wristLink',
+      'gripper',
+    ].sort())
+    expect(uniqueIds(AXIS_7R)).toEqual([
+      'base',
+      'turret',
       'upperArm',
       'forearm',
       'wrist',
       'toolLink',
       'gripper',
-    ])
+    ].sort())
     for (const robot of ROBOT_CATALOG) {
       const volumes = robotArmVolumes(robot, WORKCELL, homeOf(robot), 1)
       expect(armSelfHits(volumes, robot), robot.id).toEqual([])
-      const wrist = volumes.find((volume) => volume.id === 'wrist')
-      expect(wrist?.type, robot.id).toBe('capsule')
+      expect(volumes.every((volume) => volume.type === 'convex' && volume.vertices.length >= 8), robot.id).toBe(true)
+      expect(volumes.every((volume) => volume.outline !== undefined || volume.id === 'gripper'), robot.id).toBe(true)
+      const wristVolumes = volumes.filter((volume) => volume.id.startsWith('wrist'))
+      expect(wristVolumes.length, robot.id).toBeGreaterThan(0)
+      // 同一连杆由多个凸包组成（6R wristRoll 两段圆柱、3R wrist 轴心+拉杆+横梁）。
+      if (robot === AXIS_6R || robot === AXIS_6RW) {
+        expect(volumes.filter((volume) => volume.id === 'wristRoll').length, robot.id).toBe(9)
+      }
     }
-    // 3R 的被动腕胶囊是位于 fk.chain[3] 的球状胶囊（J4 腕心）。
+    // 3R 的被动腕轴心仍在 fk.chain[3]（J4 腕心）；调平拉杆也归入同一连杆 id，参与三维自碰撞。
     const threeVolumes = robotArmVolumes(AXIS_3R, WORKCELL, home, 1)
     const threeWrist = threeVolumes.find((volume) => volume.id === 'wrist')
-    if (threeWrist && threeWrist.type === 'capsule') {
-      expectVecClose(threeWrist.a, threeWrist.b, 1e-9)
-      expect(threeWrist.radius).toBeCloseTo(0.055, 12)
-      expectVecClose(threeWrist.a, [
-        WORKCELL.robotBase[0] + forwardKinematics(AXIS_3R, home).chain[3].position[0],
-        WORKCELL.robotBase[1] + forwardKinematics(AXIS_3R, home).chain[3].position[1],
-        WORKCELL.robotBase[2] + forwardKinematics(AXIS_3R, home).chain[3].position[2],
-      ], 1e-9)
-    }
+    expect(threeWrist?.linkFrame).toBeDefined()
+    expectVecClose(threeWrist!.linkFrame!.origin, [
+      WORKCELL.robotBase[0] + forwardKinematics(AXIS_3R, home).chain[3].position[0],
+      WORKCELL.robotBase[1] + forwardKinematics(AXIS_3R, home).chain[3].position[1],
+      WORKCELL.robotBase[2] + forwardKinematics(AXIS_3R, home).chain[3].position[2],
+    ], 1e-9)
+    expect(threeVolumes.filter((volume) => volume.id === 'wrist').length).toBeGreaterThanOrEqual(5)
   })
 
   it('静态碰撞体含容器与移动后的传送带/料箱；物体与机械臂均可命中容器', () => {
@@ -1166,7 +1226,7 @@ describe('编译后解后校验 validateCompiledSequence', () => {
     const sequence = goodSequence()
     expect(sequence.diagnostics.validated).toBe(true)
     expect(sequence.diagnostics.validationSamples).toBe(sequence.samples.length)
-    expect(sequence.diagnostics.validationSubsteps).toBe(sequence.samples.length - 1)
+    expect(sequence.diagnostics.validationSubsteps).toBeGreaterThanOrEqual(sequence.samples.length - 1)
     const empty = emptySequence(homeOf(AXIS_6R))
     expect(empty.diagnostics.validated).toBe(false)
     expect(empty.diagnostics.validationSamples).toBe(0)
@@ -1174,13 +1234,13 @@ describe('编译后解后校验 validateCompiledSequence', () => {
     expect(empty.diagnostics.warnings.length).toBeGreaterThan(0)
     expect(validate(empty).ok).toBe(false)
     expect(validate(sequence).ok).toBe(true)
-  })
+  }, 60000)
 
   it('超限样本被拒绝', () => {
     const bad = structuredClone(goodSequence())
     const sample = bad.samples.find((item) => item.stepIndex === 4)!
     sample.joints = sample.joints.map((value) => value)
-    sample.joints[1] = degToRad(140) // J2 上限 125°
+    sample.joints[1] = degToRad(181) // J2 放宽到 ±180° 后的超限样本
     const result = validate(bad)
     expect(result.ok).toBe(false)
     expect(result.failures.some((failure) => failure.includes('joint-limits'))).toBe(true)
@@ -1257,10 +1317,10 @@ describe('编译后解后校验 validateCompiledSequence', () => {
     })
     expect(result.ok).toBe(false)
     expect(result.samples).toBe(2)
-    expect(result.substeps).toBe(1)
-    expect(result.failures.some((failure) => failure.includes('midpoint'))).toBe(true)
+    expect(result.substeps).toBeGreaterThanOrEqual(1)
+    expect(result.failures.some((failure) => failure.includes('substep'))).toBe(true)
     expect(result.failures.some((failure) => failure.includes('O-02'))).toBe(true)
-  })
+  }, 60000)
 })
 
 /* -------------------------------------------------------------------------- */

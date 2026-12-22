@@ -131,7 +131,8 @@ const addLabel = computed(() => {
   return t('objects.contextAdd', { name: categoryLabel(category) })
 })
 const deleteLabel = computed(() => t('objects.contextDelete', { code: menuCode.value ?? '—' }))
-const rotateLabel = computed(() => t('objects.contextRotate', { code: menuCode.value ?? '—' }))
+// 左栏资产菜单的旋转项直接旋转 90°（与舞台右键菜单一致），不再进入旋转模式。
+const rotateLabel = computed(() => t('objects.contextRotate'))
 const fixedMenuLocked = computed(() => (menu.value?.kind === 'fixed' ? isLocked(menu.value.targetId) : false))
 const lockMenuLabel = computed(() => {
   const current = menu.value
@@ -831,10 +832,10 @@ onBeforeUnmount(() => {
   border-radius: 1px;
   color: var(--color-text-secondary);
   transition:
-    background-color var(--motion-fast) ease,
-    color var(--motion-fast) ease,
-    border-color var(--motion-fast) ease,
-    opacity var(--motion-fast) ease;
+    background-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    opacity var(--motion-fast) var(--ease-out);
 }
 
 .object-row:hover {
@@ -918,7 +919,7 @@ onBeforeUnmount(() => {
   background: transparent;
   color: var(--color-text-tertiary);
   cursor: pointer;
-  transition: color var(--motion-fast) ease;
+  transition: color var(--motion-fast) var(--ease-out);
 }
 
 .object-eye-button:hover {
@@ -927,7 +928,7 @@ onBeforeUnmount(() => {
 
 .object-eye {
   opacity: 0.62;
-  transition: opacity var(--motion-fast) ease;
+  transition: opacity var(--motion-fast) var(--ease-out);
 }
 
 .object-eye-button:hover .object-eye,
@@ -975,7 +976,7 @@ onBeforeUnmount(() => {
 .robot-chevron {
   flex: none;
   color: var(--color-accent);
-  transition: transform var(--motion-fast) ease;
+  transition: transform var(--motion-fast) var(--ease-out);
 }
 
 .object-row.is-picker-open .robot-chevron {
@@ -994,7 +995,7 @@ onBeforeUnmount(() => {
   background: transparent;
   color: var(--color-text-tertiary);
   cursor: pointer;
-  transition: color var(--motion-fast) ease;
+  transition: color var(--motion-fast) var(--ease-out);
 }
 
 .object-lock-button:hover {
@@ -1047,9 +1048,9 @@ onBeforeUnmount(() => {
   text-align: left;
   cursor: pointer;
   transition:
-    background-color var(--motion-fast) ease,
-    border-color var(--motion-fast) ease,
-    color var(--motion-fast) ease;
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out);
 }
 
 .asset-group-button:hover {
@@ -1100,8 +1101,8 @@ onBeforeUnmount(() => {
   color: var(--color-accent);
   cursor: pointer;
   transition:
-    background-color var(--motion-fast) ease,
-    border-color var(--motion-fast) ease;
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out);
 }
 
 .asset-add-button:hover {
@@ -1163,7 +1164,6 @@ onBeforeUnmount(() => {
   height: 5px;
   border-radius: 50%;
   background: var(--color-accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-accent) 24%, transparent);
 }
 
 .workbench-width {
@@ -1209,11 +1209,7 @@ onBeforeUnmount(() => {
 
 .width-range::-webkit-slider-runnable-track {
   height: 3px;
-  background: linear-gradient(
-    to right,
-    var(--color-accent) 0 var(--pct),
-    var(--color-border-subtle) var(--pct) 100%
-  );
+  background: var(--color-border-subtle);
 }
 
 .width-range::-webkit-slider-thumb {
@@ -1227,13 +1223,10 @@ onBeforeUnmount(() => {
   background: var(--color-accent);
   box-shadow: 0 0 0 2px var(--color-surface-sunken);
   transform: rotate(45deg);
-  transition:
-    transform var(--motion-fast) var(--ease-spring),
-    box-shadow var(--motion-fast) ease;
 }
 
 .width-range:hover::-webkit-slider-thumb {
-  transform: rotate(45deg) scale(1.16);
+  border-color: var(--color-accent);
 }
 
 .width-range::-moz-range-track {
@@ -1256,7 +1249,7 @@ onBeforeUnmount(() => {
 }
 
 .width-range:hover::-moz-range-thumb {
-  transform: rotate(45deg) scale(1.16);
+  border-color: var(--color-accent);
 }
 
 .width-note {
@@ -1564,8 +1557,8 @@ onBeforeUnmount(() => {
   text-align: left;
   cursor: pointer;
   transition:
-    background-color var(--motion-fast) ease,
-    border-color var(--motion-fast) ease;
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out);
 }
 
 .robot-option:hover {

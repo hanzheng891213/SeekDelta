@@ -22,6 +22,10 @@ type IconName =
   | 'lock'
   | 'unlock'
   | 'chevronDown'
+  | 'chevronRight'
+  | 'log'
+  | 'download'
+  | 'close'
 
 const props = withDefaults(defineProps<{ name: IconName; size?: number }>(), { size: 16 })
 
@@ -46,6 +50,10 @@ const ICONS: Record<IconName, { path: string; filled?: boolean }> = {
   lock: { path: 'M7.5 10.5V8a4.5 4.5 0 0 1 9 0v2.5 M5.5 10.5h13v9.5h-13z M12 14.2v2.6' },
   unlock: { path: 'M7.5 10.5V8a4.5 4.5 0 0 1 8.6-2 M5.5 10.5h13v9.5h-13z M12 14.2v2.6' },
   chevronDown: { path: 'M6 9.5 12 15.5 18 9.5' },
+  chevronRight: { path: 'M9 5.5 15.5 12 9 18.5' },
+  log: { path: 'M6.5 4.5h11v15h-11z M9.5 8.5h5M9.5 12h5M9.5 15.5h3' },
+  download: { path: 'M12 4v10.5 M7.5 10.5 12 15l4.5-4.5 M5 19.5h14' },
+  close: { path: 'M6 6l12 12M18 6 6 18' },
 }
 
 const icon = computed(() => ICONS[props.name])

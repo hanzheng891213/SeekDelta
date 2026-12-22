@@ -65,6 +65,7 @@ const emit = defineEmits<{
   (event: 'drag-move', ray: SceneRay): void
   (event: 'drag-end'): void
   (event: 'rotate', axis: RotateAxis, deltaDeg: number): void
+  (event: 'context-menu', id: string, x: number, y: number): void
 }>()
 
 const containerRef = ref<HTMLDivElement | null>(null)
@@ -96,6 +97,7 @@ onMounted(() => {
       onDragMove: (ray) => emit('drag-move', ray),
       onDragEnd: () => emit('drag-end'),
       onRotate: (axis, deltaDeg) => emit('rotate', axis, deltaDeg),
+      onContextMenu: (payload) => emit('context-menu', payload.id, payload.x, payload.y),
     }
     const options: StageOptions = {
       theme: props.theme,
@@ -183,10 +185,6 @@ function setView(view: CameraView): void {
   scene?.setView(view)
 }
 
-function setAxesVisible(visible: boolean): void {
-  scene?.setAxesVisible(visible)
-}
-
 function setTrajectoryVisible(visible: boolean): void {
   scene?.setTrajectoryVisible(visible)
 }
@@ -196,7 +194,7 @@ onBeforeUnmount(() => {
   scene = null
 })
 
-defineExpose({ setView, setAxesVisible, setTrajectoryVisible })
+defineExpose({ setView, setTrajectoryVisible })
 </script>
 
 <template>
