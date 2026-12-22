@@ -5,7 +5,8 @@ import vue from '@vitejs/plugin-vue'
 import { codeInspectorPlugin } from 'code-inspector-plugin'
 
 const projectRoot = fileURLToPath(new URL('.', import.meta.url))
-const devWatchPath = /^(?:src|css|public)(?:\/|$)|^(?:index\.html|vite\.config\.ts|package\.json|package-lock\.json)$/
+const devWatchPath =
+  /^(?:src|css|public)(?:\/|$)|^(?:index\.html|v01\.html|vite\.config\.ts|package\.json|package-lock\.json)$/
 
 function isIgnoredWatchPath(filePath: string) {
   const relativePath = relative(projectRoot, filePath).split(sep).join('/')
@@ -40,5 +41,12 @@ export default defineConfig({
   build: {
     target: 'es2022',
     sourcemap: false,
+    rollupOptions: {
+      input: {
+        // 主工作台入口保持不变；/v01.html 是独立的 V0.1 技术预研核验页，不污染产品工作台。
+        main: fileURLToPath(new URL('index.html', import.meta.url)),
+        v01: fileURLToPath(new URL('v01.html', import.meta.url)),
+      },
+    },
   },
 })

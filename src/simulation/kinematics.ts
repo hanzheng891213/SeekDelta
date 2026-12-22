@@ -76,7 +76,11 @@ export function forwardKinematics(robot: RobotDefinition, joints: readonly numbe
   return { joints: active, chain, tcp }
 }
 
-/** 世界系旋转向量：将当前姿态转到目标姿态的最短旋转，顺序 [x, y, z]（rad）。 */
+/**
+ * 世界系旋转向量：将当前姿态转到目标姿态的最短旋转，顺序 [x, y, z]（rad）。
+ * 其模长即两姿态间的测地角 θ = 2·atan2(|vec(q_t·q_c⁻¹)|, |w|) = 2·acos(|q_t·q_c|) ∈ [0, π]；
+ * 先用 w ≥ 0 取最短半球，再以 atan2 计算，小角度下数值稳定。IK 的 orientationError 即该向量的模长。
+ */
 export function orientationErrorVector(target: Quat, current: Quat): Vec3 {
   const qTarget = quatFromTuple(target)
   const qCurrent = quatFromTuple(current)
@@ -142,6 +146,143 @@ export function geometricJacobian(
   return jacobian
 }
 
+/**
+ * 对称矩阵特征值（循环 Jacobi 旋转，按降序返回）。
+ * 仅用于 n ≤ 7 的 JᵀJ；纯数组运算、确定性、不依赖第三方线性代数库。
+ * 每轮扫描用正交相似变换逐个消去非对角元，收敛判据为非对角平方和 ≤ 1e-30·max(元素²)，
+ * 对 J5→0 这类特征值接近 0 的位形仍可得到非负的数值特征值（负值按 0 截断后开方）。
+ */
+export function symmetricEigenvalues(matrix: readonly (readonly number[])[]): number[] {
+  const n = matrix.length
+  if (n === 0) return []
+  const a = matrix.map((row) =>
+    Array.from({ length: n }, (_, j) => (Number.isFinite(row[j]) ? row[j] : 0)),
+  )
+  // 显式对称化，避免调用方传入有微小非对称的矩阵。
+  for (let i = 0; i < n; i += 1) {
+    for (let j = i + 1; j < n; j += 1) {
+      const average = (a[i][j] + a[j][i]) / 2
+      a[i][j] = average
+      a[j][i] = average
+    }
+  }
+  const maxSweeps = 60
+  for (let sweep = 0; sweep < maxSweeps; sweep += 1) {
+    let off = 0
+    let scale = 0
+    for (let i = 0; i < n; i += 1) {
+      scale = Math.max(scale, Math.abs(a[i][i]))
+      for (let j = i + 1; j < n; j += 1) {
+        off += a[i][j] * a[i][j]
+        scale = Math.max(scale, Math.abs(a[i][j]))
+      }
+    }
+    if (off <= 1e-30 * Math.max(scale * scale, 1e-300)) break
+    for (let p = 0; p < n - 1; p += 1) {
+      for (let q = p + 1; q < n; q += 1) {
+        const apq = a[p][q]
+        if (apq === 0) continue
+        // 使旋转后 a'[p][q] = 0 的最小角度解：t² + 2τt − 1 = 0，取 |t| ≤ 1 的根。
+        const tau = (a[q][q] - a[p][p]) / (2 * apq)
+        const t = tau >= 0 ? 1 / (tau + Math.sqrt(1 + tau * tau)) : -1 / (-tau + Math.sqrt(1 + tau * tau))
+        const c = 1 / Math.sqrt(1 + t * t)
+        const s = t * c
+        const app = a[p][p]
+        const aqq = a[q][q]
+        a[p][p] = app - t * apq
+        a[q][q] = aqq + t * apq
+        a[p][q] = 0
+        a[q][p] = 0
+        for (let r = 0; r < n; r += 1) {
+          if (r === p || r === q) continue
+          const arp = a[r][p]
+          const arq = a[r][q]
+          const nrp = c * arp - s * arq
+          const nrq = s * arp + c * arq
+          a[r][p] = nrp
+          a[p][r] = nrp
+          a[r][q] = nrq
+          a[q][r] = nrq
+        }
+      }
+    }
+  }
+  return a.map((row, index) => row[index]).sort((left, right) => right - left)
+}
+
+/**
+ * 由几何雅可比 (6×n) 计算 task 空间奇异指标：A = JᵀJ（n×n，对称半正定），
+ * 对 A 做 Jacobi 特征值分解，σ = √max(λ, 0)，按降序取前 min(6, n, taskRows) 个。
+ * 7R 的 JᵀJ 有 7 个特征值，其中冗余方向对应的最小特征值理论为 0，不计入 task 奇异值。
+ * 不把 Infinity/NaN 写入返回字段：秩亏时 conditionNumber = null。
+ */
+export function singularityMetricsFromJacobian(
+  jacobian: readonly (readonly number[])[],
+  taskRows = 6,
+): IKSingularityMetrics {
+  const columns = jacobian[0]?.length ?? 0
+  const rows = Math.min(taskRows, jacobian.length)
+  if (columns === 0 || rows === 0) {
+    return {
+      singularValues: [],
+      minSingularValue: 0,
+      maxSingularValue: 0,
+      conditionNumber: null,
+      manipulability: 0,
+      nearSingular: true,
+    }
+  }
+  const normal = Array.from({ length: columns }, (_, column) =>
+    Array.from({ length: columns }, (_, other) => {
+      let sum = 0
+      for (let row = 0; row < rows; row += 1) sum += (jacobian[row]?.[column] ?? 0) * (jacobian[row]?.[other] ?? 0)
+      return sum
+    }),
+  )
+  const taskCount = Math.min(rows, columns)
+  const singularValues = symmetricEigenvalues(normal)
+    .slice(0, taskCount)
+    .map((eigenvalue) => {
+      const value = Math.sqrt(Math.max(0, eigenvalue))
+      return Number.isFinite(value) ? value : 0
+    })
+  const maxSingularValue = singularValues[0] ?? 0
+  const minSingularValue = singularValues[singularValues.length - 1] ?? 0
+  const rankDeficient =
+    !(maxSingularValue > 0) ||
+    !(minSingularValue > 0) ||
+    minSingularValue / maxSingularValue < IK_RANK_DEFICIENT_RELATIVE
+  const conditionNumber = rankDeficient ? null : maxSingularValue / minSingularValue
+  const manipulability = singularValues.reduce((product, value) => product * value, 1)
+  return {
+    singularValues,
+    minSingularValue,
+    maxSingularValue,
+    conditionNumber: conditionNumber !== null && Number.isFinite(conditionNumber) ? conditionNumber : null,
+    manipulability: Number.isFinite(manipulability) ? manipulability : 0,
+    nearSingular: conditionNumber === null || conditionNumber >= IK_NEAR_SINGULAR_CONDITION,
+  }
+}
+
+/** 在给定位形上由 geometricJacobian 计算奇异指标（3R 自动走中心差分雅可比，取 3 个 task 奇异值）。 */
+export function computeSingularityMetrics(
+  robot: RobotDefinition,
+  joints: readonly number[],
+  fk: ForwardKinematics = forwardKinematics(robot, joints),
+): IKSingularityMetrics {
+  return singularityMetricsFromJacobian(geometricJacobian(robot, joints, fk))
+}
+
+/** 关节角到最近关节限位的最小距离（rad，非负）；用于 lastJoints / attempts 的限位诊断。 */
+export function jointLimitMargin(robot: RobotDefinition, joints: readonly number[]): number {
+  let margin = Number.POSITIVE_INFINITY
+  robot.joints.forEach((joint, index) => {
+    const value = joints[index] ?? 0
+    margin = Math.min(margin, value - joint.min, joint.max - value)
+  })
+  return Number.isFinite(margin) ? Math.max(0, margin) : 0
+}
+
 export interface IKOptions {
   /** 初始种子；不传时使用围绕目标方位生成的确定性种子集合。 */
   seeds?: readonly (readonly number[])[]
@@ -154,9 +295,29 @@ export interface IKOptions {
   orientationWeight?: number
   /** 可选的工作平面下限（基座系 Y，m），用于诊断低于安装面的目标。 */
   minY?: number
+  /**
+   * 是否在结果中附带每次种子的尝试摘要（含被拒候选的末态与残差）。
+   * 默认关闭，不改变求解参数、种子策略或既有返回字段。
+   */
+  recordAttempts?: boolean
 }
 
-export type IKStatus = 'solved' | 'unreachable' | 'not-converged'
+/**
+ * 默认求解参数（与改造前逐项一致；单列出便于验收报告引用与对照，不在矩阵中改动）。
+ * 位置容差 5e-4 m = 0.5 mm，姿态容差 2e-3 rad ≈ 0.1146°；两者是求解器内部停止条件，
+ * 正式验收另用更宽的 1.0 mm / 1.0° 对 FK 回代结果复核。
+ */
+export const IK_DEFAULT_SOLVER_OPTIONS = {
+  maxIterations: 180,
+  damping: 0.025,
+  positionTolerance: 5e-4,
+  orientationTolerance: 2e-3,
+  maxStepRad: 0.35,
+  positionWeight: 1,
+  orientationWeight: 0.38,
+} as const
+
+export type IKStatus = 'solved' | 'unreachable' | 'not-converged' | 'invalid-input'
 export type IKReason =
   | 'converged'
   | 'beyond-reach'
@@ -167,16 +328,105 @@ export type IKReason =
   | 'stagnated'
   | 'iteration-limit'
 
+/** 失败发生在输入预检、种子校验（含默认种子生成）还是迭代阶段；成功为 null。 */
+export type IKFailurePhase = 'precheck' | 'seed-validation' | 'iteration'
+
+/**
+ * 近奇异判定阈值：task 空间条件数 σmax/σmin ≥ 100 即判为近奇异。
+ * 含义是末端最弱方向相对最强方向被放大至少 100 倍（约 1% 的关节误差放大为末端 100% 偏差），
+ * 对 6R 工作空间内常规可达位姿（本矩阵实测 7.42–23.89）留出明显间隔；
+ * 条件数无界（数值秩亏）时同样视为近奇异。实测标定见 tests/v01-ik.test.ts 与 ik-matrix.json。
+ */
+export const IK_NEAR_SINGULAR_CONDITION = 100
+
+/**
+ * 相对秩亏阈值：σmin/σmax < 1e-9 视为数值秩亏（conditionNumber 记为 null，不写 Infinity）。
+ * 该阈值远高于 double 机器精度（~2e-16）与 Jacobi 特征值误差：J5=0 源构型 σmin/σmax≈0（<1e-9）判为秩亏，
+ * 而 J5=0.01 rad 源构型约 3.4e-5、接近伸直臂源构型约 7.9e-9，仍是有限但很大的条件数。
+ * 实测见 V0.1-3 矩阵。
+ */
+export const IK_RANK_DEFICIENT_RELATIVE = 1e-9
+
+/** 贴限位判定：任一关节距上下限 ≤ 1e-4 rad（约 0.006°）与既有 joint-limit 失败原因判定一致。 */
+export const IK_AT_LIMIT_EPS = 1e-4
+
+/** 四元数范数低于该值视为无效目标姿态（方向不可靠）；四元数非零但非单位时仍按既有逻辑归一化。 */
+export const IK_MIN_QUATERNION_NORM = 1e-6
+
+/**
+ * 无可用残差（invalid-input，或默认种子生成结果为空）时 positionError / orientationError 的占位值。
+ * 取有限值而非 Infinity/NaN，保证结果可 JSON 往返且不把“未计算”混成真实残差；调用方须先看 status。
+ */
+export const IK_UNCOMPUTED_RESIDUAL = Number.MAX_VALUE
+
+/**
+ * 基于 geometricJacobian 的可序列化奇异指标。
+ * 奇异值由 JᵀJ 的对称特征值分解（循环 Jacobi）得到，按降序取前 min(6, 主动关节数) 个 task 奇异值：
+ * 6R/6RW 取 6 个，7R 取最大的 6 个（冗余的第 7 个 task 奇异值理论为 0，不计入），3R 取 3 个。
+ * 线速度按 m/rad、角速度按 rad/rad 与 geometricJacobian 原样混合，未做长度归一化，
+ * 因此条件数/可操作度只在同一模型、同一量纲约定下做相对比较。
+ */
+export interface IKSingularityMetrics {
+  /** 降序 task 奇异值；全部有限。 */
+  singularValues: number[]
+  minSingularValue: number
+  maxSingularValue: number
+  /** σmax/σmin；数值秩亏或 max=0 时为 null（不写 Infinity）。 */
+  conditionNumber: number | null
+  /** Yoshikawa 可操作度：task 奇异值之积（对 6R 为 task 空间体积度量；可能很小但有限）。 */
+  manipulability: number
+  /** conditionNumber === null（秩亏）或 conditionNumber ≥ IK_NEAR_SINGULAR_CONDITION。 */
+  nearSingular: boolean
+}
+
+/** 单次种子尝试的可序列化摘要；失败时保留被拒候选的末态，不能当作可用解。 */
+export interface IKAttemptSummary {
+  seedIndex: number
+  solved: boolean
+  reason: IKReason
+  iterations: number
+  positionError: number
+  orientationError: number
+  weightedError: number
+  /** 该次尝试的末态关节角（已按限位钳位）。 */
+  lastJoints: number[]
+  /** 末态到最近关节限位的最小距离（rad）。 */
+  limitMarginRad: number
+  /** 末态是否有任一关节贴限位（≤ IK_AT_LIMIT_EPS）。 */
+  atJointLimit: boolean
+}
+
 export interface IKResult {
   status: IKStatus
   reason: IKReason
   /** 仅 status === 'solved' 时给出，调用方不得在失败时应用候选解。 */
   joints: number[] | null
   iterations: number
+  /**
+   * 求解器报告的位置残差（m）：solved / not-converged 为真实残差；unreachable 为零种子参考末态残差；
+   * invalid-input 时为有限占位值 IK_UNCOMPUTED_RESIDUAL（表示未计算，不能当收敛依据）。
+   */
   positionError: number
+  /**
+   * 姿态测地角残差（rad，= orientationErrorVector 的模长）：solved / not-converged 为真实测地角；
+   * unreachable 为零种子参考末态测地角；invalid-input 时为有限占位值 IK_UNCOMPUTED_RESIDUAL。
+   */
   orientationError: number
   usedSeedIndex: number
   seedsTried: number
+  /**
+   * 成功时为解；not-converged 时为最佳失败尝试（weightedError 最小）的末态关节角——仅用于诊断，不是可用解；
+   * unreachable 预检时为零种子参考末态；invalid-input 或默认种子为空时为 null。
+   */
+  lastJoints: number[] | null
+  /** lastJoints 到最近关节限位的最小距离（rad）；无末态时为 null。 */
+  limitMarginRad: number | null
+  /** 在 lastJoints 处计算的奇异指标；无末态时为 null。 */
+  singularity: IKSingularityMetrics | null
+  /** 失败阶段；success 为 null。 */
+  failurePhase: IKFailurePhase | null
+  /** 仅 IKOptions.recordAttempts === true 时给出，按尝试顺序包含被拒候选（成功时也含成功项）。 */
+  attempts?: IKAttemptSummary[]
 }
 
 interface ResolvedOptions {
@@ -189,6 +439,7 @@ interface ResolvedOptions {
   positionWeight: number
   orientationWeight: number
   minY: number | undefined
+  recordAttempts: boolean
 }
 
 interface AttemptResult {
@@ -200,6 +451,8 @@ interface AttemptResult {
   orientationError: number
   weightedError: number
   seedIndex: number
+  limitMarginRad: number
+  atJointLimit: boolean
 }
 
 /** 6R / 6RW 通用平面种子（q2, q3 角度）；q5 由“工具朝下”条件 q2+q3+q5=-90° 补齐。 */
@@ -436,6 +689,7 @@ function solveFromSeed(
     lastWeightedError = errorNorm
 
     if (positionError <= options.positionTolerance && orientationError <= options.orientationTolerance) {
+      const limitMarginRad = jointLimitMargin(robot, q)
       return {
         solved: true,
         reason: 'converged',
@@ -445,6 +699,8 @@ function solveFromSeed(
         orientationError,
         weightedError: errorNorm,
         seedIndex,
+        limitMarginRad,
+        atJointLimit: limitMarginRad <= IK_AT_LIMIT_EPS,
       }
     }
     if (iteration === options.maxIterations) break
@@ -493,10 +749,8 @@ function solveFromSeed(
     q = nextQ
   }
 
-  const atLimit = q.some((value, index) => {
-    const joint = robot.joints[index]
-    return Math.abs(value - joint.min) < 1e-4 || Math.abs(value - joint.max) < 1e-4
-  })
+  const limitMarginRad = jointLimitMargin(robot, q)
+  const atLimit = limitMarginRad <= IK_AT_LIMIT_EPS
   const reason: IKReason = atLimit ? 'joint-limit' : iterations >= options.maxIterations ? 'iteration-limit' : 'stagnated'
   return {
     solved: false,
@@ -507,6 +761,8 @@ function solveFromSeed(
     orientationError: lastOrientationError,
     weightedError: lastWeightedError,
     seedIndex,
+    limitMarginRad,
+    atJointLimit: atLimit,
   }
 }
 
@@ -527,118 +783,232 @@ function reachDistance(robot: RobotDefinition, target: Pose): number {
   return vec3Length([probe[0] - shoulder[0], probe[1] - shoulder[1], probe[2] - shoulder[2]])
 }
 
+/** 目标位姿合法性：3 位位置 + 4 位四元数、全部有限、四元数范数不低于 IK_MIN_QUATERNION_NORM。 */
+function isValidTarget(target: Pose): boolean {
+  const raw = target as Partial<Pose> | null | undefined
+  const position = raw?.position
+  const quaternion = raw?.quaternion
+  if (!Array.isArray(position) || position.length !== 3) return false
+  if (!Array.isArray(quaternion) || quaternion.length !== 4) return false
+  if (![...position, ...quaternion].every((value) => typeof value === 'number' && Number.isFinite(value))) return false
+  const norm = Math.hypot(quaternion[0], quaternion[1], quaternion[2], quaternion[3])
+  // 范数上溢为 Infinity（分量均为有限但极大）同样无法归一化出可靠姿态，按 invalid-target 处理。
+  // 另外拒绝平方会溢出的分量（>1e150），确保既有 quatFromTuple 的 sqrt 归一化不会退化成零四元数。
+  if (quaternion.some((value) => Math.abs(value) > 1e150)) return false
+  return Number.isFinite(norm) && norm >= IK_MIN_QUATERNION_NORM
+}
+
+/** 残差字段的 JSON 安全化：极端大坐标下若浮点溢出，用有限占位值代替 Infinity/NaN。 */
+function finiteResidual(value: number): number {
+  return Number.isFinite(value) ? value : IK_UNCOMPUTED_RESIDUAL
+}
+
+/**
+ * 显式种子校验：长度必须等于主动关节数、各值有限且落在关节限位内（含 1e-9 浮点容差，随后钳回边界）。
+ * 任一非法种子都把整次调用归为 invalid-input/invalid-seed，不再静默丢弃坏种子或把越界种子钳成别的初值；
+ * 调用方需要先自行 clampToLimits（planner 的 home / 解 / 起点均已满足）。
+ */
+function validateProvidedSeeds(
+  robot: RobotDefinition,
+  seeds: readonly (readonly number[])[],
+): { valid: boolean; seeds: number[][] } {
+  if (!Array.isArray(seeds) || seeds.length === 0) return { valid: false, seeds: [] }
+  const validated: number[][] = []
+  for (const seed of seeds) {
+    if (!Array.isArray(seed) || seed.length !== robot.joints.length) return { valid: false, seeds: [] }
+    if (!seed.every((value) => typeof value === 'number' && Number.isFinite(value))) return { valid: false, seeds: [] }
+    const withinLimits = seed.every((value, index) => {
+      const joint = robot.joints[index]
+      return value >= joint.min - 1e-9 && value <= joint.max + 1e-9
+    })
+    if (!withinLimits) return { valid: false, seeds: [] }
+    validated.push(clampToLimits(robot, seed))
+  }
+  return { valid: true, seeds: validated }
+}
+
+/** 由末态关节角生成可序列化诊断三元组（lastJoints / limitMarginRad / singularity）。 */
+function buildJointDiagnostics(
+  robot: RobotDefinition,
+  lastJoints: readonly number[] | null,
+): Pick<IKResult, 'lastJoints' | 'limitMarginRad' | 'singularity'> {
+  if (!lastJoints) return { lastJoints: null, limitMarginRad: null, singularity: null }
+  const joints = [...lastJoints]
+  return {
+    lastJoints: joints,
+    limitMarginRad: jointLimitMargin(robot, joints),
+    singularity: computeSingularityMetrics(robot, joints),
+  }
+}
+
+function attemptSummary(attempt: AttemptResult): IKAttemptSummary {
+  return {
+    seedIndex: attempt.seedIndex,
+    solved: attempt.solved,
+    reason: attempt.reason,
+    iterations: attempt.iterations,
+    positionError: attempt.positionError,
+    orientationError: attempt.orientationError,
+    weightedError: attempt.weightedError,
+    lastJoints: [...attempt.joints],
+    limitMarginRad: attempt.limitMarginRad,
+    atJointLimit: attempt.atJointLimit,
+  }
+}
+
+/** invalid-input：没有任何可评估的末态/残差；residual 用有限占位值，避免 Infinity 破坏 JSON 往返。 */
+function invalidInputResult(
+  reason: 'invalid-target' | 'invalid-seed',
+  failurePhase: IKFailurePhase,
+  recordAttempts: boolean,
+): IKResult {
+  const result: IKResult = {
+    status: 'invalid-input',
+    reason,
+    joints: null,
+    iterations: 0,
+    positionError: IK_UNCOMPUTED_RESIDUAL,
+    orientationError: IK_UNCOMPUTED_RESIDUAL,
+    usedSeedIndex: -1,
+    seedsTried: 0,
+    lastJoints: null,
+    limitMarginRad: null,
+    singularity: null,
+    failurePhase,
+  }
+  if (recordAttempts) result.attempts = []
+  return result
+}
+
+/**
+ * 几何预检不可达：不进入种子迭代（iterations=0、seedsTried=0、joints=null）。
+ * 诊断保留零种子参考末态（仅作残差/奇异/限位参考，不能当解）及对应指标。
+ */
+function unreachablePrecheckResult(
+  robot: RobotDefinition,
+  target: Pose,
+  reason: 'beyond-reach' | 'below-mount-plane',
+  resolved: ResolvedOptions,
+): IKResult {
+  const zeroSeed = Array<number>(robot.joints.length).fill(0)
+  const reference = solveFromSeed(robot, target, zeroSeed, 0, { ...resolved, maxIterations: 0 })
+  const result: IKResult = {
+    status: 'unreachable',
+    reason,
+    joints: null,
+    iterations: 0,
+    positionError: finiteResidual(reference.positionError),
+    orientationError: finiteResidual(reference.orientationError),
+    usedSeedIndex: -1,
+    seedsTried: 0,
+    ...buildJointDiagnostics(robot, reference.joints),
+    failurePhase: 'precheck',
+  }
+  if (resolved.recordAttempts) result.attempts = []
+  return result
+}
+
 export function solveIK(robot: RobotDefinition, target: Pose, options: IKOptions = {}): IKResult {
   const resolved: ResolvedOptions = {
     seeds: options.seeds,
-    maxIterations: options.maxIterations ?? 180,
-    damping: options.damping ?? 0.025,
-    positionTolerance: options.positionTolerance ?? 5e-4,
-    orientationTolerance: options.orientationTolerance ?? 2e-3,
-    maxStepRad: options.maxStepRad ?? 0.35,
-    positionWeight: options.positionWeight ?? 1,
-    orientationWeight: options.orientationWeight ?? 0.38,
+    maxIterations: options.maxIterations ?? IK_DEFAULT_SOLVER_OPTIONS.maxIterations,
+    damping: options.damping ?? IK_DEFAULT_SOLVER_OPTIONS.damping,
+    positionTolerance: options.positionTolerance ?? IK_DEFAULT_SOLVER_OPTIONS.positionTolerance,
+    orientationTolerance: options.orientationTolerance ?? IK_DEFAULT_SOLVER_OPTIONS.orientationTolerance,
+    maxStepRad: options.maxStepRad ?? IK_DEFAULT_SOLVER_OPTIONS.maxStepRad,
+    positionWeight: options.positionWeight ?? IK_DEFAULT_SOLVER_OPTIONS.positionWeight,
+    orientationWeight: options.orientationWeight ?? IK_DEFAULT_SOLVER_OPTIONS.orientationWeight,
     minY: options.minY,
+    recordAttempts: options.recordAttempts === true,
   }
 
-  if (![...target.position, ...target.quaternion].every((value) => Number.isFinite(value))) {
-    return {
-      status: 'unreachable',
-      reason: 'invalid-target',
-      joints: null,
-      iterations: 0,
-      positionError: Number.POSITIVE_INFINITY,
-      orientationError: Number.POSITIVE_INFINITY,
-      usedSeedIndex: -1,
-      seedsTried: 0,
-    }
+  // 1. 输入校验先于几何预检：非法目标/非法种子必须是 invalid-input，不能被误归为 unreachable。
+  if (!isValidTarget(target)) return invalidInputResult('invalid-target', 'precheck', resolved.recordAttempts)
+
+  let explicitSeeds: number[][] | null = null
+  if (resolved.seeds !== undefined) {
+    const validation = validateProvidedSeeds(robot, resolved.seeds)
+    if (!validation.valid) return invalidInputResult('invalid-seed', 'seed-validation', resolved.recordAttempts)
+    explicitSeeds = validation.seeds
   }
 
   const normalizedTarget: Pose = {
     position: [...target.position] as Vec3,
     quaternion: quatToTuple(quatFromTuple(target.quaternion)),
   }
+
+  // 2. 几何明显超界：预检阶段直接判不可达，保持 iterations=0 且不返回可用解。
   if (reachDistance(robot, normalizedTarget) > robot.reachRadius + resolved.positionTolerance) {
-    const zeroSeed = Array<number>(robot.joints.length).fill(0)
-    const reference = solveFromSeed(robot, normalizedTarget, zeroSeed, 0, { ...resolved, maxIterations: 0 })
-    return {
-      status: 'unreachable',
-      reason: 'beyond-reach',
-      joints: null,
-      iterations: 0,
-      positionError: reference.positionError,
-      orientationError: reference.orientationError,
-      usedSeedIndex: -1,
-      seedsTried: 0,
-    }
+    return unreachablePrecheckResult(robot, normalizedTarget, 'beyond-reach', resolved)
   }
   if (resolved.minY !== undefined && normalizedTarget.position[1] < resolved.minY) {
-    return {
-      status: 'unreachable',
-      reason: 'below-mount-plane',
-      joints: null,
-      iterations: 0,
-      positionError: 0,
-      orientationError: 0,
-      usedSeedIndex: -1,
-      seedsTried: 0,
-    }
+    return unreachablePrecheckResult(robot, normalizedTarget, 'below-mount-plane', resolved)
   }
 
-  const seeds = seedOrDefault(resolved.seeds, normalizedTarget, robot)
+  // 3. 种子集合：显式种子已校验；默认种子由确定性生成器给出，全部在限位内。
+  const seeds = explicitSeeds ?? generateDefaultSeeds(robot, normalizedTarget)
   if (seeds.length === 0) {
-    return {
+    // 未提供种子的调用中默认生成器无候选：目标输入本身合法，保持既有 not-converged/invalid-seed 语义，
+    // 但用 failurePhase 标出失败发生在种子生成阶段，且不伪造末态/奇异信息。
+    const result: IKResult = {
       status: 'not-converged',
       reason: 'invalid-seed',
       joints: null,
       iterations: 0,
-      positionError: Number.POSITIVE_INFINITY,
-      orientationError: Number.POSITIVE_INFINITY,
+      positionError: IK_UNCOMPUTED_RESIDUAL,
+      orientationError: IK_UNCOMPUTED_RESIDUAL,
       usedSeedIndex: -1,
       seedsTried: 0,
+      lastJoints: null,
+      limitMarginRad: null,
+      singularity: null,
+      failurePhase: 'seed-validation',
     }
+    if (resolved.recordAttempts) result.attempts = []
+    return result
   }
 
+  // 4. 依次尝试种子；首个收敛解立即返回，否则保留 weightedError 最小的失败尝试作为诊断末态。
+  const attemptSummaries: IKAttemptSummary[] | undefined = resolved.recordAttempts ? [] : undefined
   let bestFailure: AttemptResult | null = null
   for (let seedIndex = 0; seedIndex < seeds.length; seedIndex += 1) {
     const attempt = solveFromSeed(robot, normalizedTarget, seeds[seedIndex], seedIndex, resolved)
+    attemptSummaries?.push(attemptSummary(attempt))
     if (attempt.solved) {
-      return {
+      const result: IKResult = {
         status: 'solved',
         reason: 'converged',
-        joints: attempt.joints,
+        joints: [...attempt.joints],
         iterations: attempt.iterations,
         positionError: attempt.positionError,
         orientationError: attempt.orientationError,
         usedSeedIndex: seedIndex,
         seedsTried: seedIndex + 1,
+        ...buildJointDiagnostics(robot, attempt.joints),
+        failurePhase: null,
       }
+      if (attemptSummaries) result.attempts = attemptSummaries
+      return result
     }
     if (!bestFailure || attempt.weightedError < bestFailure.weightedError) bestFailure = attempt
   }
 
   const failure = bestFailure as AttemptResult
-  return {
+  const result: IKResult = {
     status: 'not-converged',
     reason: failure.reason,
     joints: null,
     iterations: failure.iterations,
-    positionError: failure.positionError,
-    orientationError: failure.orientationError,
+    positionError: finiteResidual(failure.positionError),
+    orientationError: finiteResidual(failure.orientationError),
     usedSeedIndex: failure.seedIndex,
     seedsTried: seeds.length,
+    // 最佳失败尝试的末态：仅用于诊断，不是可用解；singularity / limitMarginRad 与之一致。
+    ...buildJointDiagnostics(robot, failure.joints),
+    failurePhase: 'iteration',
   }
-}
-
-function seedOrDefault(
-  seeds: readonly (readonly number[])[] | undefined,
-  target: Pose,
-  robot: RobotDefinition,
-): (readonly number[])[] {
-  if (seeds) {
-    const valid = seeds.filter((seed) => seed.length === robot.joints.length && seed.every((value) => Number.isFinite(value)))
-    return valid.length > 0 ? valid.slice() : []
-  }
-  return generateDefaultSeeds(robot, target)
+  if (attemptSummaries) result.attempts = attemptSummaries
+  return result
 }
 
 /** 返回目标位姿与当前解之间的位置和姿态残差，供回代验收。 */

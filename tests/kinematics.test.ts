@@ -12,10 +12,14 @@ import {
   toolDownQuaternion,
 } from '../src/domain/robot'
 import {
+  IK_AT_LIMIT_EPS,
+  IK_UNCOMPUTED_RESIDUAL,
+  computeSingularityMetrics,
   evaluatePoseError,
   forwardKinematics,
   generateDefaultSeeds,
   geometricJacobian,
+  jointLimitMargin,
   orientationErrorVector,
   solveIK,
 } from '../src/simulation/kinematics'
@@ -292,5 +296,147 @@ describe('3R / 6RW / 7R 的运动学扩展', () => {
     expect(far.status).toBe('unreachable')
     expect(far.reason).toBe('beyond-reach')
     expect(far.joints).toBeNull()
+  })
+})
+
+describe('V0.1-3 IK 诊断契约（向后兼容扩展）', () => {
+  function targetAt(position: Vec3, yawDeg: number) {
+    return { position, quaternion: toolDownQuaternion(degToRad(yawDeg)) }
+  }
+
+  it('默认结果保留既有字段并附带可序列化诊断；attempts 默认不出现', () => {
+    const target = targetAt([0.64, 0.34, 0], 0)
+    const result = solveIK(AXIS_6R, target, { minY: MIN_Y })
+    expect(result.status).toBe('solved')
+    expect(result.reason).toBe('converged')
+    expect(result.joints).not.toBeNull()
+    expect(result.failurePhase).toBeNull()
+    // 默认不开启 recordAttempts：不得多出 attempts 字段
+    expect('attempts' in result).toBe(false)
+    expect(result.attempts).toBeUndefined()
+    const solution = result.joints as number[]
+    expect(result.lastJoints).toEqual(solution)
+    expect(result.limitMarginRad).toBeCloseTo(jointLimitMargin(AXIS_6R, solution), 12)
+    expect(result.limitMarginRad as number).toBeGreaterThan(0)
+    const expectedSingularity = computeSingularityMetrics(AXIS_6R, solution)
+    expect(result.singularity).toEqual(expectedSingularity)
+    expect(result.singularity?.singularValues).toHaveLength(6)
+    expect(result.singularity?.singularValues.every((value) => Number.isFinite(value))).toBe(true)
+    expect(Number.isFinite(result.singularity?.manipulability as number)).toBe(true)
+    expect([true, false]).toContain(result.singularity?.nearSingular)
+    expect(result.singularity?.conditionNumber).not.toBeNull()
+    // 普通 JSON 往返（无 Three 对象 / 无穷大 / NaN）
+    const roundTripped = JSON.parse(JSON.stringify(result)) as typeof result
+    expect(roundTripped).toEqual(result)
+  })
+
+  it('无效目标（非有限值、零/近零四元数）与非法种子归为 invalid-input，不混作 unreachable', () => {
+    const validTarget = targetAt([0.64, 0.34, 0], 0)
+    const nonFinite = solveIK(AXIS_6R, { position: [0.64, Number.NaN, 0], quaternion: toolDownQuaternion(0) }, { minY: MIN_Y })
+    expect(nonFinite.status).toBe('invalid-input')
+    expect(nonFinite.reason).toBe('invalid-target')
+    expect(nonFinite.failurePhase).toBe('precheck')
+    expect(nonFinite.joints).toBeNull()
+    expect(nonFinite.lastJoints).toBeNull()
+    expect(nonFinite.limitMarginRad).toBeNull()
+    expect(nonFinite.singularity).toBeNull()
+    expect(nonFinite.iterations).toBe(0)
+    expect(nonFinite.seedsTried).toBe(0)
+    expect(nonFinite.positionError).toBe(IK_UNCOMPUTED_RESIDUAL)
+    expect(Number.isFinite(nonFinite.positionError)).toBe(true)
+
+    for (const quaternion of [
+      [0, 0, 0, 0],
+      [0, 0, 0, 1e-9],
+      [0, Number.POSITIVE_INFINITY, 0, 1],
+    ] as const) {
+      const invalidTarget = solveIK(AXIS_6R, { position: [0.64, 0.34, 0], quaternion: [...quaternion] as [number, number, number, number] }, { minY: MIN_Y })
+      expect(invalidTarget.status).toBe('invalid-input')
+      expect(invalidTarget.reason).toBe('invalid-target')
+      expect(invalidTarget.joints).toBeNull()
+      expect(invalidTarget.lastJoints).toBeNull()
+    }
+
+    // 合法目标 + 非法种子：invalid-seed，种子错误不静默过滤/钳位
+    const badSeeds: (readonly number[])[] = [
+      [NaN, 0, 0, 0, 0, 0],
+      [0, 0, 0],
+      [0, 0, 3.0, 0, -0.8, 0], // J3 上限 155° ≈ 2.7053 rad
+      [],
+    ]
+    for (const seeds of badSeeds) {
+      const invalidSeed = solveIK(AXIS_6R, validTarget, { seeds: [seeds], minY: MIN_Y })
+      expect(invalidSeed.status).toBe('invalid-input')
+      expect(invalidSeed.reason).toBe('invalid-seed')
+      expect(invalidSeed.failurePhase).toBe('seed-validation')
+      expect(invalidSeed.joints).toBeNull()
+      expect(invalidSeed.lastJoints).toBeNull()
+      expect(invalidSeed.iterations).toBe(0)
+      expect(invalidSeed.seedsTried).toBe(0)
+      expect(invalidSeed.usedSeedIndex).toBe(-1)
+      expect(invalidSeed.positionError).toBe(IK_UNCOMPUTED_RESIDUAL)
+    }
+    // 同一目标用合法种子仍可解，证明非法种子分类与几何不可达无关
+    expect(solveIK(AXIS_6R, validTarget, { seeds: [[0, -0.4, 0.7, 0, -0.9, 0]], minY: MIN_Y }).status).toBe('solved')
+  })
+
+  it('recordAttempts 保留被拒候选与末态；失败时取 weightedError 最小的失败尝试', () => {
+    // J6 接近上限的 FK 目标：默认种子前 18 个失败（多为 joint-limit），第 19 个成功。
+    const target = forwardKinematics(AXIS_6R, [20, -35, 60, 15, -45, 178].map(degToRad)).tcp
+    const result = solveIK(AXIS_6R, target, { minY: MIN_Y, recordAttempts: true })
+    expect(result.status).toBe('solved')
+    expect(result.usedSeedIndex).toBeGreaterThanOrEqual(1)
+    expect(result.attempts).toHaveLength(result.seedsTried)
+    const attempts = result.attempts as NonNullable<typeof result.attempts>
+    expect(attempts.map((attempt) => attempt.seedIndex)).toEqual(attempts.map((_, index) => index))
+    expect(attempts.filter((attempt) => attempt.solved)).toHaveLength(1)
+    expect(attempts[result.usedSeedIndex].solved).toBe(true)
+    expect(attempts[result.usedSeedIndex].lastJoints).toEqual(result.joints)
+    expect(attempts.slice(0, result.usedSeedIndex).every((attempt) => !attempt.solved && attempt.reason !== 'converged')).toBe(true)
+    for (const attempt of attempts) {
+      expect(attempt.lastJoints).toHaveLength(6)
+      expect(isWithinLimits(AXIS_6R, attempt.lastJoints)).toBe(true)
+      expect(attempt.limitMarginRad).toBeCloseTo(jointLimitMargin(AXIS_6R, attempt.lastJoints), 12)
+      expect(attempt.atJointLimit).toBe(attempt.limitMarginRad <= IK_AT_LIMIT_EPS)
+      expect(isWithinLimits(AXIS_6R, attempt.lastJoints)).toBe(true)
+    }
+    // 关闭 recordAttempts 时求解结果（除 attempts）不变
+    const without = solveIK(AXIS_6R, target, { minY: MIN_Y })
+    expect('attempts' in without).toBe(false)
+    expect(without.status).toBe(result.status)
+    expect(without.joints).toEqual(result.joints)
+    expect(without.iterations).toBe(result.iterations)
+    expect(without.usedSeedIndex).toBe(result.usedSeedIndex)
+    expect(without.seedsTried).toBe(result.seedsTried)
+
+    // 多种子全部失败：attempts 保留所有被拒候选，结果取 weightedError 最小者作诊断末态（不是解）
+    const home = HOME_JOINTS_DEG.map(degToRad)
+    const allFail = solveIK(
+      AXIS_6R,
+      targetAt([0.64, 0.34, 0], 0),
+      {
+        minY: MIN_Y,
+        maxIterations: 1,
+        seeds: [[0.5, 0.5, 0.5, 0.2, 0.2, 0.2], home, [0.2, -0.2, 0.7, 0, -0.8, 0]],
+        recordAttempts: true,
+      },
+    )
+    expect(allFail.status).toBe('not-converged')
+    expect(allFail.reason).toBe('iteration-limit')
+    expect(allFail.joints).toBeNull()
+    expect(allFail.seedsTried).toBe(3)
+    expect(allFail.attempts).toHaveLength(3)
+    const failedAttempts = allFail.attempts as NonNullable<typeof allFail.attempts>
+    const best = failedAttempts.reduce((left, right) => (right.weightedError < left.weightedError ? right : left))
+    expect(allFail.usedSeedIndex).toBe(best.seedIndex)
+    expect(allFail.lastJoints).toEqual(best.lastJoints)
+    expect(allFail.positionError).toBeCloseTo(best.positionError, 12)
+    expect(allFail.orientationError).toBeCloseTo(best.orientationError, 12)
+    expect(allFail.iterations).toBe(best.iterations)
+    expect(allFail.failurePhase).toBe('iteration')
+    expect(allFail.limitMarginRad).toBeCloseTo(jointLimitMargin(AXIS_6R, best.lastJoints), 12)
+    expect(allFail.singularity).toEqual(computeSingularityMetrics(AXIS_6R, best.lastJoints))
+    expect(failedAttempts.every((attempt) => !attempt.solved)).toBe(true)
+    expect(failedAttempts.every((attempt) => attempt.weightedError >= best.weightedError - 1e-12)).toBe(true)
   })
 })
