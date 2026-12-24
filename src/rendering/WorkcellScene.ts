@@ -1,7 +1,9 @@
 import {
   ACESFilmicToneMapping,
+  BufferGeometry,
   Color,
   DirectionalLight,
+  Float32BufferAttribute,
   Group,
   GridHelper,
   HemisphereLight,
@@ -12,6 +14,8 @@ import {
   PerspectiveCamera,
   PlaneGeometry,
   PMREMGenerator,
+  Points,
+  PointsMaterial,
   Raycaster,
   Scene,
   SRGBColorSpace,
@@ -73,6 +77,11 @@ export interface WorkcellSceneOptions {
   labelsVisible?: boolean
   containerCount?: number
   trajectoryWorldPoints?: Vec3[]
+  /** 固定种子工作空间点云（世界坐标）；空数组时不显示。 */
+  workspaceWorldPoints?: Vec3[]
+  workspaceVisible?: boolean
+  /** 当前结构化事件的相关对象 ID（源对象 × 目标对象），用于在场景中叠加高亮。 */
+  eventHighlightIds?: readonly string[]
   callbacks?: WorkcellSceneCallbacks
 }
 
@@ -133,6 +142,21 @@ export function shouldShowSelectionOverlay(id: string | null): boolean {
   if (!id) return false
   return !(SELECTION_OVERLAY_EXCLUDED_IDS as readonly string[]).includes(id)
 }
+
+/** 碰撞源中可能出现的机械臂连杆 / 部件 ID；事件高亮时没有对应渲染实体则回落到整条机械臂。 */
+export const ROBOT_EVENT_SOURCE_IDS: ReadonlySet<string> = new Set([
+  'robot',
+  'base',
+  'turret',
+  'shoulder',
+  'upperArm',
+  'forearm',
+  'wrist',
+  'wristRoll',
+  'wristLink',
+  'toolLink',
+  'gripper',
+])
 
 /** 滚轮旋转步进（度）、累计阈值（像素当量）与空闲重置时间（ms）。 */
 export const WHEEL_ROTATE_STEP_DEG = 15
@@ -381,10 +405,16 @@ export class WorkcellScene {
   private readonly resizeObserver: ResizeObserver
   private readonly selectionMaterial: MeshBasicMaterial
   private readonly invalidMaterial: MeshBasicMaterial
+  private readonly eventMaterial: MeshBasicMaterial
   private readonly callbacks: WorkcellSceneCallbacks
   private readonly raycaster = new Raycaster()
   private readonly movableIds: Set<string>
   private readonly overlayMeshes: Mesh[] = []
+  private readonly eventOverlayMeshes: Mesh[] = []
+  private eventHighlightIds: string[] = []
+  private workspaceCloud: Points | null = null
+  private workspaceVisible = false
+  private workspacePointCount = 0
 
   private grid: GridHelper | null = null
   private trajectory: TrajectoryRig | null = null
@@ -525,6 +555,15 @@ export class WorkcellScene {
       polygonOffsetUnits: -1.5,
       toneMapped: false,
     })
+    this.eventMaterial = this.materials.basic('invalid', {
+      transparent: true,
+      opacity: 0.46,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1.5,
+      polygonOffsetUnits: -1.5,
+      toneMapped: false,
+    })
 
     const floorMaterial = this.materials.standard('floor', { metalness: 0, roughness: 0.97 })
     const floor = mesh(new PlaneGeometry(13, 13), floorMaterial, [0.1, -0.012, 0], [-Math.PI / 2, 0, 0], false, true)
@@ -554,6 +593,14 @@ export class WorkcellScene {
     this.applyVisibility(this.visibility)
     this.refreshSelectionOverlay()
     if (options.trajectoryWorldPoints) this.setTrajectory(options.trajectoryWorldPoints)
+    this.workspaceVisible = options.workspaceVisible === true
+    if (options.workspaceWorldPoints && options.workspaceWorldPoints.length > 0) {
+      this.setWorkspacePoints(options.workspaceWorldPoints)
+    }
+    this.setWorkspaceVisible(this.workspaceVisible)
+    if (options.eventHighlightIds && options.eventHighlightIds.length > 0) {
+      this.setEventHighlight(options.eventHighlightIds)
+    }
 
     canvas.addEventListener('pointerdown', this.handlePointerDown, { capture: true, passive: false })
     canvas.addEventListener('pointermove', this.handlePointerMove)
@@ -665,6 +712,7 @@ export class WorkcellScene {
     this.applyRobotVisibility(this.visibility)
     this.workcellObjects.setObjectVisibility(this.visibility)
     if (this.selectedId && !shouldShowSelectionOverlay(this.selectedId)) this.refreshSelectionOverlay()
+    this.refreshEventHighlight()
     this.markShadowDirty()
   }
 
@@ -686,6 +734,7 @@ export class WorkcellScene {
     // 仅偏移 / 宽度变化时保留已有选中遮罩（拖动传送带 / 料箱时保留选中与红色非法遮罩）：
     // 遮罩网格是 bin / conveyor / asset 网格的子节点，随 group 平移 / 旋转自动跟随。
     if (structuralChange) this.refreshSelectionOverlay()
+    if (structuralChange) this.refreshEventHighlight()
     if (nextWidth !== previousWidth && this.currentView !== null) this.setView(this.currentView)
   }
 
@@ -701,6 +750,7 @@ export class WorkcellScene {
     this.shadowKey = shadowSignature(this.cell, assets)
     if (structuralChange || this.shadowKey !== previousShadowKey) this.markShadowDirty()
     if (structuralChange) this.refreshSelectionOverlay()
+    if (structuralChange) this.refreshEventHighlight()
   }
 
   setTargetPose(worldPosition: Vec3, quaternion: Quat, supportHalfHeight: number): void {
@@ -1094,6 +1144,116 @@ export class WorkcellScene {
     this.markRenderDirty()
   }
 
+  /* ---------------------------------------------------------------- 工作空间点云 */
+
+  /** 重建固定种子工作空间点云（世界坐标）。传 null / 空数组会清空点云。 */
+  setWorkspacePoints(worldPoints: readonly Vec3[] | null): void {
+    this.disposeWorkspaceCloud()
+    if (!worldPoints || worldPoints.length === 0) {
+      this.workspacePointCount = 0
+      this.markRenderDirty()
+      return
+    }
+    const positions = new Float32Array(worldPoints.length * 3)
+    for (let index = 0; index < worldPoints.length; index += 1) {
+      positions[index * 3] = worldPoints[index][0]
+      positions[index * 3 + 1] = worldPoints[index][1]
+      positions[index * 3 + 2] = worldPoints[index][2]
+    }
+    const geometry = new BufferGeometry()
+    geometry.setAttribute('position', new Float32BufferAttribute(positions, 3))
+    const material = new PointsMaterial({
+      color: this.palette.workspace,
+      size: 0.014,
+      sizeAttenuation: true,
+      transparent: true,
+      opacity: 0.6,
+      depthWrite: false,
+      toneMapped: false,
+    })
+    const cloud = new Points(geometry, material)
+    cloud.name = 'Fixed-seed workspace point cloud'
+    cloud.visible = this.workspaceVisible
+    cloud.renderOrder = 1
+    cloud.raycast = () => undefined
+    this.scene.add(cloud)
+    this.workspaceCloud = cloud
+    this.workspacePointCount = worldPoints.length
+    this.markRenderDirty()
+  }
+
+  setWorkspaceVisible(visible: boolean): void {
+    this.workspaceVisible = visible
+    if (this.workspaceCloud) this.workspaceCloud.visible = visible
+    this.markRenderDirty()
+  }
+
+  /** 诊断显示用：当前挂载的 workspace 点数（0 = 未加载 / 已清空）。 */
+  getWorkspacePointCount(): number {
+    return this.workspacePointCount
+  }
+
+  private disposeWorkspaceCloud(): void {
+    if (!this.workspaceCloud) return
+    this.scene.remove(this.workspaceCloud)
+    this.workspaceCloud.geometry.dispose()
+    ;(this.workspaceCloud.material as PointsMaterial).dispose()
+    this.workspaceCloud = null
+  }
+
+  /* ---------------------------------------------------------------- 结构化事件高亮 */
+
+  /** 高亮当前结构化事件的相关对象（source × targetId）。空数组清除。 */
+  setEventHighlight(ids: readonly string[] | null): void {
+    const next = [...new Set((ids ?? []).filter((id) => typeof id === 'string' && id.length > 0))]
+    if (
+      next.length === this.eventHighlightIds.length &&
+      next.every((id, index) => id === this.eventHighlightIds[index])
+    ) {
+      return
+    }
+    this.eventHighlightIds = next
+    this.refreshEventHighlight()
+  }
+
+  private clearEventOverlay(): void {
+    for (const shell of this.eventOverlayMeshes) shell.removeFromParent()
+    this.eventOverlayMeshes.length = 0
+  }
+
+  private resolveEventRoots(id: string): Object3D[] {
+    if (!id || id === 'joint-limits') return []
+    const direct = this.resolveSelectionRoot(id)
+    if (direct) return [direct]
+    // 碰撞源可能来自机械臂连杆名（upperArm / forearm / wrist…）：渲染侧没有与碰撞凸包一一对应的
+    // 独立连杆对象，回落到整条机械臂高亮；目标物体仍精确高亮。不改变任何碰撞判定。
+    if (ROBOT_EVENT_SOURCE_IDS.has(id)) return [this.robotRig.root]
+    return []
+  }
+
+  private refreshEventHighlight(): void {
+    this.clearEventOverlay()
+    if (this.eventHighlightIds.length === 0) {
+      this.markRenderDirty()
+      return
+    }
+    for (const id of this.eventHighlightIds) {
+      for (const root of this.resolveEventRoots(id)) {
+        for (const surface of collectMeshes(root)) {
+          if (surface.userData.eventOverlay) continue
+          const shell = new Mesh(surface.geometry, this.eventMaterial)
+          shell.name = 'event-highlight-overlay'
+          shell.userData.eventOverlay = true
+          shell.raycast = () => undefined
+          shell.renderOrder = (surface.renderOrder ?? 0) + 6
+          surface.add(shell)
+          this.eventOverlayMeshes.push(shell)
+        }
+      }
+    }
+    this.markRenderDirty()
+  }
+
   setTheme(_theme: ThemeName): void {
     this.palette = resolveScenePalette()
     ;(this.scene.background as Color).set(this.palette.stageBg)
@@ -1106,6 +1266,7 @@ export class WorkcellScene {
       this.trajectory.halo.material.color.set(this.palette.trajectoryHalo)
       this.trajectory.core.material.color.set(this.palette.trajectory)
     }
+    if (this.workspaceCloud) (this.workspaceCloud.material as PointsMaterial).color.set(this.palette.workspace)
     this.rebuildGrid(this.palette)
     // 标签 / 计数牌贴图通过 SceneMaterials.onRefresh 重绘；阴影贴图随之更新一次。
     this.markShadowDirty()
@@ -1174,6 +1335,7 @@ export class WorkcellScene {
     this.canvas.removeEventListener('contextmenu', this.handleContextMenu)
 
     this.clearSelectionOverlay()
+    this.clearEventOverlay()
     this.workcellObjects.dispose()
     disposeRigGeometries(this.robotRig.root)
     this.pendingDrag = null
@@ -1186,6 +1348,7 @@ export class WorkcellScene {
       this.grid = null
     }
     this.disposeTrajectory()
+    this.disposeWorkspaceCloud()
     this.materials.dispose()
     this.environmentTexture?.dispose()
     this.scene.environment = null

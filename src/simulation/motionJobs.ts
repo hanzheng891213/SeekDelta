@@ -1,6 +1,9 @@
 import { getRobotDefinition } from '../domain/robot'
+import type { MotionPlan } from '../domain/motionPlan'
 import { armSweepStepCount, buildStaticColliders, inspectArmCollisions, type ArmCollisionOptions } from './collision'
-import { planManualJointPath, planWorkcellMotion, type PlanRequest, type PlanResult } from './planner'
+import { planManualJointPath, planWorkcellMotionPlan, type PlanRequest } from './planner'
+import type { CandidateEvaluation } from './resultContract'
+import { simulate, type SimulationScenario } from './simulate'
 
 export interface ManualCollisionScene {
   robot: ArmCollisionOptions['robot']
@@ -44,7 +47,8 @@ export function manualSweepBlocker(
 }
 
 export type MotionJob =
-  | { kind: 'plan'; robotId: string; request: Omit<PlanRequest, 'robot'> }
+  | { kind: 'task'; robotId: string; request: Omit<PlanRequest, 'robot'> }
+  | { kind: 'validate'; robotId: string; plan: MotionPlan; scenario: SimulationScenario }
   | {
     kind: 'joint' | 'home'
     robotId: string
@@ -54,16 +58,35 @@ export type MotionJob =
   }
 
 export type MotionReply =
-  | { kind: 'plan'; result: PlanResult; computeMs: number }
+  | { kind: 'task'; evaluation: CandidateEvaluation; plan: MotionPlan | null; computeMs: number }
+  | { kind: 'validate'; evaluation: CandidateEvaluation; computeMs: number }
   | { kind: 'joint'; blocker: string }
   | { kind: 'home'; blocker: string; path: number[][] | null }
 
 export function runMotionJob(job: MotionJob): MotionReply {
   const robot = getRobotDefinition(job.robotId)
-  if (job.kind === 'plan') {
+  if (job.kind === 'task') {
     const started = performance.now()
-    const result = planWorkcellMotion({ ...job.request, robot })
-    return { kind: 'plan', result, computeMs: performance.now() - started }
+    const prepared = planWorkcellMotionPlan({ ...job.request, robot })
+    const scenario: SimulationScenario = {
+      cell: job.request.cell,
+      workpieces: job.request.workpieces,
+      obstacles: job.request.obstacles,
+      activeWorkpieceId: job.request.activeWorkpieceId,
+      target: job.request.target,
+    }
+    if (prepared.ok) {
+      // 结构化方案交给统一入口 simulate：由它编译成样本并真实验证，界面只读其返回结果。
+      const evaluation = simulate(prepared.plan, robot, scenario, { source: 'auto-planner' })
+      return { kind: 'task', evaluation, plan: prepared.plan, computeMs: performance.now() - started }
+    }
+    const evaluation = simulate({ ok: false, error: prepared.error }, robot, scenario, { source: 'auto-planner' })
+    return { kind: 'task', evaluation, plan: null, computeMs: performance.now() - started }
+  }
+  if (job.kind === 'validate') {
+    const started = performance.now()
+    const evaluation = simulate(job.plan, robot, job.scenario, { source: 'auto-planner' })
+    return { kind: 'validate', evaluation, computeMs: performance.now() - started }
   }
   const scene = { ...job.scene, robot }
   const blocker = manualSweepBlocker(robot, job.from, job.to, createManualCollisionQuery(scene))

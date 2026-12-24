@@ -1,4 +1,4 @@
-import { Euler } from 'three'
+import { Euler, Quaternion } from 'three'
 import { computed, onScopeDispose, reactive, ref, shallowRef, watch } from 'vue'
 import { syncBrowserChrome } from '../browserChrome'
 import {
@@ -100,6 +100,7 @@ import {
 } from '../simulation/motionJobs'
 import {
   forwardKinematics,
+  solveIK,
 } from '../simulation/kinematics'
 import {
   findSpawnPose,
@@ -118,7 +119,21 @@ import {
   type TargetFields,
   type TargetPresetKey,
 } from '../simulation/preset'
-import { sampleSequence } from '../simulation/sequence'
+import { samplePartialSamples, sampleSequence } from '../simulation/sequence'
+import { simulate } from '../simulation/simulate'
+import {
+  classifyEvaluation,
+  type CandidateEvaluation,
+  type FailureDiagnostics,
+} from '../simulation/resultContract'
+import {
+  sampleWorkspace,
+  WORKSPACE_DISTRIBUTION,
+  WORKSPACE_SAMPLE_COUNT,
+  WORKSPACE_SEED,
+  type WorkspaceSampleResult,
+} from '../simulation/workspaceStudy'
+import type { MotionPlan } from '../domain/motionPlan'
 import {
   findStableRestCenter,
   getSupportSurfaces,
@@ -144,6 +159,28 @@ export interface SafetyNotice {
   joint: string
   min: number
   max: number
+}
+
+/** 位姿求解的目标：TCP 位置 (m) 与 XYZ 欧拉角 (deg)，基座系。 */
+export interface PoseSolveTargetFields {
+  x: number
+  y: number
+  z: number
+  rx: number
+  ry: number
+  rz: number
+}
+
+/** “位姿求解”单次结果；与“任务求解”的四层评估完全独立，不产生任务轨迹或许可。 */
+export interface PoseSolveOutcome {
+  status: 'solved' | 'unreachable' | 'not-converged' | 'invalid-input' | 'collision-blocked'
+  reason: string
+  joints: number[] | null
+  positionErrorMm: number | null
+  orientationErrorDeg: number | null
+  iterations: number
+  seedsTried: number
+  collision: string | null
 }
 
 const FIXED_OBJECT_IDS = ['robot', 'gripper', 'workbench', 'bin', 'conveyor', 'target', 'workArea'] as const
@@ -334,14 +371,27 @@ export function useWorkcell() {
   const solveRuns = shallowRef<SolveRun[]>([])
 
   const initialJoints = robotHomeJoints()
-  // 与显式求解共用 buildPlanRequest，保证初始快照同样在目标偏航同步之后采集。
-  const initialRequest = buildPlanRequest(initialJoints)
-  const initialSnapshot = snapshotFromRequest(initialRequest)
   const sequence = shallowRef<CompiledSequence>(emptySequence(initialJoints))
-  const planState = ref<PlanStateKey>('planning')
+  // V1.0：初始加载不再自动求解；必须先由用户显式点击“任务求解”（或打开自动求解开关并记录来源）。
+  const planState = ref<PlanStateKey>('stale')
   const planError = ref<PlanFailure | null>(null)
   const planRevision = ref(0)
   const manualJoints = ref<number[]>([...initialJoints])
+  /** V1.0 最近一次任务求解的四层评估：候选 / 验证 / 正常执行许可 / 诊断回放资格。 */
+  const evaluation = shallowRef<CandidateEvaluation | null>(null)
+  const taskPlan = shallowRef<MotionPlan | null>(null)
+  /** 上次任务求解的结构化方案：场景改动后仍可显式“按当前场景复核”，不会自动重规划。 */
+  const retainedPlan = shallowRef<MotionPlan | null>(null)
+  const selectedEventId = ref<string | null>(null)
+  const diagnosticReplayActive = ref(false)
+  /** 自动任务求解开关：默认关闭；开启后每次自动触发都作为 trigger='auto' 的记录。 */
+  const autoSolveEnabled = ref(false)
+  /** “位姿求解”独立输入与结果（不是任务求解）。 */
+  const poseTarget = reactive<PoseSolveTargetFields>({ x: 0, y: 0, z: 0, rx: 0, ry: 0, rz: 0 })
+  const poseSolveResult = shallowRef<PoseSolveOutcome | null>(null)
+  /** 固定种子工作空间点云（joint-space-uniform 运动学采样）。 */
+  const workspaceVisible = ref(false)
+  const workspaceResult = shallowRef<WorkspaceSampleResult | null>(null)
   let lastSolveSnapshot: SolveSnapshot = {
     state: snapshotWorkcellState(state),
     target: { ...target },
@@ -376,6 +426,7 @@ export function useWorkcell() {
   let beltRaf = 0
   let beltLast = 0
   let disposed = false
+  let autoSolveTimer: ReturnType<typeof setTimeout> | null = null
 
   function robotHomeJoints(def: RobotDefinition = robot.value): number[] {
     return clampToLimits(def, def.homeJointsDeg.map(degToRad))
@@ -414,57 +465,106 @@ export function useWorkcell() {
     })
   }
 
-  function planPerformance(
-    result: PlanResult,
-    computeMs: number,
-  ): SolveRun['performance'] {
+  function evaluationPerformance(candidate: CandidateEvaluation, computeMs: number): SolveRun['performance'] {
     const measured = Number.isFinite(computeMs) && computeMs > 0 ? Math.round(computeMs * 1000) / 1000 : 0
-    if (result.ok) {
-      const diagnostics = result.sequence.diagnostics
-      return {
-        computeMs: measured,
-        stepCount: result.sequence.steps.length,
-        sampleCount: result.sequence.samples.length,
-        validationSamples: diagnostics.validationSamples ?? 0,
-        validationSubsteps: diagnostics.validationSubsteps ?? 0,
-        searchIterations: null,
-      }
-    }
+    const seq = candidate.candidate.sequence
     return {
       computeMs: measured,
-      stepCount: 0,
-      sampleCount: 0,
-      validationSamples: 0,
-      validationSubsteps: 0,
+      stepCount: seq?.steps.length ?? 0,
+      sampleCount: seq?.samples.length ?? candidate.candidate.partial?.samples.length ?? 0,
+      validationSamples: candidate.validation.samples,
+      validationSubsteps: candidate.validation.substeps,
       searchIterations: null,
     }
   }
 
-  function toSolveFailure(error: PlanFailure): SolveFailure {
-    const failure: SolveFailure = { code: error.code, detail: error.detail }
-    if (error.stage !== undefined) failure.stage = error.stage
-    if (error.objectId !== undefined) failure.objectId = error.objectId
+  /** 记录层使用的失败摘要：由四层评估推导，不把“验证失败”与“未生成”写成同一种失败。 */
+  /** 把 V1.0 结构化 failure 映射回旧日志使用的失败代码（展示兼容，不改变评估判定）。 */
+  function legacyCodeForFailure(failure: FailureDiagnostics): PlanFailure['code'] {
+    const reason = failure.reason
+    const reasonCodes: Record<string, PlanFailure['code']> = {
+      'no-active-workpiece': 'no-workpiece',
+      'workpiece-not-upright': 'workpiece-not-upright',
+      'non-finite-target': 'invalid-target',
+      'target-not-upright': 'invalid-target',
+      'grip-width-out-of-range': 'invalid-target',
+      'target-not-supported': 'target-unsupported',
+      'target-placement-collides': 'target-collision',
+      'start-pose-collides': 'start-collision',
+      'start-joints-out-of-limits': 'joint-limit',
+      'compiled-sample-out-of-limits': 'joint-limit',
+      'complete-candidate-failed-validation': 'validation-failed',
+    }
+    if (reason in reasonCodes) return reasonCodes[reason]
+    if (reason.startsWith('invalid-search-budget') || reason.startsWith('invalid-ik-max-iterations')) return 'invalid-start'
+    switch (failure.category) {
+      case 'input-invalid':
+        return 'invalid-start'
+      case 'geometric-unreachable':
+      case 'ik-collision-blocked':
+        return 'pick-unreachable'
+      case 'ik-not-converged':
+        return 'moveL-failed'
+      case 'search-budget-exhausted':
+        return 'path-blocked'
+      case 'candidate-validation-failed':
+        return 'validation-failed'
+      default:
+        return 'path-blocked'
+    }
+  }
+
+  function legacyObjectIdForFailure(failure: FailureDiagnostics): string | undefined {
+    return failure.relatedObjects.find((item) => item.role === 'active-workpiece')?.id
+  }
+
+  function solveFailureFromEvaluation(candidate: CandidateEvaluation): SolveFailure | null {
+    if (candidate.permit.normalExecution) return null
+    const generationFailure = candidate.candidate.failure
+    if (generationFailure) {
+      const failures: SolveFailure = {
+        code: legacyCodeForFailure(generationFailure),
+        stage: generationFailure.stage,
+        detail: generationFailure.wording,
+      }
+      const objectId = legacyObjectIdForFailure(generationFailure)
+      if (objectId) failures.objectId = objectId
+      return failures
+    }
+    const classification = classifyEvaluation(candidate)
+    const failure: SolveFailure = {
+      code: classification.reason ?? classification.category ?? 'unknown',
+      detail: candidate.validation.note ?? candidate.validation.detail,
+    }
+    if (classification.phase) failure.stage = classification.phase
+    if (candidate.candidate.generation === 'complete' && candidate.validation.events.length > 0) {
+      failure.detail = `${candidate.validation.detail}（${candidate.validation.violations.length} violations / ${candidate.validation.events.length} events）`
+    }
     return failure
   }
 
   function recordSolveRun(input: {
     trigger: SolveTrigger
-    result: PlanResult
+    evaluation: CandidateEvaluation
+    motionPlan: MotionPlan | null
     snapshot: ExperimentSnapshot
     computeMs: number
   }): SolveRun {
     runSequence += 1
+    const e = input.evaluation
     const run = createSolveRun({
       runId: formatRunId(runSequence),
       trigger: input.trigger,
-      status: input.result.ok ? 'success' : 'failure',
-      failure: input.result.ok ? null : toSolveFailure(input.result.error),
+      status: e.permit.normalExecution ? 'success' : 'failure',
+      failure: solveFailureFromEvaluation(e),
       snapshot: input.snapshot,
-      performance: planPerformance(input.result, input.computeMs),
-      sequence: input.result.ok ? input.result.sequence : null,
+      performance: evaluationPerformance(e, input.computeMs),
+      sequence: e.candidate.generation === 'complete' ? e.candidate.sequence : null,
+      evaluation: e,
+      motionPlan: input.motionPlan,
     })
     solveRuns.value = appendSolveRun(solveRuns.value, run)
-    if (input.result.ok) activePlaybackRunId = run.id
+    activePlaybackRunId = e.permit.normalExecution ? run.id : null
     return run
   }
 
@@ -478,7 +578,7 @@ export function useWorkcell() {
   /** 只由实际播放的 tick 调用；seek / 回滚不会走到这里。 */
   function emitPlaybackStepEvents(fromTime: number, toTime: number): void {
     const runId = activePlaybackRunId
-    if (!runId) return
+    if (!runId || diagnosticReplayActive.value) return
     for (const draft of derivePlaybackStepEvents(sequence.value, fromTime, toTime)) {
       appendSimulationEvent(runId, draft)
     }
@@ -510,9 +610,51 @@ export function useWorkcell() {
     { immediate: true },
   )
 
+  watch(autoSolveEnabled, (enabled) => {
+    if (!enabled) {
+      if (autoSolveTimer !== null) {
+        clearTimeout(autoSolveTimer)
+        autoSolveTimer = null
+      }
+      return
+    }
+    scheduleAutoSolve()
+  })
+
   const sequenceFrame = computed(() => {
-    if (source.value !== 'sequence' || sequence.value.samples.length === 0) return null
+    if (source.value !== 'sequence') return null
+    const current = evaluation.value
+    if (current?.candidate.generation === 'partial' && diagnosticReplayActive.value) {
+      // 只有部分样本时，诊断回放严格限制在已保留样本的最后时刻，不补造剩余区间。
+      return samplePartialSamples(current.candidate.partial?.samples ?? [], time.value, robot.value)
+    }
+    if (sequence.value.samples.length === 0) return null
     return sampleSequence(sequence.value, time.value, robot.value)
+  })
+
+  /** 诊断回放资格（来自评估契约，不信任外部 ok）。 */
+  const diagnosticReplayAvailable = computed(() => {
+    const current = evaluation.value
+    return Boolean(current) && !current!.permit.normalExecution && current!.replay.eligibility !== 'none'
+  })
+
+  /** 可回放时长：完整候选为整条轨迹；部分候选只到最后一个已保留样本的时刻。 */
+  const playbackDuration = computed(() => {
+    const current = evaluation.value
+    if (current?.candidate.generation === 'partial' && diagnosticReplayActive.value) {
+      const samples = current.candidate.partial?.samples ?? []
+      return samples.length > 0 ? samples[samples.length - 1].time : 0
+    }
+    return sequence.value.duration
+  })
+
+  /** 正常回放 = 完整生成 + 验证通过 + 许可；诊断回放只读同一批样本，不等于执行许可。 */
+  const playbackAllowed = computed(() => {
+    if (source.value === 'manual' || isSettling.value) return false
+    if (evaluation.value?.permit.normalExecution === true && planState.value === 'ready' && !planDirty.value) {
+      return true
+    }
+    return diagnosticReplayActive.value && diagnosticReplayAvailable.value
   })
 
   const currentJoints = computed<number[]>(() => {
@@ -540,8 +682,8 @@ export function useWorkcell() {
   const isComplete = computed(
     () =>
       source.value === 'sequence' &&
-      sequence.value.samples.length > 0 &&
-      time.value >= sequence.value.duration - 1e-6,
+      playbackDuration.value > 0 &&
+      time.value >= playbackDuration.value - 1e-6,
   )
 
   const runState = computed<{ key: RunStateKey; label: string; code: string }>(() => {
@@ -562,7 +704,7 @@ export function useWorkcell() {
     return [radToDeg(euler.x), radToDeg(euler.y), radToDeg(euler.z)]
   })
   const activeTime = computed(() => (sequenceFrame.value ? time.value : 0))
-  const duration = computed(() => sequence.value.duration)
+  const duration = computed(() => playbackDuration.value)
   const progressPercent = computed(() =>
     sequenceFrame.value && duration.value > 0 ? clamp(time.value / duration.value, 0, 1) : 0,
   )
@@ -627,12 +769,47 @@ export function useWorkcell() {
 
   const trajectoryWorldPoints = computed<Vec3[]>(() => {
     const base = cell.value.robotBase
-    return sequence.value.samples.map((sample) => [
+    const current = evaluation.value
+    const samples =
+      current?.candidate.generation === 'partial'
+        ? (current.candidate.partial?.samples ?? [])
+        : sequence.value.samples
+    return samples.map((sample) => [
       base[0] + sample.tcp.position[0],
       base[1] + sample.tcp.position[1],
       base[2] + sample.tcp.position[2],
     ])
   })
+
+  const validationEvents = computed(() => evaluation.value?.validation.events ?? [])
+  const selectedEvent = computed(
+    () => validationEvents.value.find((event) => event.id === selectedEventId.value) ?? null,
+  )
+  /** 事件定位时传给三维场景的相关对象 ID（源对象 × 目标对象；未命中映射时由场景回落）。 */
+  const eventHighlightIds = computed<string[]>(() => {
+    const event = selectedEvent.value
+    if (!event) return []
+    return [event.source, event.targetId].filter((id): id is string => typeof id === 'string' && id.length > 0)
+  })
+
+  /** 固定种子点云的场景世界坐标（基座系 TCP 位置 + 机械臂基座偏移）。 */
+  const workspaceWorldPoints = computed<Vec3[]>(() => {
+    const result = workspaceResult.value
+    if (!workspaceVisible.value || !result || result.robotId !== robot.value.id) return []
+    const base = cell.value.robotBase
+    return result.points.map((point) => [
+      base[0] + point.tcp[0],
+      base[1] + point.tcp[1],
+      base[2] + point.tcp[2],
+    ])
+  })
+  const workspaceInfo = computed(() => ({
+    visible: workspaceVisible.value,
+    sampleCount: workspaceResult.value?.sampleCount ?? WORKSPACE_SAMPLE_COUNT,
+    seed: WORKSPACE_SEED,
+    seedHex: `0x${WORKSPACE_SEED.toString(16)}`,
+    distribution: WORKSPACE_DISTRIBUTION,
+  }))
 
   const visibleCount = computed(() => {
     let count = 0
@@ -665,14 +842,12 @@ export function useWorkcell() {
     return [radToDeg(euler.x), radToDeg(euler.y), radToDeg(euler.z)]
   })
 
-  const planValidated = computed(
-    () => planState.value === 'ready' && sequence.value.diagnostics.validated === true,
-  )
+  const planValidated = computed(() => evaluation.value?.permit.normalExecution === true)
   const labelsVisible = computed(
     () => !isPlaying.value && !isSettling.value && !tweenActive.value && !jointMotionActive.value,
   )
 
-  /** 右侧求解入口与舞台入口共用同一份轨迹求解反馈。 */
+  /** 右侧求解入口与舞台入口共用同一份任务求解反馈（由四层评估得出，不复用旧 ok）。 */
   const solveFeedback = computed<SolveFeedback>(() => {
     if (planState.value === 'planning') {
       return { tone: 'idle', title: t('feedback.planningTitle'), detail: t('feedback.planningDetail') }
@@ -680,20 +855,24 @@ export function useWorkcell() {
     if (planState.value === 'settling') {
       return { tone: 'idle', title: t('feedback.settlingTitle'), detail: t('feedback.settlingDetail') }
     }
-    if (planState.value === 'error' && planError.value) {
-      return {
-        tone: 'danger',
-        title: t('feedback.planFailedTitle'),
-        detail: t('feedback.planFailedDetail', {
-          reason: t(`plan.codes.${planError.value.code}` as MessageKey),
-          detail: planError.value.detail,
-        }),
-      }
-    }
     if (planState.value === 'stale') {
       return { tone: 'idle', title: t('feedback.staleTitle'), detail: t('feedback.staleDetail') }
     }
-    if (planState.value === 'ready' && planValidated.value) {
+    const current = evaluation.value
+    if (!current) {
+      if (planState.value === 'error' && planError.value) {
+        return {
+          tone: 'danger',
+          title: t('feedback.planFailedTitle'),
+          detail: t('feedback.planFailedDetail', {
+            reason: t(`plan.codes.${planError.value.code}` as MessageKey),
+            detail: planError.value.detail,
+          }),
+        }
+      }
+      return { tone: 'idle', title: t('feedback.idleTitle'), detail: t('feedback.idleDetail') }
+    }
+    if (current.permit.normalExecution) {
       return {
         tone: 'success',
         title: t('feedback.successTitle'),
@@ -704,14 +883,50 @@ export function useWorkcell() {
         }),
       }
     }
-    if (planState.value === 'ready') {
+    if (current.candidate.generation === 'none') {
+      const failure = current.candidate.failure
       return {
         tone: 'danger',
-        title: t('feedback.planFailedTitle'),
-        detail: t('app.planValidationFailed'),
+        title: t('feedback.noCandidateTitle'),
+        detail: t('feedback.noCandidateDetail', {
+          category: failure?.category ?? 'unknown',
+          stage: failure?.stage ?? '—',
+          wording: failure?.wording ?? t('app.planValidationFailed'),
+        }),
       }
     }
-    return { tone: 'idle', title: t('feedback.idleTitle'), detail: t('feedback.idleDetail') }
+    if (current.candidate.generation === 'partial') {
+      return {
+        tone: 'warning',
+        title: t('feedback.partialTitle'),
+        detail: t('feedback.partialDetail', {
+          samples: current.candidate.partial?.samples.length ?? 0,
+          stage: current.candidate.failure?.stage ?? '—',
+        }),
+      }
+    }
+    if (current.validation.status === 'failed') {
+      return {
+        tone: 'danger',
+        title: t('feedback.validationFailedTitle'),
+        detail: t('feedback.validationFailedDetail', {
+          violations: current.validation.violations.length,
+          events: current.validation.events.length,
+        }),
+      }
+    }
+    if (current.validation.status === 'passed') {
+      return {
+        tone: 'warning',
+        title: t('feedback.notPermittedTitle'),
+        detail: t('feedback.notPermittedDetail'),
+      }
+    }
+    return {
+      tone: 'warning',
+      title: t('feedback.validationIncompleteTitle'),
+      detail: t('feedback.validationIncompleteDetail'),
+    }
   })
 
   function setSafetyNormal(): void {
@@ -750,6 +965,31 @@ export function useWorkcell() {
 
   function cancelPlanning(): void {
     planJobs.cancel()
+    if (autoSolveTimer !== null) {
+      clearTimeout(autoSolveTimer)
+      autoSolveTimer = null
+    }
+  }
+
+  /** 自动任务求解：仅在开关开启后、场景编辑进入 stale 且不处于拖动/沉降/手动模式时触发；每次都记来源。 */
+  function scheduleAutoSolve(): void {
+    if (autoSolveTimer !== null) {
+      clearTimeout(autoSolveTimer)
+      autoSolveTimer = null
+    }
+    if (!autoSolveEnabled.value || source.value === 'manual' || disposed) return
+    autoSolveTimer = setTimeout(() => {
+      autoSolveTimer = null
+      if (disposed || !autoSolveEnabled.value) return
+      if (planState.value !== 'stale' || isSettling.value || isDragging.value || isPlaying.value || manualChecking.value) return
+      if (source.value === 'manual') return
+      recordOperation('task.autoSolve', robot.value.id, { trigger: 'auto' })
+      scheduleReplan(cloneJoints(manualJoints.value), 'auto')
+    }, 400)
+  }
+
+  function setAutoSolveEnabled(enabled: boolean): void {
+    autoSolveEnabled.value = Boolean(enabled)
   }
 
   function cancelJointDrag(): void {
@@ -816,7 +1056,7 @@ export function useWorkcell() {
       // 按真实时间推进（上限 0.35 s），低帧率/软件渲染时也不至于把 9.82 s 的轨迹拖成半分钟。
       const dt = Math.min(0.35, Math.max(0, (now - last) / 1000))
       last = now
-      const length = sequence.value.duration
+      const length = playbackDuration.value
       const previous = time.value
       const next = previous + dt * speed.value
       if (next >= length) {
@@ -876,8 +1116,23 @@ export function useWorkcell() {
     }
   }
 
+  /** 把评估结果折算回旧界面使用的 PlanFailure（仅用于简洁展示，不参与任何许可判定）。 */
+  function legacyPlanFailureFromEvaluation(candidate: CandidateEvaluation): PlanFailure | null {
+    const failure = candidate.candidate.failure
+    if (!failure) return null
+    const planFailure: PlanFailure = {
+      code: legacyCodeForFailure(failure),
+      detail: failure.wording,
+      stage: failure.stage,
+      diagnostics: failure,
+    }
+    const objectId = legacyObjectIdForFailure(failure)
+    if (objectId) planFailure.objectId = objectId
+    return planFailure
+  }
+
   /**
-   * 显式求解入口：只允许用户点击“求解轨迹”或测试直接调用触发。
+   * 显式任务求解入口：只由用户点击“任务求解”或已开启的自动求解开关触发。
    * 场景拖动 / 沉降 / 旋转 / 目标移动时不再调用本函数。
    */
   function scheduleReplan(startJoints: readonly number[], trigger: SolveTrigger): void {
@@ -895,54 +1150,159 @@ export function useWorkcell() {
     startPlanning(request, trigger, snapshotFromRequest(request))
   }
 
+  /** 把一次任务求解 / 复验的四层评估应用到工作台状态（播放与面板都只读该评估）。 */
+  function applySolveEvaluation(
+    currentEvaluation: CandidateEvaluation,
+    plan: MotionPlan | null,
+    startJoints: readonly number[],
+  ): void {
+    evaluation.value = currentEvaluation
+    taskPlan.value = plan
+    if (plan) retainedPlan.value = plan
+    selectedEventId.value = null
+    diagnosticReplayActive.value = false
+    const completeSequence =
+      currentEvaluation.candidate.generation === 'complete' ? currentEvaluation.candidate.sequence : null
+    if (completeSequence) {
+      sequence.value = completeSequence
+      planError.value = null
+      planState.value = 'ready'
+      planDirty.value = false
+      setSafetyNormal()
+      // 显式求解成功后回到轨迹模式，使播放/时间轴可直接使用新解。
+      source.value = 'sequence'
+      time.value = 0
+      manualJoints.value = cloneJoints(completeSequence.steps[0]?.startJoint ?? startJoints)
+      activePlacementCommitted.value = false
+    } else {
+      sequence.value = emptySequence(startJoints)
+      planError.value = legacyPlanFailureFromEvaluation(currentEvaluation)
+      planState.value = 'error'
+      planDirty.value = false
+      if (source.value !== 'manual') {
+        source.value = 'sequence'
+        time.value = 0
+        manualJoints.value = cloneJoints(startJoints)
+      }
+    }
+  }
+
   function startPlanning(request: PlanRequest, trigger: SolveTrigger, snapshot: ExperimentSnapshot): void {
     const { robot: model, ...input } = request
     const startJoints = request.startJoints
     planState.value = 'planning'
     planError.value = null
+    evaluation.value = null
+    taskPlan.value = null
+    selectedEventId.value = null
+    diagnosticReplayActive.value = false
     time.value = 0
-    planJobs.run({ kind: 'plan', robotId: model.id, request: input }, (reply) => {
-      const result: PlanResult = reply?.kind === 'plan' ? reply.result : {
-        ok: false,
-        error: { code: 'worker-failed', detail: t('plan.codes.worker-failed') },
-      }
-      const computeMs = reply?.kind === 'plan' ? reply.computeMs : 0
-      recordSolveRun({ trigger, result, snapshot, computeMs })
-      planRevision.value += 1
-      if (result.ok) {
-        sequence.value = result.sequence
-        planError.value = null
-        planState.value = 'ready'
-        planDirty.value = false
-        setSafetyNormal()
-        // 显式求解成功后回到轨迹模式，使播放/时间轴可直接使用新解。
-        source.value = 'sequence'
-        time.value = 0
-        manualJoints.value = cloneJoints(result.sequence.steps[0]?.startJoint ?? startJoints)
+    const scenario = {
+      cell: request.cell,
+      workpieces: request.workpieces,
+      obstacles: request.obstacles,
+      activeWorkpieceId: request.activeWorkpieceId,
+      target: request.target,
+    }
+    planJobs.run({ kind: 'task', robotId: model.id, request: input }, (reply) => {
+      let currentEvaluation: CandidateEvaluation
+      let plan: MotionPlan | null = null
+      if (reply?.kind === 'task') {
+        currentEvaluation = reply.evaluation
+        plan = reply.plan
       } else {
-        sequence.value = emptySequence(startJoints)
-        planError.value = result.error
-        planState.value = 'error'
-        planDirty.value = false
-        if (source.value !== 'manual') {
-          source.value = 'sequence'
-          time.value = 0
-          manualJoints.value = cloneJoints(startJoints)
+        const workerFailure: PlanResult = {
+          ok: false,
+          error: { code: 'worker-failed', detail: t('plan.codes.worker-failed') },
         }
+        currentEvaluation = simulate(workerFailure, model, scenario, { source: 'auto-planner' })
       }
+      const computeMs = reply?.kind === 'task' ? reply.computeMs : 0
+      recordSolveRun({ trigger, evaluation: currentEvaluation, motionPlan: plan, snapshot, computeMs })
+      planRevision.value += 1
+      applySolveEvaluation(currentEvaluation, plan, startJoints)
     })
   }
+
+  /** 用上次任务求解的结构化 MotionPlan 在当前场景重新验证：不重规划、不改写候选、不自动触发。 */
+  function revalidateRetainedPlan(): void {
+    const plan = retainedPlan.value
+    if (!plan || plan.robotId !== robot.value.id) return
+    if (planState.value === 'planning' || planState.value === 'settling' || isSettling.value) return
+    if (isPlaying.value) pausePlayback()
+    cancelManualMotion()
+    cancelTween()
+    cancelRotationTimer()
+    cancelPlanning()
+    planState.value = 'planning'
+    planError.value = null
+    evaluation.value = null
+    taskPlan.value = null
+    selectedEventId.value = null
+    diagnosticReplayActive.value = false
+    time.value = 0
+    recordOperation('task.solve', robot.value.id, { trigger: 'revalidate' })
+    const scenario = {
+      cell: cell.value,
+      workpieces: snapshotAssets(state.workpieces),
+      obstacles: snapshotAssets(state.obstacles),
+      activeWorkpieceId: state.activeWorkpieceId ?? '',
+      target: {
+        position: [...targetWorldPosition.value] as Vec3,
+        quaternion: [...targetQuaternion.value] as Quat,
+      },
+    }
+    const snapshot = snapshotFromRequest({
+      robot: robot.value,
+      cell: cell.value,
+      workpieces: snapshotAssets(state.workpieces),
+      obstacles: snapshotAssets(state.obstacles),
+      activeWorkpieceId: state.activeWorkpieceId ?? '',
+      target: scenario.target,
+      startJoints: [...plan.initialJoints],
+      homeJoints: robotHomeJoints(),
+    })
+    planJobs.run({ kind: 'validate', robotId: robot.value.id, plan, scenario }, (reply) => {
+      if (!reply || reply.kind !== 'validate') {
+        planError.value = { code: 'worker-failed', detail: t('plan.codes.worker-failed') }
+        planState.value = 'error'
+        return
+      }
+      recordSolveRun({
+        trigger: 'revalidate',
+        evaluation: reply.evaluation,
+        motionPlan: plan,
+        snapshot,
+        computeMs: reply.computeMs,
+      })
+      planRevision.value += 1
+      applySolveEvaluation(reply.evaluation, plan, plan.initialJoints)
+    })
+  }
+
+  const canRevalidateRetainedPlan = computed(
+    () =>
+      retainedPlan.value !== null &&
+      retainedPlan.value.robotId === robot.value.id &&
+      planState.value === 'stale' &&
+      !isSettling.value,
+  )
 
   /** 只标记“旧轨迹已过期”，不启动求解；保留容器计数，等待用户手动求解。 */
   function markPlanStale(startJoints: readonly number[] = manualJoints.value): void {
     cancelPlanning()
     cancelRotationTimer()
+    evaluation.value = null
+    taskPlan.value = null
+    selectedEventId.value = null
+    diagnosticReplayActive.value = false
     planError.value = null
     planDirty.value = true
     planState.value = 'stale'
     sequence.value = emptySequence(cloneJoints(startJoints))
     time.value = 0
     activePlacementCommitted.value = false
+    scheduleAutoSolve()
   }
 
   /** 场景修改的统一入口：冻结当前机械臂位姿、停止回放与沉降，并清空旧的动态轨迹（进入待求解）。 */
@@ -1010,6 +1370,10 @@ export function useWorkcell() {
     source.value = 'sequence'
     time.value = 0
     sequence.value = emptySequence(start)
+    evaluation.value = null
+    taskPlan.value = null
+    selectedEventId.value = null
+    diagnosticReplayActive.value = false
     planError.value = null
     planState.value = 'settling'
     setSafetyNormal()
@@ -1043,27 +1407,27 @@ export function useWorkcell() {
   }
 
   function play(): void {
-    // 只能播放已经显式求解且仍然有效的轨迹；拖动、沉降、旋转后不会隐式规划。
-    if (
-      isSettling.value ||
-      planState.value !== 'ready' ||
-      planDirty.value ||
-      sequence.value.samples.length === 0 ||
-      source.value === 'manual'
-    ) {
-      return
-    }
+    // 正常回放只接受 permit=true 的完整候选；验证失败候选仅在诊断回放模式下可播放同一批样本。
+    if (isSettling.value || !playbackAllowed.value) return
     cancelManualMotion()
     cancelTween()
     pausePlayback()
     cancelPlanning()
     cancelRotationTimer()
-    if (time.value >= sequence.value.duration - 1e-6) time.value = 0
+    if (time.value >= playbackDuration.value - 1e-6) time.value = 0
     if (isPlaying.value) return
     isPlaying.value = true
-    recordOperation('task.play', undefined, { time: time.value, speed: speed.value })
-    if (activePlaybackRunId) {
-      appendSimulationEvent(activePlaybackRunId, { time: time.value, kind: 'task.start' })
+    if (diagnosticReplayActive.value) {
+      recordOperation('task.diagnosticPlay', undefined, {
+        time: time.value,
+        speed: speed.value,
+        replay: evaluation.value?.replay.eligibility ?? 'none',
+      })
+    } else {
+      recordOperation('task.play', undefined, { time: time.value, speed: speed.value })
+      if (activePlaybackRunId) {
+        appendSimulationEvent(activePlaybackRunId, { time: time.value, kind: 'task.start' })
+      }
     }
     runPlaybackLoop()
   }
@@ -1113,24 +1477,18 @@ export function useWorkcell() {
   }
 
   function seek(nextTime: number): void {
-    if (
-      !Number.isFinite(nextTime) ||
-      isSettling.value ||
-      planState.value !== 'ready' ||
-      planDirty.value ||
-      sequence.value.samples.length === 0
-    ) {
-      return
-    }
+    if (!Number.isFinite(nextTime) || isSettling.value) return
+    if (!(planState.value === 'ready' && !planDirty.value) && !diagnosticReplayActive.value) return
+    if (playbackDuration.value <= 0) return
     cancelManualMotion()
     pausePlayback()
     cancelTween()
     cancelRotationTimer()
     source.value = 'sequence'
-    time.value = clamp(nextTime, 0, sequence.value.duration)
+    time.value = clamp(nextTime, 0, playbackDuration.value)
   }
 
-  /** 用户点击“求解轨迹”时调用：唯一会启动动态规划的用户入口。 */
+  /** 用户点击“任务求解”时调用：唯一会启动动态规划的用户入口。 */
   function solvePlan(): void {
     if (isSettling.value || planState.value === 'planning') return
     if (isPlaying.value) pausePlayback()
@@ -1139,6 +1497,186 @@ export function useWorkcell() {
     const start = cloneJoints(source.value === 'manual' ? manualJoints.value : currentJoints.value)
     recordOperation('task.solve', robot.value.id, { trigger: 'manual' })
     scheduleReplan(start, 'manual')
+  }
+
+  /** 选择一条结构化违反事件：定位到其首个检测样本时刻并进入诊断查看（不授予执行许可）。 */
+  function selectValidationEvent(eventId: string | null): void {
+    if (eventId === null) {
+      selectedEventId.value = null
+      return
+    }
+    const current = evaluation.value
+    const event = current?.validation.events.find((item) => item.id === eventId)
+    if (!current || !event) return
+    selectedEventId.value = event.id
+    if (current.replay.eligibility === 'full-candidate' && current.candidate.sequence) {
+      diagnosticReplayActive.value = true
+      source.value = 'sequence'
+      pausePlayback()
+      cancelManualMotion()
+      time.value = clamp(event.firstTime, 0, playbackDuration.value)
+      recordOperation('task.diagnosticPlay', undefined, {
+        event: event.id,
+        time: time.value,
+        action: 'locate',
+      })
+    }
+  }
+
+  /** 进入“诊断回放”：仅回放已保留证据（完整候选或部分样本），不是正常执行。 */
+  function startDiagnosticReplay(): void {
+    const current = evaluation.value
+    if (!current || current.permit.normalExecution || current.replay.eligibility === 'none') return
+    if (isSettling.value) return
+    pausePlayback()
+    cancelManualMotion()
+    cancelTween()
+    cancelRotationTimer()
+    diagnosticReplayActive.value = true
+    source.value = 'sequence'
+    time.value = 0
+    play()
+  }
+
+  /** 部分候选：把时间定位到最后一个有效样本（末态），不假造后续样本。 */
+  function locatePartialEnd(): void {
+    const current = evaluation.value
+    if (!current || current.candidate.generation !== 'partial' || !current.candidate.partial?.lastValidPose) return
+    diagnosticReplayActive.value = true
+    source.value = 'sequence'
+    pausePlayback()
+    cancelManualMotion()
+    time.value = clamp(current.candidate.partial.lastValidPose.time, 0, playbackDuration.value)
+  }
+
+  /** 固定种子工作空间点云：采样固定、同机重复一致；只做 FK，不含碰撞/任务可达判定。 */
+  function rebuildWorkspace(): void {
+    workspaceResult.value = sampleWorkspace(robot.value, {
+      seed: WORKSPACE_SEED,
+      sampleCount: WORKSPACE_SAMPLE_COUNT,
+    })
+  }
+
+  function toggleWorkspace(): void {
+    if (workspaceVisible.value) {
+      workspaceVisible.value = false
+      recordOperation('task.workspace', robot.value.id, { visible: false })
+      return
+    }
+    if (!workspaceResult.value || workspaceResult.value.robotId !== robot.value.id) rebuildWorkspace()
+    workspaceVisible.value = true
+    recordOperation('task.workspace', robot.value.id, {
+      visible: true,
+      sampleCount: WORKSPACE_SAMPLE_COUNT,
+      seed: WORKSPACE_SEED,
+      distribution: WORKSPACE_DISTRIBUTION,
+    })
+  }
+
+  function syncPoseTargetToCurrent(): void {
+    Object.assign(poseTarget, {
+      x: currentTcp.value.position[0],
+      y: currentTcp.value.position[1],
+      z: currentTcp.value.position[2],
+      rx: tcpEulerDeg.value[0],
+      ry: tcpEulerDeg.value[1],
+      rz: tcpEulerDeg.value[2],
+    })
+    poseSolveResult.value = null
+  }
+
+  function setPoseTargetField(field: keyof PoseSolveTargetFields, value: number): void {
+    if (!Number.isFinite(value)) return
+    poseTarget[field] = value
+    poseSolveResult.value = null
+  }
+
+  /**
+   * “位姿求解”：用当前关节状态作初始种子求到给定 TCP 位姿。只返回能否到达该位姿的 IK 结果，
+   * 不创建任务轨迹、不改变四层任务评估、不产生任何正常执行许可。
+   */
+  function solvePoseTarget(): void {
+    const values = [poseTarget.x, poseTarget.y, poseTarget.z, poseTarget.rx, poseTarget.ry, poseTarget.rz]
+    if (!values.every(Number.isFinite)) {
+      poseSolveResult.value = {
+        status: 'invalid-input',
+        reason: 'invalid-target',
+        joints: null,
+        positionErrorMm: null,
+        orientationErrorDeg: null,
+        iterations: 0,
+        seedsTried: 0,
+        collision: null,
+      }
+      return
+    }
+    const euler = new Euler(degToRad(poseTarget.rx), degToRad(poseTarget.ry), degToRad(poseTarget.rz), 'XYZ')
+    const orientation = new Quaternion().setFromEuler(euler)
+    const pose: Pose = {
+      position: [poseTarget.x, poseTarget.y, poseTarget.z] as Vec3,
+      quaternion: [orientation.x, orientation.y, orientation.z, orientation.w] as Quat,
+    }
+    const result = solveIK(robot.value, pose, {
+      seeds: [cloneJoints(currentJoints.value)],
+      maxIterations: 180,
+      positionTolerance: 5e-4,
+      orientationTolerance: 2e-3,
+    })
+    if (result.status === 'solved' && result.joints) {
+      const collision = manualCollisionQuery.value(result.joints)
+      poseSolveResult.value = {
+        status: collision ? 'collision-blocked' : 'solved',
+        reason: collision ? 'collision' : result.reason,
+        joints: cloneJoints(result.joints),
+        positionErrorMm: result.positionError * 1000,
+        orientationErrorDeg: radToDeg(result.orientationError),
+        iterations: result.iterations,
+        seedsTried: result.seedsTried,
+        collision: collision || null,
+      }
+    } else {
+      const invalid = result.status === 'invalid-input'
+      poseSolveResult.value = {
+        status: result.status === 'unreachable' ? 'unreachable' : invalid ? 'invalid-input' : 'not-converged',
+        reason: result.reason,
+        joints: null,
+        positionErrorMm: invalid ? null : result.positionError * 1000,
+        orientationErrorDeg: invalid ? null : radToDeg(result.orientationError),
+        iterations: result.iterations,
+        seedsTried: result.seedsTried,
+        collision: null,
+      }
+    }
+    recordOperation('task.poseSolve', robot.value.id, {
+      status: poseSolveResult.value.status,
+      reason: poseSolveResult.value.reason,
+      x: poseTarget.x,
+      y: poseTarget.y,
+      z: poseTarget.z,
+    })
+  }
+
+  /** 仅当位姿解 status='solved' 且经过连续碰撞检查后才可应用到手动关节状态。 */
+  function applyPoseSolve(): void {
+    const result = poseSolveResult.value
+    if (!result || result.status !== 'solved' || !result.joints) return
+    if (isPlaying.value) pausePlayback()
+    cancelManualMotion()
+    cancelTween()
+    cancelRotationTimer()
+    const before = cloneJoints(currentJoints.value)
+    const blocker = manualSweepBlocker(robot.value, before, result.joints, manualCollisionQuery.value)
+    if (blocker) {
+      poseSolveResult.value = { ...result, status: 'collision-blocked', collision: blocker }
+      setSafetyBlocked(blocker)
+      return
+    }
+    source.value = 'manual'
+    manualJoints.value = cloneJoints(result.joints)
+    markPlanStale(manualJoints.value)
+    setSafetyNormal()
+    pulseJointMotion()
+    recordOperation('task.poseSolve', robot.value.id, { applied: true })
   }
 
   function setSpeed(nextSpeed: PlaybackSpeed): void {
@@ -2226,6 +2764,9 @@ export function useWorkcell() {
     for (const field of fields) target[field.key] = clamp(target[field.key], field.min, field.max)
     ensureTargetSupported()
     markPlanStale(start)
+    retainedPlan.value = null
+    if (workspaceVisible.value) rebuildWorkspace()
+    poseSolveResult.value = null
     // 切臂后旧提示不残留，但新 home 在当前布局中是否真的安全必须重新实测。
     const homeHit = manualCollisionQuery.value(start)
     if (homeHit) setSafetyBlocked(homeHit)
@@ -2273,6 +2814,10 @@ export function useWorkcell() {
     source.value = 'sequence'
     time.value = 0
     sequence.value = emptySequence(current)
+    evaluation.value = null
+    taskPlan.value = null
+    selectedEventId.value = null
+    diagnosticReplayActive.value = false
     planError.value = {
       code: 'workpiece-collected',
       stage: 'conveyor',
@@ -2373,7 +2918,8 @@ export function useWorkcell() {
     robot: robot.value.id,
     modelVersion: robot.value.model,
   })
-  startPlanning(initialRequest, 'initial', initialSnapshot)
+  // V1.0：初始加载不自动求解；自动求解开关默认关闭，必须由用户显式打开并逐次记录来源。
+  syncPoseTargetToCurrent()
   if (state.workpieces.length > 0) startBeltLoop()
 
   return {
@@ -2413,6 +2959,34 @@ export function useWorkcell() {
     planValidated,
     labelsVisible,
     planDirty,
+    evaluation,
+    taskPlan,
+    retainedPlan,
+    canRevalidateRetainedPlan,
+    revalidateRetainedPlan,
+    validationEvents,
+    selectedEvent,
+    selectedEventId,
+    eventHighlightIds,
+    diagnosticReplayActive,
+    diagnosticReplayAvailable,
+    playbackAllowed,
+    autoSolveEnabled,
+    setAutoSolveEnabled,
+    selectValidationEvent,
+    startDiagnosticReplay,
+    locatePartialEnd,
+    poseTarget,
+    poseSolveResult,
+    solvePoseTarget,
+    applyPoseSolve,
+    syncPoseTargetToCurrent,
+    setPoseTargetField,
+    workspaceVisible,
+    workspaceResult,
+    workspaceWorldPoints,
+    workspaceInfo,
+    toggleWorkspace,
     currentJoints,
     currentTcp,
     currentAperture,

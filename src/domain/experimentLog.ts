@@ -1,6 +1,8 @@
 import { assetDefinition, type AssetInstance } from './assets'
 import type { Quat, Vec3 } from './math'
 import type { CompiledSequence } from './motion'
+import type { MotionPlan } from './motionPlan'
+import type { CandidateEvaluation } from '../simulation/resultContract'
 
 /**
  * V0.1 实验日志领域数据契约（docs/本轮前端与日志设计.md 第 3 节）。
@@ -10,6 +12,10 @@ import type { CompiledSequence } from './motion'
 export type OperationKind =
   | 'system.init'
   | 'task.solve'
+  | 'task.poseSolve'
+  | 'task.diagnosticPlay'
+  | 'task.workspace'
+  | 'task.autoSolve'
   | 'task.play'
   | 'task.pause'
   | 'task.reset'
@@ -71,7 +77,7 @@ export interface SnapshotAsset {
   quaternion: [number, number, number, number]
 }
 
-export type SolveTrigger = 'initial' | 'manual' | 'reset'
+export type SolveTrigger = 'initial' | 'manual' | 'reset' | 'auto' | 'revalidate'
 export type SolveStatus = 'success' | 'failure'
 
 export interface SolveFailure {
@@ -134,6 +140,10 @@ export interface SolveRun {
   performance: SolvePerformance
   sequence: CompiledSequence | null
   simulationEvents: SimulationEvent[]
+  /** V1.0 四层评估（候选 / 验证 / 执行许可 / 诊断回放）；旧日志无此字段时为 null。 */
+  evaluation?: CandidateEvaluation | null
+  /** V1.0 结构化运动方案（若有）：有序指令与显式起点。 */
+  motionPlan?: MotionPlan | null
 }
 
 export const MAX_OPERATION_LOGS = 200
@@ -428,6 +438,8 @@ export interface CreateSolveRunInput {
   performance: SolvePerformance
   sequence: CompiledSequence | null
   simulationEvents?: readonly SimulationEvent[]
+  evaluation?: CandidateEvaluation | null
+  motionPlan?: MotionPlan | null
 }
 
 /** 创建一条与调用方状态完全隔离的求解记录。 */
@@ -443,6 +455,8 @@ export function createSolveRun(input: CreateSolveRunInput): SolveRun {
     performance: { ...input.performance },
     sequence: input.sequence,
     simulationEvents: input.simulationEvents ? [...input.simulationEvents] : [],
+    evaluation: input.evaluation ?? null,
+    motionPlan: input.motionPlan ?? null,
   })
 }
 

@@ -115,8 +115,8 @@ describe('双语标签表', () => {
       expect(zh[key], `zh.${key}`).toBeTruthy()
       expect(en[key], `en.${key}`).toBeTruthy()
     }
-    expect(zh['plan.solve']).toBe('求解轨迹')
-    expect(en['plan.solve']).toBe('Solve plan')
+    expect(zh['plan.solve']).toBe('任务求解')
+    expect(en['plan.solve']).toBe('Task solve')
     expect(zh['plan.statusStale']).toBe('场景已变更 · 点击求解')
     expect(en['plan.statusStale']).toBe('Scene changed · solve manually')
     expect(zh['plan.statusStale']).not.toBe(zh['plan.statusPlanning'])
@@ -175,7 +175,7 @@ describe('双语标签表', () => {
     expect(zh['app.hintRotateSelected']).toContain('右键旋转 / 删除')
     expect(en['app.hintRotateSelected']).toContain('90°')
     // 切臂后不再自动规划。
-    expect(zh['objects.robotPickerNote']).toContain('求解轨迹')
-    expect(en['objects.robotPickerNote']).toContain('Solve plan')
+    expect(zh['objects.robotPickerNote']).toContain('任务求解')
+    expect(en['objects.robotPickerNote']).toContain('Task solve')
   })
 })

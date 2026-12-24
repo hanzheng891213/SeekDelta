@@ -5,11 +5,13 @@ import InspectorPanel from './components/InspectorPanel.vue'
 import JointPanel from './components/JointPanel.vue'
 import LogModal from './components/LogModal.vue'
 import ObjectPanel from './components/ObjectPanel.vue'
+import PoseSolvePanel from './components/PoseSolvePanel.vue'
 import SimulationStage from './components/SimulationStage.vue'
 import StageContextMenu, { type StageContextMenuTarget } from './components/StageContextMenu.vue'
 import TimelineDock from './components/TimelineDock.vue'
 import TopBar from './components/TopBar.vue'
 import UiIcon from './components/UiIcon.vue'
+import VerificationPanel from './components/VerificationPanel.vue'
 import { useWorkcell } from './composables/useWorkcell'
 import { SCENE_OBJECTS } from './domain/cell'
 import type { AssetCategory, AssetKind } from './domain/assets'
@@ -39,7 +41,6 @@ const {
   planState,
   planError,
   planRevision,
-  planDirty,
   planValidated,
   operationLogs,
   solveRuns,
@@ -93,6 +94,31 @@ const {
   removeAsset,
   selectRobot,
   toggleLock,
+  evaluation,
+  taskPlan,
+  canRevalidateRetainedPlan,
+  revalidateRetainedPlan,
+  selectedEvent,
+  selectedEventId,
+  eventHighlightIds,
+  diagnosticReplayActive,
+  diagnosticReplayAvailable,
+  autoSolveEnabled,
+  setAutoSolveEnabled,
+  selectValidationEvent,
+  startDiagnosticReplay,
+  locatePartialEnd,
+  poseTarget,
+  poseSolveResult,
+  solvePoseTarget,
+  applyPoseSolve,
+  syncPoseTargetToCurrent,
+  setPoseTargetField,
+  workspaceVisible,
+  workspaceWorldPoints,
+  workspaceInfo,
+  toggleWorkspace,
+  playbackAllowed,
 } = useWorkcell()
 
 const stageRef = ref<InstanceType<typeof SimulationStage> | null>(null)
@@ -552,6 +578,9 @@ onBeforeUnmount(() => {
           :target-support-half-height="targetSupportHalfHeight"
           :visibility="visibility"
           :trajectory-world-points="trajectoryWorldPoints"
+          :workspace-world-points="workspaceWorldPoints"
+          :workspace-visible="workspaceVisible"
+          :event-highlight-ids="eventHighlightIds"
           :selection-id="selectedId"
           :selection-invalid="selectionInvalid"
           :movable-ids="movableIds"
@@ -652,7 +681,25 @@ onBeforeUnmount(() => {
               <UiIcon name="route" :size="14" />
               {{ t('app.trajectory') }}
             </button>
+            <button
+              type="button"
+              class="stage-tool stage-tool--icon"
+              :aria-pressed="workspaceVisible"
+              :title="t('app.workspaceTitle')"
+              data-testid="toggle-workspace"
+              @click="toggleWorkspace"
+            >
+              <UiIcon name="axes" :size="14" />
+              {{ t('app.workspace') }}
+            </button>
           </div>
+        </div>
+
+        <div v-if="workspaceVisible" class="stage-workspace-note" data-testid="workspace-info">
+          <strong>
+            {{ t('workspace.info', { count: workspaceInfo.sampleCount, seed: workspaceInfo.seedHex, distribution: workspaceInfo.distribution }) }}
+          </strong>
+          <span>{{ t('workspace.meaning') }}</span>
         </div>
 
         <div class="stage-readout" :aria-label="t('app.telemetryAria')">
@@ -728,7 +775,34 @@ onBeforeUnmount(() => {
         @apply-preset="applyTargetPreset"
         @solve="solvePlan"
         @open-logs="logsOpen = true"
-      />
+      >
+        <template #v10>
+          <VerificationPanel
+            :evaluation="evaluation"
+            :plan="taskPlan"
+            :selected-event-id="selectedEventId"
+            :selected-event="selectedEvent"
+            :diagnostic-replay-active="diagnosticReplayActive"
+            :diagnostic-replay-available="diagnosticReplayAvailable"
+            :auto-solve-enabled="autoSolveEnabled"
+            :can-revalidate="canRevalidateRetainedPlan"
+            @select-event="selectValidationEvent"
+            @diagnostic-replay="startDiagnosticReplay"
+            @locate-partial-end="locatePartialEnd"
+            @update:auto-solve="setAutoSolveEnabled"
+            @revalidate="revalidateRetainedPlan"
+          />
+          <PoseSolvePanel
+            :pose-target="poseTarget"
+            :pose-result="poseSolveResult"
+            :disabled="planState === 'planning' || planState === 'settling' || isPlaying"
+            @update-field="setPoseTargetField"
+            @sync-current="syncPoseTargetToCurrent"
+            @solve="solvePoseTarget"
+            @apply="applyPoseSolve"
+          />
+        </template>
+      </InspectorPanel>
     </main>
 
     <TimelineDock
@@ -743,7 +817,8 @@ onBeforeUnmount(() => {
       :step-kind-label="stepKindLabel"
       :workpiece-label="workpieceLabel"
       :aperture-label="apertureLabel"
-      :can-play="planState === 'ready' && !planDirty"
+      :can-play="playbackAllowed"
+      :diagnostic="diagnosticReplayActive"
       @toggle-play="togglePlay"
       @reset="handleReset"
       @seek="handleSeek"

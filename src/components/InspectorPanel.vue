@@ -315,6 +315,9 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
       </p>
     </section>
 
+    <!-- V1.0 · 结构化验证结果与独立位姿求解（由 App 通过插槽注入） -->
+    <slot name="v10" />
+
     <!-- 2 · 选中对象 -->
     <section
       class="data-panel selection-panel"

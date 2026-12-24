@@ -548,15 +548,28 @@ describe('useWorkcell 真实会话日志接线', () => {
     async () => {
       const workcell = useWorkcell()
 
-      // 初始自动求解：真实计划结果 + 实测耗时；searchIterations 未汇总必须为 null。
+      // V1.0：初始加载不自动求解；自动开关默认关闭，必须先显式点击“任务求解”。
       expect(workcell.operationLogs.value.map((entry) => entry.kind)).toEqual(['system.init'])
-      expect(workcell.solveRuns.value).toHaveLength(1)
+      expect(workcell.solveRuns.value).toHaveLength(0)
+      expect(workcell.planState.value).toBe('stale')
+      expect(workcell.evaluation.value).toBeNull()
+      expect(workcell.autoSolveEnabled.value).toBe(false)
+
+      workcell.solvePlan()
+      await waitUntil(() => workcell.solveRuns.value.length === 1)
+      // 显式手动任务求解：真实四层评估 + 实测耗时；searchIterations 未汇总必须为 null。
       const initialRun = workcell.solveRuns.value[0]
       expect(initialRun.runId).toBe('RUN-0001')
-      expect(initialRun.trigger).toBe('initial')
+      expect(initialRun.trigger).toBe('manual')
       expect(initialRun.status).toBe('success')
       expect(initialRun.failure).toBeNull()
       expect(initialRun.sequence).not.toBeNull()
+      expect(initialRun.evaluation?.candidate.generation).toBe('complete')
+      expect(initialRun.evaluation?.validation.status).toBe('passed')
+      expect(initialRun.evaluation?.permit.normalExecution).toBe(true)
+      expect(initialRun.evaluation?.replay.eligibility).toBe('full-candidate')
+      expect(initialRun.motionPlan?.format).toBe('seekdelta.motion-plan/1')
+      expect(initialRun.motionPlan?.commands.length).toBe(10)
       expect(initialRun.simulationEvents).toEqual([])
       expect(initialRun.performance.searchIterations).toBeNull()
       expect(initialRun.performance.computeMs).toBeGreaterThan(0)
@@ -661,7 +674,8 @@ describe('useWorkcell 真实会话日志接线', () => {
       expect(manualRun.simulationEvents).toEqual([])
       expect(manualRun.performance.searchIterations).toBeNull()
       expect(manualRun.performance.computeMs).toBeGreaterThan(0)
-      expect(workcell.operationLogs.value.filter((entry) => entry.kind === 'task.solve')).toHaveLength(1)
+      // 显式初始任务求解 + 这次手动任务求解 = 2 条 task.solve 操作记录。
+      expect(workcell.operationLogs.value.filter((entry) => entry.kind === 'task.solve')).toHaveLength(2)
 
       const manualSnapshotPosition = [...manualRun.snapshot.workpieces[0].position]
       workcell.state.workpieces[0].position[1] += 0.01

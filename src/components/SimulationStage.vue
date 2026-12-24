@@ -45,6 +45,9 @@ const props = withDefaults(
     targetSupportHalfHeight: number
     visibility: Record<string, boolean>
     trajectoryWorldPoints: Vec3[]
+    workspaceWorldPoints?: Vec3[]
+    workspaceVisible?: boolean
+    eventHighlightIds?: string[]
     selectionId: string | null
     selectionInvalid: boolean
     movableIds: string[]
@@ -56,6 +59,9 @@ const props = withDefaults(
     robot: undefined,
     labelsVisible: true,
     containerCount: 0,
+    workspaceWorldPoints: () => [],
+    workspaceVisible: false,
+    eventHighlightIds: () => [],
   },
 )
 
@@ -109,6 +115,9 @@ onMounted(() => {
       selectionInvalid: props.selectionInvalid,
       movableIds: props.movableIds,
       trajectoryWorldPoints: props.trajectoryWorldPoints.map((point) => [...point] as Vec3),
+      workspaceWorldPoints: props.workspaceWorldPoints.map((point) => [...point] as Vec3),
+      workspaceVisible: props.workspaceVisible,
+      eventHighlightIds: props.eventHighlightIds,
       labelsVisible: props.labelsVisible,
       containerCount: props.containerCount,
       callbacks,
@@ -168,6 +177,23 @@ watch(
 watch(
   () => props.trajectoryWorldPoints,
   (points) => scene?.setTrajectory(points),
+  { deep: true },
+)
+
+watch(
+  () => props.workspaceWorldPoints,
+  (points) => scene?.setWorkspacePoints(points),
+  { deep: true },
+)
+
+watch(
+  () => props.workspaceVisible,
+  (visible) => scene?.setWorkspaceVisible(visible),
+)
+
+watch(
+  () => props.eventHighlightIds,
+  (ids) => scene?.setEventHighlight(ids ?? []),
   { deep: true },
 )
 

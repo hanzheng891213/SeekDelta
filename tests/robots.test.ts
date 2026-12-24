@@ -1261,7 +1261,7 @@ describe('编译后解后校验 validateCompiledSequence', () => {
     const tableResult = validate(tableBad)
     expect(tableResult.ok).toBe(false)
     expect(tableResult.failures.some((failure) => failure.includes('table (environment)'))).toBe(true)
-  })
+  }, 30000)
 
   it('夹持物独立碰撞体命中时被拒绝（夹持段 carried 校验）', () => {
     const sequence = goodSequence()

@@ -19,6 +19,7 @@ const props = defineProps<{
   workpieceLabel: string
   apertureLabel: string
   canPlay?: boolean
+  diagnostic?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -69,6 +70,7 @@ const segments = computed(() =>
 
 const headline = computed(() => {
   if (props.isManual) return t('timeline.manualHeadline')
+  if (props.diagnostic && props.steps.length === 0) return t('verify.diagnosticReplay')
   if (props.isComplete && !props.isPlaying) return t('timeline.completeHeadline')
   const step = props.steps[props.currentStepIndex]
   const total = String(props.steps.length).padStart(2, '0')
@@ -83,6 +85,7 @@ const headline = computed(() => {
 
 const eyebrow = computed(() => {
   if (props.isManual) return 'MOTION SEQUENCE · MANUAL HOLD'
+  if (props.diagnostic && props.steps.length === 0) return 'MOTION SEQUENCE · PARTIAL SAMPLES'
   if (props.isComplete) return 'MOTION SEQUENCE · COMPLETE'
   if (props.isPlaying) return 'MOTION SEQUENCE · RUNNING'
   return 'MOTION SEQUENCE · DYNAMIC PLAN'
@@ -91,6 +94,7 @@ const eyebrow = computed(() => {
 const playLabel = computed(() => {
   if (props.isPlaying) return t('timeline.pauseTask')
   if (props.canPlay === false) return t('timeline.playSequence')
+  if (props.diagnostic) return t('verify.diagnosticReplay')
   if (props.isComplete) return t('timeline.replayTask')
   return props.isManual || props.steps.length === 0 ? t('timeline.playSequence') : t('timeline.playTask')
 })

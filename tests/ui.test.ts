@@ -555,8 +555,8 @@ describe('本轮反馈：统一求解、刷新复位、X 冗余与拖出台面�
     expect(inspector).not.toContain('SOLVE IK')
     expect(zh['inspector.solve']).toBe(zh['plan.solve'])
     expect(en['inspector.solve']).toBe(en['plan.solve'])
-    expect(zh['inspector.solve']).toBe('求解轨迹')
-    expect(en['inspector.solve']).toBe('Solve plan')
+    expect(zh['inspector.solve']).toBe('任务求解')
+    expect(en['inspector.solve']).toBe('Task solve')
     for (const key of [
       'feedback.planningTitle',
       'feedback.settlingTitle',

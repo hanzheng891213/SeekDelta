@@ -26,6 +26,7 @@ export const SCENE_PALETTE_TOKENS = {
   targetDim: '--scene-target-dim',
   trajectory: '--scene-trajectory',
   trajectoryHalo: '--scene-trajectory-halo',
+  workspace: '--scene-workspace',
   hazard: '--scene-hazard',
   hazardInk: '--scene-hazard-ink',
   bin: '--scene-bin',

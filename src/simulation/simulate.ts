@@ -2,8 +2,11 @@ import type { AssetInstance } from '../domain/assets'
 import type { CellDefinition } from '../domain/cell'
 import type { Quat, Vec3 } from '../domain/math'
 import type { CompiledSequence } from '../domain/motion'
+import type { MotionPlan } from '../domain/motionPlan'
+import { isMotionPlan } from '../domain/motionPlan'
 import type { RobotDefinition } from '../domain/robot'
 import type { StaticCollider } from './collision'
+import { compileMotionPlan } from './motionPlanCompiler'
 import { validateCompiledSequence, type PlanResult } from './planner'
 import {
   createCompleteCandidate,
@@ -11,6 +14,7 @@ import {
   createFailedCandidate,
   failureDiagnosticsFromLegacy,
   hashCompiledSequence,
+  hashValue,
   notValidatedRecord,
   validationRecordFromResult,
   type CandidateEvaluation,
@@ -93,7 +97,83 @@ export function simulate(
     )
   }
 
-  // 2) PlanResult（成功 / 失败；失败若保留完整候选与验证结果则直接沿用，不重复丢弃证据）。
+  // 2) 结构化 MotionPlan：先编译成离散样本（不验证），再由统一验证器真实校验。
+  //    编译中断时保留已生成的真实部分样本（partial），不补造缺失区间。
+  if (isMotionPlan(plan)) {
+    const compiled = compileMotionPlan(plan, { robot, cell: scenario.cell })
+    const source = settings.source ?? plan.source
+    const baseProvenance = {
+      modifiedAfterGeneration: settings.provenance?.modifiedAfterGeneration ?? false,
+      derivedFromCandidateId: settings.provenance?.derivedFromCandidateId ?? null,
+      notes: [...(settings.provenance?.notes ?? []), `motion-plan=${plan.format}; planId=${plan.id}; commands=${plan.commands.length}`],
+    }
+    if (compiled.ok) {
+      const sequence = compiled.sequence
+      const candidate = createCompleteCandidate(sequence, {
+        id: settings.candidateId,
+        source,
+        provenance: {
+          origin: settings.provenance?.origin ?? `结构化 MotionPlan ${plan.id}（source=${plan.source}）经 compileMotionPlan 编译`,
+          construction:
+            settings.provenance?.construction ??
+            `按方案中的 ${plan.commands.length} 条有序指令采样得到 ${sequence.samples.length} 个样本；未修改指令、目标位姿或样本。`,
+          ...baseProvenance,
+        },
+      })
+      return createEvaluation(candidate, runValidation(candidate.id, sequence))
+    }
+    const partial = compiled.partial
+    if (partial && partial.samples.length > 0) {
+      const id =
+        settings.candidateId ??
+        `candidate:${source}:partial:${hashValue({
+          planId: plan.id,
+          stage: compiled.failure.stage,
+          reason: compiled.failure.reason,
+          samples: partial.samples.length,
+        }).slice(0, 16)}`
+      const candidate: CandidateRecord = {
+        id,
+        source,
+        generation: 'partial',
+        sequence: null,
+        partial,
+        failure: compiled.failure,
+        provenance: {
+          origin: settings.provenance?.origin ?? `结构化 MotionPlan ${plan.id} 编译中断（已保留部分样本）`,
+          construction:
+            settings.provenance?.construction ??
+            `按方案指令编译到 ${compiled.interruption.commandId ?? 'unknown'} 第 ${compiled.interruption.frame ?? '?'}/${compiled.interruption.frames ?? '?'} 帧时中断；保留之前已生成的 ${partial.samples.length} 个真实样本，未补造后续样本。`,
+          ...baseProvenance,
+        },
+      }
+      return createEvaluation(
+        candidate,
+        notValidatedRecord(
+          candidate.id,
+          'incomplete',
+          '仅有部分样本（编译中断，未生成完整候选）：未执行完整序列验证，剩余区间无法判定；仅允许 partial-samples 诊断回放，不得视为通过。',
+        ),
+      )
+    }
+    const candidate = createFailedCandidate(compiled.failure, {
+      id: settings.candidateId,
+      source,
+      provenance: {
+        origin: settings.provenance?.origin ?? `结构化 MotionPlan ${plan.id} 编译失败`,
+        construction:
+          settings.provenance?.construction ??
+          '方案编译在产生任何样本前失败；仅保留失败阶段、原因与诊断，不产生轨迹样本。',
+        ...baseProvenance,
+      },
+    })
+    return createEvaluation(
+      candidate,
+      notValidatedRecord(candidate.id, 'not-validated', '未生成完整候选，未执行完整序列验证；不得视为通过。'),
+    )
+  }
+
+  // 3) PlanResult（成功 / 失败；失败若保留完整候选与验证结果则直接沿用，不重复丢弃证据）。
   if (isPlanResult(plan)) {
     if (plan.ok) {
       const candidate = candidateFromPlanResult(plan, {
@@ -250,7 +330,7 @@ export interface SimulationSettings {
   provenance?: Partial<CandidateProvenance>
 }
 
-export type SimulationPlanInput = CompiledSequence | CandidateRecord | PlanResult | null | undefined
+export type SimulationPlanInput = CompiledSequence | CandidateRecord | PlanResult | MotionPlan | null | undefined
 
 function simulateInputFailure(reason: string, wording: string): FailureDiagnostics {
   return {

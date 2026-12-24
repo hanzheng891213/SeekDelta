@@ -11,10 +11,10 @@ import type {
   CompiledSequence,
   CompiledStep,
   MotionPhase,
-  MotionStepSpec,
   SequenceSample,
   WorkpieceState,
 } from '../domain/motion'
+import { MOTION_PLAN_FORMAT, type MotionPlan, type MotionPlanCommand } from '../domain/motionPlan'
 import {
   clampToLimits,
   gripperApertureForWidth,
@@ -37,6 +37,7 @@ import {
 } from './collision'
 import { forwardKinematics, generateDefaultSeeds, solveIK } from './kinematics'
 import { quatFromTuple, quatToTuple, vecFromTuple } from './math'
+import { compileMotionPlan } from './motionPlanCompiler'
 import {
   aggregateValidationEvents,
   finiteOrNull,
@@ -145,24 +146,12 @@ interface JointPathOptions {
   route?: SearchDiagnostic['route']
 }
 
-class PlanCompileError extends Error {
-  readonly failure: PlanFailure
-  constructor(failure: PlanFailure) {
-    super(failure.detail)
-    this.failure = failure
-  }
-}
-
-const MOVEJ_SPEED_RAD_S = 1.35
-const MOVEL_LINEAR_SPEED_M_S = 0.16
-const GRIPPER_STEP_SECONDS = 0.4
 const APPROACH_CLEARANCES = [0.14, 0.2, 0.26, 0.34, 0.42] as const
 const SEED_LIMIT = 56
 
 /** 与既有硬编码保持一致的默认搜索/IK 预算（默认行为不得改变）。 */
 const DEFAULT_SEARCH_BUDGET = { approach: 1500, transit: 1800, return: 1600 } as const
 const DEFAULT_IK_MAX_ITERATIONS = 180
-const MOVEL_IK_MAX_ITERATIONS = 120
 const RRT_SEED = 0x5eed6a1b
 const RRT_SEED_HEX = '0x5eed6a1b'
 const RRT_STEP_SIZE_RAD = 0.24
@@ -254,16 +243,6 @@ function inputFailure(
   }
 }
 
-function smoothStep(u: number): number {
-  return u * u * (3 - 2 * u)
-}
-
-/** smoothStep 的反函数：给定归一化路程 s∈[0,1]，求对应的时间进度 u。 */
-function inverseSmoothStep(s: number): number {
-  const value = Math.min(1, Math.max(0, s))
-  return 0.5 - Math.sin(Math.asin(1 - 2 * value) / 3)
-}
-
 function lerpJoints(a: readonly number[], b: readonly number[], t: number): number[] {
   return a.map((value, index) => value + ((b[index] ?? value) - value) * t)
 }
@@ -278,19 +257,6 @@ function maxJointDelta(a: readonly number[], b: readonly number[]): number {
 
 function cloneJoints(joints: readonly number[]): number[] {
   return joints.map((value) => value)
-}
-
-function lerpVec3(a: Vec3, b: Vec3, t: number): Vec3 {
-  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
-}
-
-function lerpPose(a: Pose, b: Pose, t: number): Pose {
-  const qa = quatFromTuple(a.quaternion)
-  const qb = quatFromTuple(b.quaternion)
-  return {
-    position: lerpVec3(a.position, b.position, t),
-    quaternion: quatToTuple(qa.slerp(qb, t)),
-  }
 }
 
 function basePose(worldPosition: Vec3, quaternion: Quat, cell: CellDefinition): Pose {
@@ -1214,27 +1180,6 @@ function splitPathAtHalf(path: readonly number[][]): [number[][], number[][]] {
   return [first, second]
 }
 
-function pathLength(points: readonly (readonly number[])[]): number {
-  let total = 0
-  for (let index = 1; index < points.length; index += 1) total += jointDistance(points[index - 1], points[index])
-  return total
-}
-
-function pointAtPathDistance(points: readonly (readonly number[])[], distance: number): number[] {
-  if (points.length === 0) return []
-  if (points.length === 1 || distance <= 0) return cloneJoints(points[0])
-  let remaining = distance
-  for (let index = 1; index < points.length; index += 1) {
-    const segment = jointDistance(points[index - 1], points[index])
-    if (remaining <= segment || index === points.length - 1) {
-      const t = segment <= 1e-12 ? 1 : Math.min(1, remaining / segment)
-      return lerpJoints(points[index - 1], points[index], t)
-    }
-    remaining -= segment
-  }
-  return cloneJoints(points[points.length - 1])
-}
-
 function emptyCompiledParts(): {
   steps: CompiledStep[]
   samples: SequenceSample[]
@@ -1723,11 +1668,244 @@ function buildSearchFailure(
 }
 
 /**
- * 从当前关节状态出发，根据工件初始位姿、目标位姿与障碍物生成 10 步抓取—放置轨迹。
- * 3R 以 resolveTaskOrientations 的有效目标偏航构造放置目标；编译后执行解后碰撞校验，
- * 校验失败返回 validation-failed 且不产生可播放轨迹。
+ * 求解 10 步抓取—放置任务的“未编译”结构化输入：显式关节解、路点与姿态。
+ * 本身不含离散样本，也不做验证 —— 编译交给 compileMotionPlan，验证交给 simulate。
+ */
+interface PreparedWorkcellTask {
+  robot: RobotDefinition
+  cell: CellDefinition
+  sampleInterval: number
+  home: number[]
+  startJoints: number[]
+  targetQuaternion: Quat
+  active: AssetInstance
+  attachment: CarriedAttachment
+  qToolPick: Quat
+  qToolPlace: Quat
+  gripAperture: number
+  qPickAbove: number[]
+  qPick: number[]
+  qPlaceAbove: number[]
+  qPlace: number[]
+  approachPath: number[][]
+  transitA: number[][]
+  transitB: number[][]
+  returnPath: number[][]
+  relatedBase: RelatedObjectRef[]
+  searchAttempts: SearchDiagnostic[]
+}
+
+type PreparedWorkcellTaskResult =
+  | { ok: true; task: PreparedWorkcellTask }
+  | { ok: false; error: PlanFailure }
+
+export type TaskMotionPlanResult =
+  | { ok: true; plan: MotionPlan }
+  | { ok: false; error: PlanFailure }
+
+function clonePoseTuple(pose: Pose): Pose {
+  return {
+    position: [pose.position[0], pose.position[1], pose.position[2]] as Vec3,
+    quaternion: [pose.quaternion[0], pose.quaternion[1], pose.quaternion[2], pose.quaternion[3]] as Quat,
+  }
+}
+
+/**
+ * 由已求解的关节解 / 路点构造结构化 MotionPlan（10 条有序指令）。
+ * 指令只记录任务意图与已确认的关节路径；MoveL 的 targetPose 来自终点关节角的正向运动学，
+ * targetJoints 仅作为可由编译器核对的终点关节提示。
+ */
+function buildTaskMotionPlan(task: PreparedWorkcellTask): MotionPlan {
+  const { robot, cell, sampleInterval, home, active, attachment, qToolPick } = task
+  const poseOf = (joints: readonly number[]): Pose => clonePoseTuple(forwardKinematics(robot, joints).tcp)
+  const clonePath = (path: readonly (readonly number[])[]): number[][] => path.map((point) => [...point])
+  const pathEnd = (path: readonly (readonly number[])[]): number[] => [...(path[path.length - 1] ?? task.startJoints)]
+  const commands: MotionPlanCommand[] = [
+    {
+      id: 'step-01',
+      kind: 'MoveJ',
+      label: '转移至取件位',
+      phase: 'approach',
+      targetJoints: pathEnd(task.approachPath),
+      waypoints: clonePath(task.approachPath),
+    },
+    {
+      id: 'step-02',
+      kind: 'MoveL',
+      label: '垂直下降取件',
+      phase: 'approach',
+      targetPose: poseOf(task.qPick),
+      targetJoints: [...task.qPick],
+    },
+    {
+      id: 'step-03',
+      kind: 'Gripper',
+      label: '夹爪闭合',
+      phase: 'grasp',
+      targetAperture: task.gripAperture,
+      endWorkpieceState: 'gripped',
+    },
+    {
+      id: 'step-04',
+      kind: 'MoveL',
+      label: '夹持垂直抬升',
+      phase: 'grasp',
+      targetPose: poseOf(task.qPickAbove),
+      targetJoints: [...task.qPickAbove],
+    },
+    {
+      id: 'step-05',
+      kind: 'MoveJ',
+      label: '高位置越障转运',
+      phase: 'transport',
+      targetJoints: pathEnd(task.transitA),
+      waypoints: clonePath(task.transitA),
+    },
+    {
+      id: 'step-06',
+      kind: 'MoveJ',
+      label: '回转对准目标',
+      phase: 'transport',
+      targetJoints: pathEnd(task.transitB),
+      waypoints: clonePath(task.transitB),
+    },
+    {
+      id: 'step-07',
+      kind: 'MoveL',
+      label: '垂直下降放料',
+      phase: 'place',
+      targetPose: poseOf(task.qPlace),
+      targetJoints: [...task.qPlace],
+    },
+    {
+      id: 'step-08',
+      kind: 'Gripper',
+      label: '夹爪张开释放',
+      phase: 'place',
+      targetAperture: 1,
+      endWorkpieceState: 'placed',
+    },
+    {
+      id: 'step-09',
+      kind: 'MoveL',
+      label: '放置后抬升',
+      phase: 'place',
+      targetPose: poseOf(task.qPlaceAbove),
+      targetJoints: [...task.qPlaceAbove],
+    },
+    {
+      id: 'step-10',
+      kind: 'MoveJ',
+      label: '返回安全位',
+      phase: 'return',
+      targetJoints: pathEnd(task.returnPath),
+      waypoints: clonePath(task.returnPath),
+    },
+  ]
+  return {
+    format: MOTION_PLAN_FORMAT,
+    id: 'pick-place-dynamic',
+    name: '抓取—放置 · PICK / PLACE',
+    description: `动态避障轨迹 · ${active.code} · ${commands.length} 步`,
+    source: 'auto-planner',
+    robotId: robot.id,
+    cellId: cell.id,
+    initialJoints: [...(task.approachPath[0] ?? task.startJoints)],
+    homeJoints: [...home],
+    sampleInterval,
+    commands,
+    workpieceId: active.id,
+    pickToolQuaternion: [...qToolPick] as Quat,
+    pickObjectQuaternion: [...attachment.pickObjectQuaternion] as Quat,
+  }
+}
+
+/**
+ * 从当前关节状态出发，根据工件初始位姿、目标位姿与障碍物生成 10 步抓取—放置任务的结构化方案。
+ * 不做编译、不做验证；后续由 `simulate(plan, ...)` 统一编译与验证。
+ */
+export function planWorkcellMotionPlan(request: PlanRequest): TaskMotionPlanResult {
+  const prepared = prepareWorkcellTask(request)
+  if (!prepared.ok) return prepared
+  return { ok: true, plan: buildTaskMotionPlan(prepared.task) }
+}
+
+/**
+ * 兼容 V0.1 的“一步出序列”入口：内部先求结构化方案，再走与 simulate 相同的 compileMotionPlan 与
+ * validateCompiledSequence；结果（ok 序列或 validation-failed 完整候选）与 V0.1 语义一致。
  */
 export function planWorkcellMotion(request: PlanRequest): PlanResult {
+  const prepared = prepareWorkcellTask(request)
+  if (!prepared.ok) return prepared
+  const task = prepared.task
+  const plan = buildTaskMotionPlan(task)
+  const compiled = compileMotionPlan(plan, { robot: task.robot, cell: task.cell })
+  if (!compiled.ok) {
+    const failure = compiled.failure
+    failure.searchAttempts = task.searchAttempts.map((item) => ({ ...item }))
+    const code: PlanFailureCode =
+      failure.category === 'input-invalid'
+        ? 'invalid-start'
+        : failure.reason === 'compiled-sample-out-of-limits'
+          ? 'joint-limit'
+          : failure.category === 'ik-not-converged' || failure.category === 'geometric-unreachable'
+            ? 'moveL-failed'
+            : 'path-blocked'
+    const where = compiled.interruption.commandId
+      ? `（指令 ${compiled.interruption.commandId}${
+          compiled.interruption.frame !== null
+            ? `，第 ${compiled.interruption.frame}/${compiled.interruption.frames} 帧`
+            : ''
+        }）`
+      : ''
+    return { ok: false, error: { code, stage: failure.stage, detail: `${failure.wording}${where}`, diagnostics: failure } }
+  }
+  const sequence = compiled.sequence
+  const validation = validateCompiledSequence({
+    robot: task.robot,
+    cell: task.cell,
+    workpieces: request.workpieces,
+    obstacles: request.obstacles,
+    activeWorkpieceId: request.activeWorkpieceId,
+    target: { position: request.target.position, quaternion: task.targetQuaternion },
+    sequence,
+    staticColliders: buildStaticColliders(task.cell),
+  })
+  if (!validation.ok) {
+    // 保留刚生成的完整候选与结构化验证结果，禁止正常执行但允许 full-candidate 诊断回放。
+    return {
+      ok: false,
+      error: {
+        code: 'validation-failed',
+        stage: 'validation',
+        objectId: task.active.id,
+        detail: `解后碰撞校验失败：${validation.detail}`,
+        diagnostics: {
+          ...makeEmptyFailureDiagnostics({
+            category: 'candidate-validation-failed',
+            phase: 'candidate-validation',
+            stage: 'validation',
+            reason: 'complete-candidate-failed-validation',
+            wording: '完整候选已生成，但约束验证失败；保留原候选与原样本，禁止正常执行，允许 full-candidate 诊断回放。',
+            relatedObjects: task.relatedBase,
+            notes: [
+              `结构化 violations 共 ${validation.violations.length} 条、events ${validation.events.length} 个；legacy failures 仅保留前 ${validation.failures.length} 条摘要。`,
+              '完整候选保留在 error.candidate，验证结果保留在 error.validation；候选未被验证器修改。',
+            ],
+          }),
+        },
+        candidate: sequence,
+        validation,
+      },
+    }
+  }
+  sequence.diagnostics.validated = true
+  sequence.diagnostics.validationSamples = validation.samples
+  sequence.diagnostics.validationSubsteps = validation.substeps
+  return { ok: true, sequence }
+}
+
+function prepareWorkcellTask(request: PlanRequest): PreparedWorkcellTaskResult {
   const { robot, cell } = request
   const sampleInterval = request.sampleInterval ?? 0.02
   if (!Number.isFinite(sampleInterval) || sampleInterval <= 0) {
@@ -2134,15 +2312,15 @@ export function planWorkcellMotion(request: PlanRequest): PlanResult {
       ]),
     }
   }
-  const approachPath = approachSearch.path
-  const returnPath = returnSearch.path
-
-  try {
-    const sequence = compilePlannedSequence({
+  return {
+    ok: true,
+    task: {
       robot,
       cell,
       sampleInterval,
       home,
+      startJoints,
+      targetQuaternion,
       active,
       attachment,
       qToolPick,
@@ -2152,382 +2330,12 @@ export function planWorkcellMotion(request: PlanRequest): PlanResult {
       qPick,
       qPlaceAbove,
       qPlace,
-      approachPath,
+      approachPath: approachSearch.path,
       transitA,
       transitB,
-      returnPath,
-    })
-    const effectiveTarget = { position: request.target.position, quaternion: targetQuaternion }
-    const validation = validateCompiledSequence({
-      robot,
-      cell,
-      workpieces: request.workpieces,
-      obstacles: request.obstacles,
-      activeWorkpieceId: request.activeWorkpieceId,
-      target: effectiveTarget,
-      sequence,
-      staticColliders,
-    })
-    if (!validation.ok) {
-      // 保留刚生成的完整候选与结构化验证结果，禁止正常执行但允许 full-candidate 诊断回放。
-      return {
-        ok: false,
-        error: {
-          code: 'validation-failed',
-          stage: 'validation',
-          objectId: active.id,
-          detail: `解后碰撞校验失败：${validation.detail}`,
-          diagnostics: {
-            ...makeEmptyFailureDiagnostics({
-              category: 'candidate-validation-failed',
-              phase: 'candidate-validation',
-              stage: 'validation',
-              reason: 'complete-candidate-failed-validation',
-              wording: '完整候选已生成，但约束验证失败；保留原候选与原样本，禁止正常执行，允许 full-candidate 诊断回放。',
-              relatedObjects: relatedBase,
-              notes: [
-                `结构化 violations 共 ${validation.violations.length} 条、events ${validation.events.length} 个；legacy failures 仅保留前 ${validation.failures.length} 条摘要。`,
-                '完整候选保留在 error.candidate，验证结果保留在 error.validation；候选未被验证器修改。',
-              ],
-            }),
-          },
-          candidate: sequence,
-          validation,
-        },
-      }
-    }
-    sequence.diagnostics.validated = true
-    sequence.diagnostics.validationSamples = validation.samples
-    sequence.diagnostics.validationSubsteps = validation.substeps
-    return { ok: true, sequence }
-  } catch (error) {
-    if (error instanceof PlanCompileError) {
-      const failure = error.failure
-      if (failure.diagnostics) failure.diagnostics.searchAttempts = searchAttempts.map((item) => ({ ...item }))
-      return { ok: false, error: failure }
-    }
-    throw error
-  }
-}
-
-function compilePlannedSequence(input: {
-  robot: RobotDefinition
-  cell: CellDefinition
-  sampleInterval: number
-  home: number[]
-  active: AssetInstance
-  attachment: CarriedAttachment
-  qToolPick: Quat
-  qToolPlace: Quat
-  gripAperture: number
-  qPickAbove: number[]
-  qPick: number[]
-  qPlaceAbove: number[]
-  qPlace: number[]
-  approachPath: number[][]
-  transitA: number[][]
-  transitB: number[][]
-  returnPath: number[][]
-}): CompiledSequence {
-  const { robot, cell, sampleInterval, home, active } = input
-  let cursorTime = 0
-  let cursorJoint = cloneJoints(input.approachPath[0] ?? home)
-  let cursorAperture = 1
-  let cursorWorkpiece: WorkpieceState = 'bin'
-  let maxPositionError = 0
-  let maxOrientationError = 0
-  const compSteps: CompiledStep[] = []
-  const samples: SequenceSample[] = []
-
-  const baseFrameFromFk = (joints: readonly number[]): Pose => forwardKinematics(robot, joints).tcp
-
-  function assertLimit(joints: readonly number[]): void {
-    if (!isWithinLimits(robot, joints)) {
-      throw new PlanCompileError({
-        code: 'joint-limit',
-        detail: '规划样本超出关节限位',
-        diagnostics: makeEmptyFailureDiagnostics({
-          category: 'other',
-          phase: 'candidate-compile',
-          stage: 'compile',
-          reason: 'compiled-sample-out-of-limits',
-          wording: '编译样本超出关节限位，候选未能完整生成；不构成对目标可达性的证明。',
-          notes: ['编译中断发生在样本生成阶段；不产生完整候选，不进行诊断回放。'],
-        }),
-      })
-    }
-  }
-
-  function pushSample(
-    spec: MotionStepSpec,
-    index: number,
-    startTime: number,
-    duration: number,
-    progress: number,
-    joints: number[],
-    aperture: number,
-    workpiece: WorkpieceState,
-  ): void {
-    assertLimit(joints)
-    samples.push({
-      time: startTime + progress * duration,
-      stepIndex: index,
-      progress,
-      joints: cloneJoints(joints),
-      tcp: forwardKinematics(robot, joints).tcp,
-      aperture,
-      workpiece,
-      phase: spec.phase,
-    })
-  }
-
-  function addMoveJ(pointsInput: readonly number[][], meta: { id: string; label: string; phase: MotionPhase }): void {
-    const points = pointsInput.map(cloneJoints)
-    if (points.length === 0) {
-      throw new PlanCompileError({
-        code: 'path-blocked',
-        detail: `${meta.label}: 路径为空`,
-        diagnostics: makeEmptyFailureDiagnostics({
-          category: 'other',
-          phase: 'candidate-compile',
-          stage: meta.id,
-          reason: 'empty-joint-path',
-          wording: '当前规划条件下未找到可编译的关节路径（路径为空）；不构成全局无解证明。',
-        }),
-      })
-    }
-    const startJoint = cloneJoints(cursorJoint)
-    if (!sameJoints(points[0], startJoint)) points.unshift(cloneJoints(startJoint))
-    const goal = points[points.length - 1]
-    const totalLength = pathLength(points)
-    const duration = Math.max(0.55, totalLength / MOVEJ_SPEED_RAD_S)
-    const startTime = cursorTime
-    const endTime = startTime + duration
-    const spec: MotionStepSpec = {
-      id: meta.id,
-      label: meta.label,
-      kind: 'MoveJ',
-      duration,
-      targetJoints: cloneJoints(goal),
-      phase: meta.phase,
-    }
-    const frames = Math.max(1, Math.ceil(duration / sampleInterval))
-    const timeline: { time: number; joints: number[] }[] = []
-    for (let k = 0; k <= frames; k += 1) {
-      const u = k / frames
-      const s = smoothStep(u)
-      const joints = k === frames ? cloneJoints(goal) : pointAtPathDistance(points, s * totalLength)
-      timeline.push({ time: startTime + u * duration, joints })
-    }
-    // 在折线拐点处插入精确采样：相邻样本（含中点）始终落在同一路径段上，解后子步校验不会因弦切角误报。
-    if (totalLength > 1e-9 && points.length > 2) {
-      let cumulative = 0
-      for (let index = 1; index < points.length - 1; index += 1) {
-        cumulative += jointDistance(points[index - 1], points[index])
-        const s = Math.min(1, Math.max(0, cumulative / totalLength))
-        if (s <= 1e-6 || s >= 1 - 1e-6) continue
-        const time = startTime + inverseSmoothStep(s) * duration
-        if (timeline.some((item) => Math.abs(item.time - time) <= 1e-6)) continue
-        timeline.push({ time, joints: cloneJoints(points[index]) })
-      }
-      timeline.sort((a, b) => a.time - b.time || a.joints[0] - b.joints[0])
-    }
-    for (const item of timeline) {
-      const progress = duration <= 1e-12 ? 1 : Math.min(1, Math.max(0, (item.time - startTime) / duration))
-      pushSample(spec, compSteps.length, startTime, duration, progress, item.joints, cursorAperture, cursorWorkpiece)
-    }
-    compSteps.push({
-      spec,
-      index: compSteps.length,
-      startTime,
-      endTime,
-      startJoint,
-      endJoint: cloneJoints(goal),
-      waypoints: points.map(cloneJoints),
-    })
-    cursorJoint = cloneJoints(goal)
-    cursorTime = endTime
-  }
-
-  function addMoveL(goalJoints: number[], meta: { id: string; label: string; phase: MotionPhase }): void {
-    const startJoint = cloneJoints(cursorJoint)
-    const goal = cloneJoints(goalJoints)
-    const startPose = baseFrameFromFk(startJoint)
-    const goalPose = baseFrameFromFk(goal)
-    const distance = Math.hypot(
-      goalPose.position[0] - startPose.position[0],
-      goalPose.position[1] - startPose.position[1],
-      goalPose.position[2] - startPose.position[2],
-    )
-    const dot = Math.min(1, Math.abs(startPose.quaternion.reduce((sum, value, index) => sum + value * (goalPose.quaternion[index] ?? 0), 0)))
-    const angle = 2 * Math.acos(dot)
-    const duration = Math.max(0.45, distance / MOVEL_LINEAR_SPEED_M_S, angle / 1.2)
-    const startTime = cursorTime
-    const endTime = startTime + duration
-    const spec: MotionStepSpec = {
-      id: meta.id,
-      label: meta.label,
-      kind: 'MoveL',
-      duration,
-      targetPose: { position: [...goalPose.position] as Vec3, quaternion: [...goalPose.quaternion] as Quat },
-      phase: meta.phase,
-    }
-    const frames = Math.max(1, Math.ceil(duration / sampleInterval))
-    let seed = cloneJoints(startJoint)
-    const minY = cell.tableTopY - cell.robotBase[1] - 0.005
-    for (let k = 0; k <= frames; k += 1) {
-      const u = k / frames
-      let joints: number[]
-      if (k === 0) joints = cloneJoints(startJoint)
-      else if (k === frames) joints = cloneJoints(goal)
-      else {
-        const pose = lerpPose(startPose, goalPose, u)
-        if (robot.orientationMode === 'yaw-coupled') {
-          // 3R 工具偏航严格等于 TCP/腕心方位角；通用 sl erp 会插出该机型无法实现的姿态。
-          // 对这类被动调平臂，按当前平面位置重建合法的工具朝下姿态。
-          pose.quaternion = toolDownQuaternion(Math.atan2(-pose.position[2], pose.position[0]))
-        }
-        let triedSeeds: readonly (readonly number[])[] = [seed]
-        let result = solveIK(robot, pose, {
-          seeds: triedSeeds,
-          minY,
-          maxIterations: MOVEL_IK_MAX_ITERATIONS,
-          maxStepRad: 0.18,
-          positionTolerance: 5e-4,
-          orientationTolerance: 2e-3,
-        })
-        if (result.status !== 'solved') {
-          // 连续种子在限位/局部停滞附近可能失败；保留同一目标与误差门槛，
-          // 回退到该机型确定性的解析/多分支种子，而不是跳过这一帧或放宽容差。
-          triedSeeds = generateDefaultSeeds(robot, pose)
-          result = solveIK(robot, pose, {
-            seeds: triedSeeds,
-            minY,
-            maxIterations: MOVEL_IK_MAX_ITERATIONS,
-            maxStepRad: 0.18,
-            positionTolerance: 5e-4,
-            orientationTolerance: 2e-3,
-          })
-        }
-        if (result.status !== 'solved' || !result.joints) {
-          const usedIndex = result.usedSeedIndex >= 0 ? result.usedSeedIndex : -1
-          const last = readLastJoints(result as MaybeExtendedIKResult, triedSeeds, usedIndex, result.iterations, robot)
-          const explicitUnreachable =
-            result.status === 'unreachable' && (result.reason === 'beyond-reach' || result.reason === 'below-mount-plane')
-          const ik: IkDiagnostic = {
-            stage: `${meta.id} frame ${k}/${frames}`,
-            poseKind: 'moveL-frame',
-            status: String(result.status),
-            reason: String(result.reason),
-            outcome: explicitUnreachable ? 'geometrically-unreachable' : 'not-converged',
-            iterations: finiteOrNull(result.iterations),
-            positionError: finiteOrNull(result.positionError),
-            orientationError: finiteOrNull(result.orientationError),
-            seedsTried: finiteOrNull(result.seedsTried),
-            seedCount: triedSeeds.length,
-            usedSeedIndex: usedIndex >= 0 ? usedIndex : null,
-            maxIterations: MOVEL_IK_MAX_ITERATIONS,
-            lastJoints: last.joints,
-            lastJointsSource: last.source,
-            convergedButBlocked: 0,
-            rejectedPairs: [],
-            rejectedCandidateCount: 0,
-            rejectedCandidates: [],
-          }
-          throw new PlanCompileError({
-            code: 'moveL-failed',
-            stage: meta.id,
-            detail: `${meta.label}: 当前规划条件下未找到第 ${k}/${frames} 帧连续逆解（${result.status}/${result.reason}；不构成全局无解证明）`,
-            diagnostics: {
-              ...makeEmptyFailureDiagnostics({
-                category: explicitUnreachable ? 'geometric-unreachable' : 'ik-not-converged',
-                phase: 'candidate-compile',
-                stage: meta.id,
-                reason: explicitUnreachable ? String(result.reason) : `ik-${result.reason}`,
-                wording: explicitUnreachable
-                  ? 'MoveL 帧的 IK 显式几何预判判定为不可达（明确几何依据）'
-                  : '当前规划条件下未找到满足容差的连续逆解（MoveL 编译失败，不构成全局无解证明）',
-                notes: ['MoveL 连续逆解先以 seeds=[上一帧解]，失败后回退到该机型确定性默认种子；最大迭代 120 次/帧。'],
-              }),
-              ik,
-            },
-          })
-        }
-        joints = cloneJoints(result.joints)
-        maxPositionError = Math.max(maxPositionError, result.positionError)
-        maxOrientationError = Math.max(maxOrientationError, result.orientationError)
-        seed = cloneJoints(joints)
-      }
-      pushSample(spec, compSteps.length, startTime, duration, u, joints, cursorAperture, cursorWorkpiece)
-    }
-    compSteps.push({ spec, index: compSteps.length, startTime, endTime, startJoint, endJoint: goal })
-    cursorJoint = goal
-    cursorTime = endTime
-  }
-
-  function addGripper(
-    targetAperture: number,
-    endWorkpieceState: WorkpieceState,
-    meta: { id: string; label: string; phase: MotionPhase },
-  ): void {
-    const startJoint = cloneJoints(cursorJoint)
-    const startTime = cursorTime
-    const duration = GRIPPER_STEP_SECONDS
-    const endTime = startTime + duration
-    const startAperture = cursorAperture
-    const startWorkpiece = cursorWorkpiece
-    const spec: MotionStepSpec = {
-      id: meta.id,
-      label: meta.label,
-      kind: 'Gripper',
-      duration,
-      targetAperture,
-      endWorkpieceState,
-      phase: meta.phase,
-    }
-    const frames = Math.max(1, Math.ceil(duration / sampleInterval))
-    for (let k = 0; k <= frames; k += 1) {
-      const u = k / frames
-      const s = smoothStep(u)
-      const aperture = startAperture + (targetAperture - startAperture) * s
-      const workpiece = k === frames ? endWorkpieceState : startWorkpiece
-      pushSample(spec, compSteps.length, startTime, duration, u, startJoint, aperture, workpiece)
-    }
-    compSteps.push({ spec, index: compSteps.length, startTime, endTime, startJoint, endJoint: cloneJoints(startJoint) })
-    cursorAperture = targetAperture
-    cursorWorkpiece = endWorkpieceState
-    cursorTime = endTime
-  }
-
-  addMoveJ(input.approachPath, { id: 'step-01', label: '转移至取件位', phase: 'approach' })
-  addMoveL(input.qPick, { id: 'step-02', label: '垂直下降取件', phase: 'approach' })
-  addGripper(input.gripAperture, 'gripped', { id: 'step-03', label: '夹爪闭合', phase: 'grasp' })
-  addMoveL(input.qPickAbove, { id: 'step-04', label: '夹持垂直抬升', phase: 'grasp' })
-  addMoveJ(input.transitA, { id: 'step-05', label: '高位置越障转运', phase: 'transport' })
-  addMoveJ(input.transitB, { id: 'step-06', label: '回转对准目标', phase: 'transport' })
-  addMoveL(input.qPlace, { id: 'step-07', label: '垂直下降放料', phase: 'place' })
-  addGripper(1, 'placed', { id: 'step-08', label: '夹爪张开释放', phase: 'place' })
-  addMoveL(input.qPlaceAbove, { id: 'step-09', label: '放置后抬升', phase: 'place' })
-  addMoveJ(input.returnPath, { id: 'step-10', label: '返回安全位', phase: 'return' })
-
-  const duration = compSteps[compSteps.length - 1]?.endTime ?? 0
-  return {
-    id: 'pick-place-dynamic',
-    name: '抓取—放置 · PICK / PLACE',
-    description: `动态避障轨迹 · ${active.code} · ${compSteps.length} 步`,
-    homeJoints: cloneJoints(home),
-    steps: compSteps,
-    samples,
-    duration,
-    sampleInterval,
-    workpieceId: active.id,
-    pickToolQuaternion: [...input.qToolPick] as Quat,
-    pickObjectQuaternion: [...input.attachment.pickObjectQuaternion] as Quat,
-    diagnostics: {
-      moveLMaxPositionError: maxPositionError,
-      moveLMaxOrientationError: maxOrientationError,
-      warnings: [],
-      validated: false,
+      returnPath: returnSearch.path,
+      relatedBase,
+      searchAttempts: searchAttempts.map((item) => ({ ...item })),
     },
   }
 }
