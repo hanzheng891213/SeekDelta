@@ -47,44 +47,43 @@ describe('响应式面板与控件契约', () => {
     expect(existsSync(join(root, 'src/composables/useTypeface.ts'))).toBe(false)
   })
 
-  it('三类范围滑块都使用旋转后的方形手柄', () => {
-    const files = [
-      'src/components/JointPanel.vue',
-      'src/components/InspectorPanel.vue',
-      'src/components/ObjectPanel.vue',
-    ]
+  it('关节、目标、独立位姿滑块使用菱形手柄', () => {
+    for (const panel of ['JointPanel', 'InspectorPanel', 'PoseSolvePanel']) {
+      expect(read(`src/components/${panel}.vue`)).toContain('class="range')
+    }
+    const files = ['src/styles/app.css', 'src/components/InspectorPanel.vue']
     for (const file of files) {
       expect(read(file), file).toMatch(/-webkit-slider-thumb\s*\{[^}]*transform:\s*rotate\(45deg\)/s)
       expect(read(file), file).toMatch(/-webkit-slider-thumb\s*\{[^}]*border-radius:\s*0;/s)
     }
   })
 
-  it('移动端顺序为顶栏、舞台、时间轴、IK 检查器、场景与关节，面板断点一致', () => {
+  it('移动端顺序为顶栏、舞台、时间轴、任务面板、关节与目标，面板断点一致', () => {
     const css = read('src/styles/app.css').slice(read('src/styles/app.css').indexOf('/* ------------------------------------------------------------ mobile / tablet */'))
     expect(css).toMatch(/\.left-rail\s*\{[^}]*order:\s*4;/s)
     expect(css).toMatch(/\.inspector\s*\{[^}]*order:\s*3;/s)
-    expect(css).toMatch(/\.workspace \.left-rail > \.object-panel\s*\{[^}]*order:\s*1;/s)
-    expect(css).toMatch(/\.workspace \.left-rail > \.joint-panel\s*\{[^}]*position:\s*static;[^}]*order:\s*2;/s)
     expect(read('src/components/TimelineDock.vue')).toMatch(/@media \(max-width: 1024px\)\s*\{[\s\S]*?\.timeline-dock\s*\{[\s\S]*?order:\s*2;/)
     expect(read('src/composables/useMobileDisclosure.ts')).toMatch(/MOBILE_QUERY = '\(max-width: 1024px\)'/)
     expect(read('src/composables/useMobileDisclosure.ts')).toContain('expanded = ref(!isMobile.value)')
   })
 })
 
-describe('左栏：关节点动置顶、双列场景对象与机械臂选择器', () => {
+describe('工作区：关节点动置顶、双列场景对象与机械臂选择器', () => {
   const objectPanel = read('src/components/ObjectPanel.vue')
   const jointPanel = read('src/components/JointPanel.vue')
   const css = read('src/styles/app.css')
 
-  it('桌面端 JointPanel 粘附置顶，场景对象在其下滚动；移动端取消粘附', () => {
-    expect(css).toMatch(/\.workspace \.left-rail > \.joint-panel\s*\{[^}]*position:\s*sticky;[^}]*top:\s*0;/s)
-    expect(css).toMatch(/\.workspace \.left-rail > \.joint-panel\s*\{[^}]*background:\s*var\(--color-surface\);[^}]*border-bottom:/s)
-    expect(css).toMatch(/\.workspace \.left-rail > \.object-panel\s*\{[^}]*flex:\s*none;/s)
-    const mobile = css.slice(css.indexOf('/* ------------------------------------------------------------ mobile / tablet */'))
-    expect(mobile).toMatch(/\.workspace \.left-rail > \.joint-panel\s*\{[^}]*position:\s*static;/s)
+  it('左上固定关节与目标，右栏场景对象默认折叠，资产添加独立可见', () => {
+    const layout = read('src/components/InspectorPanel.vue')
+    expectBetween(layout, '<slot name="joints"', 'data-testid="target-panel"', '关节在目标上方')
+    expectBetween(layout, 'data-testid="target-panel"', '<slot name="stage"', '目标位于左栏')
+    expect(css).toContain('.workspace.is-display')
+    expect(objectPanel).toContain('const expanded = ref(false)')
+    expect(objectPanel).toContain('v-show="expanded" id="objects-collapse"')
+    expect(objectPanel).toContain('class="asset-columns"')
   })
 
-  it('左栏压缩：单行关节 + 紧凑桌面视口折叠脚注，1440/1366 首屏可见障碍物与宽度滑块', () => {
+  it('左栏压缩：单行关节 + 紧凑桌面视口折叠脚注', () => {
     expect(jointPanel).not.toContain('joint-row-head')
     expect(jointPanel).toMatch(/\.joint-row\s*\{[^}]*display:\s*grid;[^}]*height:\s*27px;/s)
     expect(jointPanel).toContain('(max-width: 1380px)')
@@ -94,11 +93,11 @@ describe('左栏：关节点动置顶、双列场景对象与机械臂选择器'
     expect(objectPanel).toContain('(max-height: 820px)')
     expect(objectPanel).toMatch(/\.object-footnote\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s)
     expect(objectPanel).toContain('class="panel-section object-panel"')
-    expect(objectPanel).toMatch(/\.object-panel\s*\{[^}]*padding:\s*7px 14px 5px;/s)
+    expect(objectPanel).toMatch(/\.object-panel\s*\{[^}]*padding:\s*10px;/s)
   })
 
   it('工件与障碍物使用两列网格，作业中只保留不占宽的小圆点', () => {
-    expect(objectPanel).toMatch(/\.asset-grid\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\);/s)
+    expect(objectPanel).toMatch(/\.object-list--fixed, \.asset-columns\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\);/s)
     expect(objectPanel).toContain('class="active-dot"')
     expect(objectPanel).toContain("t('objects.activeTag')")
     expect(objectPanel).not.toContain('class="active-tag"')
@@ -150,16 +149,18 @@ describe('左栏：关节点动置顶、双列场景对象与机械臂选择器'
     expect(zh['objects.contextRotate']).not.toContain('15')
   })
 
-  it('工作台宽度滑块 1.5–4.0，提示改为前后对称扩展且保持 2.80 m', () => {
-    expect(objectPanel).toContain(':min="MIN_WORKBENCH_WIDTH"')
-    expect(objectPanel).toContain(':max="MAX_WORKBENCH_WIDTH"')
-    expect(objectPanel).toContain('data-testid="workbench-width-note"')
-    expect(objectPanel).toContain("t('objects.widthNote')")
+  it('舞台台宽以 0.05 m 调节，保留上下限和方向提示', () => {
+    const app = read('src/App.vue')
+    expect(app).toContain('state.workbenchWidth <= MIN_WORKBENCH_WIDTH')
+    expect(app).toContain('state.workbenchWidth >= MAX_WORKBENCH_WIDTH')
+    expect(app).toContain('setWorkbenchWidth(state.workbenchWidth + 0.05)')
+    expect(app).toContain('setWorkbenchWidth(state.workbenchWidth - 0.05)')
+    expect(app).toContain("t('objects.widthNote')")
     expect(zh['objects.widthNote']).toContain('向前后对称扩展')
     expect(zh['objects.widthNote']).toContain('2.80 m')
     expect(en['objects.widthNote']).toContain('2.80 m')
-    expect(objectPanel).toContain('{{ workbenchWidth.toFixed(2) }} m')
-    expect(objectPanel).toContain('data-testid="workbench-width-value"')
+    expect(app).toContain('{{ state.workbenchWidth.toFixed(2) }} m')
+    expect(app).toContain('data-testid="workbench-width-value"')
   })
 
   it('关节点动支持任意关节数、J7 与 3R/7R 特殊标签', () => {
@@ -181,7 +182,7 @@ describe('左栏：关节点动置顶、双列场景对象与机械臂选择器'
   })
 })
 
-describe('右栏：目标位姿 → 选中对象 → 末端位姿', () => {
+describe('工作区：目标位姿 → 选中对象 → 末端位姿', () => {
   const inspector = read('src/components/InspectorPanel.vue')
   const css = read('src/styles/app.css')
 
@@ -219,8 +220,8 @@ describe('右栏：目标位姿 → 选中对象 → 末端位姿', () => {
     expect(inspector).toContain('is-rotating')
   })
 
-  it('目标面板保留 4 个字段 / 预设 / 求解 / 反馈，并在 3R 下提示 YAW 自动对齐', () => {
-    for (const token of ['preset-${preset.key}', 'target-${field.key}', 'target-${field.key}-range', 'solve-ik', 'ik-status', 'target-auto-yaw']) {
+  it('目标面板保留 4 个字段 / 预设，并在 3R 下提示 YAW 自动对齐', () => {
+    for (const token of ['preset-${preset.key}', 'target-${field.key}', 'target-${field.key}-range', 'target-auto-yaw']) {
       expect(inspector, `缺少 ${token}`).toContain(token)
     }
     expect(inspector).toContain("t('selection.yawAutoHint')")
@@ -525,16 +526,13 @@ describe('App：舞台 / 左栏菜单接线（旋转 90° 与删除）', () => {
     expect(handler).toContain('stageMenu.value = { ...target, x, y }')
   })
 
-  it('日志入口位于末端位姿之后，App 接入真实操作与求解记录', () => {
-    const inspector = read('src/components/InspectorPanel.vue')
-    expectBetween(inspector, 'data-testid="pose-panel"', 'data-testid="open-logs"', '日志入口应在末端位姿之后')
-    expect(inspector).toContain("(event: 'open-logs'): void")
-    expect(inspector).toContain('runCount')
+  it('日志入口位于顶栏，App 接入真实操作与求解记录', () => {
+    expectBetween(app, 'data-testid="open-logs"', '</TopBar>', '日志入口位于顶栏')
     expect(app).toContain("import LogModal from './components/LogModal.vue'")
     expect(app).toContain(':operations="operationLogs"')
     expect(app).toContain(':runs="solveRuns"')
-    expect(app).toContain(':run-count="solveRuns.length"')
-    expect(app).toContain('@open-logs="logsOpen = true"')
+    expect(app).toContain('count: solveRuns.length')
+    expect(app).toContain('@click="logsOpen = true"')
     expect(app).toContain('@close="logsOpen = false"')
   })
 })
@@ -544,14 +542,16 @@ describe('本轮反馈：统一求解、刷新复位、X 冗余与拖出台面�
   const inspector = read('src/components/InspectorPanel.vue')
   const workcell = read('src/composables/useWorkcell.ts')
 
-  it('舞台与右侧按钮接入同一个 solvePlan，旧的独立求解位姿入口已移除', () => {
+  it('任务求解仅保留舞台入口，位姿求解仍独立', () => {
     expect(app).not.toMatch(/\bsolveTarget\b/)
     expect(workcell).not.toMatch(/\bsolveTarget\b/)
     expect(workcell).not.toMatch(/\bikResult\b/)
     expect(app).toContain('@click="solvePlan"')
-    expect(app).toContain('@solve="solvePlan"')
-    expect(inspector).toContain(':disabled="solveDisabled"')
-    expect(inspector).toContain('{{ t(\'inspector.solve\') }}')
+    expect(app.match(/@click="solvePlan"/g)).toHaveLength(1)
+    expect(app).not.toContain('@solve="solvePlan"')
+    expect(inspector).not.toContain('solve-ik')
+    expect(app).toContain('@solve="solvePoseTarget"')
+    expect(app).toContain("notify('ik-status'")
     expect(inspector).not.toContain('SOLVE IK')
     expect(zh['inspector.solve']).toBe(zh['plan.solve'])
     expect(en['inspector.solve']).toBe(en['plan.solve'])

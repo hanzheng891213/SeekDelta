@@ -116,7 +116,7 @@ try {
   let manualRunId = ''
   await runStep(report, 'L05 · 手动成功求解新增记录', async () => {
     const before = await planSnapshot(page)
-    await loc(page, 'solve-ik').click()
+    await loc(page, 'solve-plan').click()
     await waitReplan(page, before.revision, { expect: 'ready', timeout: 180000 })
     await openLogs('solves')
     const first = page.locator('[data-testid="run-item"]').first()
@@ -133,7 +133,7 @@ try {
     await loc(page, 'speed-2').click()
     await loc(page, 'transport-play').click()
     await page.waitForFunction(
-      () => document.querySelector('[data-testid="run-status"]')?.textContent?.includes('COMPLETE'),
+      () => document.querySelector('[data-testid="run-status"]')?.dataset.code?.includes('COMPLETE'),
       null,
       { timeout: 30000 },
     )
@@ -153,7 +153,7 @@ try {
     await targetX.fill(max || '2.93')
     await targetX.press('Tab')
     await waitPlanState(page, ['stale'])
-    await loc(page, 'solve-ik').click()
+    await loc(page, 'solve-plan').click()
     await waitReplan(page, before.revision, { expect: 'error', timeout: 180000 })
     await openLogs('solves')
     const detail = (await loc(page, 'solve-detail').innerText()).replace(/\s+/g, ' ')

@@ -33,6 +33,14 @@ export type OperationKind =
   | 'layout.move'
   | 'layout.lock'
   | 'object.visibility'
+  | 'plan.baseline'
+  | 'plan.adopt'
+  | 'plan.select'
+  | 'diagnostic.enter'
+  | 'diagnostic.exit'
+  | 'diagnostic.jog'
+  | 'diagnostic.reference'
+  | 'diagnostic.save'
 
 export type OperationDetailsValue = string | number | boolean | null
 export type OperationDetails = Record<string, OperationDetailsValue>

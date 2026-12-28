@@ -833,3 +833,14 @@ export async function cropToFile(page, png, region, filePath, scale = 2) {
 }
 
 export { loadPixelsInPage }
+
+/** 通过工作区导航打开工具，保留同一场景和草稿。 */
+export async function openWorkspaceTool(page, tool) {
+  const section = {
+    scene: 'scene', verify: 'solve', pose: 'solve', points: 'teach', grasp: 'teach', continue: 'teach',
+    editor: 'edit', replace: 'edit', diagnostic: 'inspect', runtime: 'inspect', project: 'project',
+  }[tool]
+  if (!section) throw new Error('Unknown workspace tool ' + tool)
+  await page.getByTestId('page-' + section).click()
+  if (section !== tool) await page.getByTestId('tool-' + tool).click()
+}

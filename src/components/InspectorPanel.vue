@@ -1,6 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import type { SolveFeedback } from '../composables/useWorkcell'
+import { computed, ref, watch } from 'vue'
 import { useMobileDisclosure } from '../composables/useMobileDisclosure'
 import type { Vec3 } from '../domain/math'
 import type { RobotDefinition } from '../domain/robot'
@@ -32,38 +31,34 @@ interface SelectionInfo {
 
 const props = withDefaults(
   defineProps<{
+    tool?: string
     tcpPosition: Vec3
     tcpEulerDeg: [number, number, number]
     target: TargetFields
     targetFields: TargetFieldDefinition[]
     targetPresets: TargetPreset[]
-    solveFeedback: SolveFeedback
-    solveDisabled?: boolean
     selectionInfo: SelectionInfo | null
     selectionInvalid: boolean
     robot?: RobotDefinition
     rotationMode?: boolean
-    runCount?: number
   }>(),
-  { robot: undefined, rotationMode: false, solveDisabled: false, runCount: 0 },
+  { robot: undefined, rotationMode: false },
 )
 
 const emit = defineEmits<{
   (event: 'update-target', field: TargetField, value: number): void
   (event: 'apply-preset', key: TargetPresetKey): void
-  (event: 'solve'): void
-  (event: 'open-logs'): void
 }>()
 
 const { t } = useI18n()
+const scrollArea = ref<HTMLElement>()
+watch(() => props.tool, () => scrollArea.value?.scrollTo(0, 0))
 const { expanded: selectionExpanded, toggle: toggleSelection } = useMobileDisclosure()
 const { isMobile, expanded: poseExpanded, toggle: togglePose } = useMobileDisclosure()
 const { expanded: targetExpanded, toggle: toggleTarget } = useMobileDisclosure()
 const selectionToggleLabel = computed(() => t(selectionExpanded.value ? 'panel.collapse' : 'panel.expand', { label: t('selection.heading') }))
 const poseToggleLabel = computed(() => t(poseExpanded.value ? 'panel.collapse' : 'panel.expand', { label: t('inspector.tcpHeading') }))
 const targetToggleLabel = computed(() => t(targetExpanded.value ? 'panel.collapse' : 'panel.expand', { label: t('inspector.targetHeading') }))
-const isTargetCompact = computed(() => isMobile.value && !targetExpanded.value)
-const runCountDisplay = computed(() => (Number.isFinite(props.runCount) ? Math.max(0, Math.trunc(props.runCount)) : 0))
 
 const robotDef = computed<RobotWithCatalog | null>(() => (props.robot ?? null) as RobotWithCatalog | null)
 const robotDof = computed(() => robotDef.value?.dof ?? robotDef.value?.joints.length ?? 6)
@@ -144,12 +139,6 @@ const activePreset = computed<TargetPresetKey | null>(() => {
   return match?.key ?? null
 })
 
-const feedbackIcon = computed(() => {
-  if (props.solveFeedback.tone === 'success') return 'check' as const
-  if (props.solveFeedback.tone === 'warning' || props.solveFeedback.tone === 'danger') return 'warn' as const
-  return 'info' as const
-})
-
 const targetFootnoteTitle = computed(
   () => `${t('inspector.targetFootnoteBefore')}Rz(-90°)${t('inspector.targetFootnoteAfter')}`,
 )
@@ -183,8 +172,8 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 </script>
 
 <template>
-  <aside class="inspector" :aria-label="t('inspector.aria')" data-testid="inspector">
-    <!-- 1 · 目标位姿（置顶）：预设 / 字段 / 求解 / 反馈 -->
+  <aside v-show="tool" class="left-rail" :aria-label="t('app.workspaceAria')">
+    <slot name="joints" />
     <section
       class="data-panel target-panel"
       :class="{
@@ -283,264 +272,228 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
         </div>
       </div>
 
-      <button
-        type="button"
-        class="solve-button"
-        data-testid="solve-ik"
-        :disabled="solveDisabled"
-        @click="emit('solve')"
-      >
-        <UiIcon name="target" :size="14" />
-        <span>{{ t('inspector.solve') }}</span>
-        <span class="solve-button-code">{{ t('inspector.solveCode') }} <i>→</i></span>
-      </button>
-
-      <div
-        class="ik-feedback"
-        :class="[`tone-${solveFeedback.tone}`, { 'is-compact': isTargetCompact }]"
-        role="status"
-        aria-live="polite"
-        data-testid="ik-status"
-        :data-tone="solveFeedback.tone"
-      >
-        <span class="feedback-icon"><UiIcon :name="feedbackIcon" :size="13" /></span>
-        <div class="feedback-copy">
-          <strong>{{ solveFeedback.title }}</strong>
-          <p v-if="!isTargetCompact" :title="solveFeedback.detail">{{ solveFeedback.detail }}</p>
-        </div>
-      </div>
-
       <p v-if="!isMobile || targetExpanded" class="target-footnote" :title="targetFootnoteTitle">
         {{ t('inspector.targetFootnoteBefore') }}<code>R<sub>z</sub>(-90°)</code>{{ t('inspector.targetFootnoteAfter') }}
       </p>
     </section>
 
-    <!-- V1.0 · 结构化验证结果与独立位姿求解（由 App 通过插槽注入） -->
-    <slot name="v10" />
-
-    <!-- 2 · 选中对象 -->
-    <section
-      class="data-panel selection-panel"
-      :class="{
-        'is-body-collapsed': isMobile && !selectionExpanded,
-        'is-rotating': isRotating,
-      }"
-      aria-labelledby="selection-heading"
-      data-testid="selection-panel"
-      :data-rotating="isRotating ? 'true' : 'false'"
-      :data-rotation-mode="isRotating ? 'true' : 'false'"
-    >
-      <header class="section-heading">
-        <div>
-          <span class="eyebrow">OBJECT / SELECTION</span>
-          <h2 id="selection-heading">{{ t('selection.heading') }}</h2>
-        </div>
-        <div class="heading-tools">
-          <span v-if="isRotating" class="rotation-mode-tag" data-testid="selection-rotation-mode">{{ t('selection.rotationMode') }}</span>
-          <span
-            v-if="selectionInfo"
-            class="selection-badge"
-            :class="{
-              'is-movable': selectionInfo.movable && selectionInfo.lockState !== 'locked',
-              'is-locked': selectionInfo.lockState === 'locked',
-              'is-invalid': selectionInvalid,
-            }"
-            data-testid="selection-badge"
-          >
-            {{ selectionBadgeText }}
-          </span>
-          <button
-            type="button"
-            class="panel-toggle"
-            :aria-expanded="selectionExpanded"
-            aria-controls="selection-collapse"
-            :aria-label="selectionToggleLabel"
-            :title="selectionToggleLabel"
-            data-testid="selection-panel-toggle"
-            @click="toggleSelection"
-          >
-            <svg class="panel-toggle-chevron" viewBox="0 0 12 8" aria-hidden="true">
-              <path d="M1 1.5 6 6.5l5-5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" />
-            </svg>
-          </button>
-        </div>
-      </header>
-
-      <div
-        id="selection-collapse"
-        class="mobile-collapse"
-        :class="{ 'is-collapsed': isMobile && !selectionExpanded }"
-        :inert="isMobile && !selectionExpanded ? true : undefined"
-        :aria-hidden="isMobile && !selectionExpanded ? 'true' : undefined"
+  </aside>
+  <slot name="stage" />
+  <aside v-show="tool" class="inspector" :aria-label="t('inspector.aria')" data-testid="inspector">
+    <slot name="tools" />
+    <div ref="scrollArea" class="panel-scroll">
+      <slot name="panels" />
+      <!-- 2 · 选中对象 -->
+      <section
+        v-show="tool === 'scene'"
+        class="data-panel selection-panel"
+        :class="{
+          'is-body-collapsed': isMobile && !selectionExpanded,
+          'is-rotating': isRotating,
+        }"
+        aria-labelledby="selection-heading"
+        data-testid="selection-panel"
+        :data-rotating="isRotating ? 'true' : 'false'"
+        :data-rotation-mode="isRotating ? 'true' : 'false'"
       >
-        <div class="mobile-collapse-inner">
-          <div v-if="!selectionInfo" class="selection-empty">
-            <strong>{{ t('selection.emptyTitle') }}</strong>
-            <p>{{ t('selection.emptyDetail') }}</p>
+        <header class="section-heading">
+          <div>
+            <span class="eyebrow">OBJECT / SELECTION</span>
+            <h2 id="selection-heading">{{ t('selection.heading') }}</h2>
           </div>
-
-          <template v-else>
-            <div class="selection-identity">
-              <span class="selection-code">{{ selectionInfo.code }}</span>
-              <div>
-                <strong data-testid="selection-name">{{ selectionInfo.name }}</strong>
-                <small>{{ selectionInfo.kind }}</small>
-              </div>
-            </div>
-
-            <div v-if="selectionInfo.position" class="selection-coords">
-              <span class="coord-caption">{{ t('selection.worldPos') }}</span>
-              <div class="selection-coord-grid" data-testid="selection-position">
-                <span>X <b>{{ fmt(selectionInfo.position[0], 3) }}</b></span>
-                <span>Y <b>{{ fmt(selectionInfo.position[1], 3) }}</b></span>
-                <span>Z <b>{{ fmt(selectionInfo.position[2], 3) }}</b></span>
-              </div>
-            </div>
-
-            <div
-              v-if="showOrientation"
-              class="selection-orientation"
-              data-testid="selection-orientation"
-              :data-target="selectionInfo.isTarget ? 'true' : 'false'"
-              :data-ry="orientationDisplay?.ry ?? (selectionInfo.isTarget ? fmt(target.yawDeg, 1) : '')"
-              :data-conveyor-yaw="selectionInfo.isConveyor ? fmt(selectionInfo.orientation?.[1] ?? 0, 1) : undefined"
+          <div class="heading-tools">
+            <span v-if="isRotating" class="rotation-mode-tag" data-testid="selection-rotation-mode">{{ t('selection.rotationMode') }}</span>
+            <span
+              v-if="selectionInfo"
+              class="selection-badge"
+              :class="{
+                'is-movable': selectionInfo.movable && selectionInfo.lockState !== 'locked',
+                'is-locked': selectionInfo.lockState === 'locked',
+                'is-invalid': selectionInvalid,
+              }"
+              data-testid="selection-badge"
             >
-              <span class="coord-caption">{{ t('selection.orientation') }}</span>
-              <div v-if="selectionInfo.isTarget" class="selection-orientation-values">
-                <span>YAW <b>{{ fmt(target.yawDeg, 1) }}°</b></span>
-                <span v-if="isYawCoupled" class="selection-auto-tag" :title="t('selection.yawAutoHint')">{{ t('selection.yawAutoShort') }}</span>
-              </div>
-              <div v-else class="selection-orientation-values">
-                <span>RX <b>{{ orientationDisplay?.rx ?? '0.0' }}°</b></span>
-                <span>RY <b>{{ orientationDisplay?.ry ?? '0.0' }}°</b></span>
-                <span>RZ <b>{{ orientationDisplay?.rz ?? '0.0' }}°</b></span>
-              </div>
-            </div>
-
-            <div v-if="showLockState || showContainerCount" class="selection-meta-row">
-              <span
-                v-if="showLockState"
-                class="selection-pill"
-                :class="{ 'is-locked': selectionLocked }"
-                data-testid="selection-lock-state"
-                :data-locked="selectionLocked ? 'true' : 'false'"
-                :title="t('selection.lockState')"
-              >
-                <UiIcon :name="selectionLocked ? 'lock' : 'unlock'" :size="11" />
-                <span>{{ selectionLocked ? t('selection.lockLocked') : t('selection.lockUnlocked') }}</span>
-              </span>
-              <span
-                v-if="showContainerCount"
-                class="selection-pill selection-pill--count"
-                data-testid="selection-container-count"
-                :data-count="selectionInfo.containerCount ?? 0"
-                :title="t('objects.containerCountTitle', { count: selectionInfo.containerCount ?? 0 })"
-              >
-                <span class="selection-pill-label">{{ t('selection.containerCount') }}</span>
-                <strong>OUT {{ containerValue }}</strong>
-              </span>
-            </div>
-
-            <div
-              v-if="canRotate || canDrag"
-              class="selection-hints"
-              data-testid="selection-hint"
-              :data-rotating="isRotating ? 'true' : 'false'"
+              {{ selectionBadgeText }}
+            </span>
+            <button
+              type="button"
+              class="panel-toggle"
+              :aria-expanded="selectionExpanded"
+              aria-controls="selection-collapse"
+              :aria-label="selectionToggleLabel"
+              :title="selectionToggleLabel"
+              data-testid="selection-panel-toggle"
+              @click="toggleSelection"
             >
-              <p
-                v-if="canRotate"
-                class="selection-hint selection-hint--rotate"
-                :class="{ 'is-rotating': isRotating }"
-              >
-                <UiIcon name="info" :size="12" />
-                <span>{{ rotateHintText }}</span>
-              </p>
-              <p v-if="canDrag" class="selection-hint selection-hint--drag">
-                {{ dragHintText }}
-              </p>
+              <svg class="panel-toggle-chevron" viewBox="0 0 12 8" aria-hidden="true">
+                <path d="M1 1.5 6 6.5l5-5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" />
+              </svg>
+            </button>
+          </div>
+        </header>
+
+        <div
+          id="selection-collapse"
+          class="mobile-collapse"
+          :class="{ 'is-collapsed': isMobile && !selectionExpanded }"
+          :inert="isMobile && !selectionExpanded ? true : undefined"
+          :aria-hidden="isMobile && !selectionExpanded ? 'true' : undefined"
+        >
+          <div class="mobile-collapse-inner">
+            <div v-if="!selectionInfo" class="selection-empty">
+              <strong>{{ t('selection.emptyTitle') }}</strong>
+              <p>{{ t('selection.emptyDetail') }}</p>
             </div>
-          </template>
-        </div>
-      </div>
-    </section>
 
-    <!-- 3 · 末端位姿（压缩为位置 / 姿态两行内联） -->
-    <section
-      class="data-panel pose-panel"
-      :class="{ 'is-body-collapsed': isMobile && !poseExpanded }"
-      aria-labelledby="tcp-heading"
-      data-testid="pose-panel"
-    >
-      <header class="section-heading">
-        <div>
-          <span class="eyebrow">END EFFECTOR · LIVE</span>
-          <h2 id="tcp-heading">{{ t('inspector.tcpHeading') }}</h2>
-        </div>
-        <div class="heading-tools">
-          <span class="frame-chip">BASE FRAME</span>
-          <button
-            type="button"
-            class="panel-toggle"
-            :aria-expanded="poseExpanded"
-            aria-controls="pose-collapse"
-            :aria-label="poseToggleLabel"
-            :title="poseToggleLabel"
-            data-testid="pose-panel-toggle"
-            @click="togglePose"
-          >
-            <svg class="panel-toggle-chevron" viewBox="0 0 12 8" aria-hidden="true">
-              <path d="M1 1.5 6 6.5l5-5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" />
-            </svg>
-          </button>
-        </div>
-      </header>
+            <template v-else>
+              <div class="selection-identity">
+                <span class="selection-code">{{ selectionInfo.code }}</span>
+                <div>
+                  <strong data-testid="selection-name">{{ selectionInfo.name }}</strong>
+                  <small>{{ selectionInfo.kind }}</small>
+                </div>
+              </div>
 
-      <div
-        id="pose-collapse"
-        class="mobile-collapse"
-        :class="{ 'is-collapsed': isMobile && !poseExpanded }"
-        :inert="isMobile && !poseExpanded ? true : undefined"
-        :aria-hidden="isMobile && !poseExpanded ? 'true' : undefined"
+              <div v-if="selectionInfo.position" class="selection-coords">
+                <span class="coord-caption">{{ t('selection.worldPos') }}</span>
+                <div class="selection-coord-grid" data-testid="selection-position">
+                  <span>X <b>{{ fmt(selectionInfo.position[0], 3) }}</b></span>
+                  <span>Y <b>{{ fmt(selectionInfo.position[1], 3) }}</b></span>
+                  <span>Z <b>{{ fmt(selectionInfo.position[2], 3) }}</b></span>
+                </div>
+              </div>
+
+              <div
+                v-if="showOrientation"
+                class="selection-orientation"
+                data-testid="selection-orientation"
+                :data-target="selectionInfo.isTarget ? 'true' : 'false'"
+                :data-ry="orientationDisplay?.ry ?? (selectionInfo.isTarget ? fmt(target.yawDeg, 1) : '')"
+                :data-conveyor-yaw="selectionInfo.isConveyor ? fmt(selectionInfo.orientation?.[1] ?? 0, 1) : undefined"
+              >
+                <span class="coord-caption">{{ t('selection.orientation') }}</span>
+                <div v-if="selectionInfo.isTarget" class="selection-orientation-values">
+                  <span>YAW <b>{{ fmt(target.yawDeg, 1) }}°</b></span>
+                  <span v-if="isYawCoupled" class="selection-auto-tag" :title="t('selection.yawAutoHint')">{{ t('selection.yawAutoShort') }}</span>
+                </div>
+                <div v-else class="selection-orientation-values">
+                  <span>RX <b>{{ orientationDisplay?.rx ?? '0.0' }}°</b></span>
+                  <span>RY <b>{{ orientationDisplay?.ry ?? '0.0' }}°</b></span>
+                  <span>RZ <b>{{ orientationDisplay?.rz ?? '0.0' }}°</b></span>
+                </div>
+              </div>
+
+              <div v-if="showLockState || showContainerCount" class="selection-meta-row">
+                <span
+                  v-if="showLockState"
+                  class="selection-pill"
+                  :class="{ 'is-locked': selectionLocked }"
+                  data-testid="selection-lock-state"
+                  :data-locked="selectionLocked ? 'true' : 'false'"
+                  :title="t('selection.lockState')"
+                >
+                  <UiIcon :name="selectionLocked ? 'lock' : 'unlock'" :size="11" />
+                  <span>{{ selectionLocked ? t('selection.lockLocked') : t('selection.lockUnlocked') }}</span>
+                </span>
+                <span
+                  v-if="showContainerCount"
+                  class="selection-pill selection-pill--count"
+                  data-testid="selection-container-count"
+                  :data-count="selectionInfo.containerCount ?? 0"
+                  :title="t('objects.containerCountTitle', { count: selectionInfo.containerCount ?? 0 })"
+                >
+                  <span class="selection-pill-label">{{ t('selection.containerCount') }}</span>
+                  <strong>OUT {{ containerValue }}</strong>
+                </span>
+              </div>
+
+              <div
+                v-if="canRotate || canDrag"
+                class="selection-hints"
+                data-testid="selection-hint"
+                :data-rotating="isRotating ? 'true' : 'false'"
+              >
+                <p
+                  v-if="canRotate"
+                  class="selection-hint selection-hint--rotate"
+                  :class="{ 'is-rotating': isRotating }"
+                >
+                  <UiIcon name="info" :size="12" />
+                  <span>{{ rotateHintText }}</span>
+                </p>
+                <p v-if="canDrag" class="selection-hint selection-hint--drag">
+                  {{ dragHintText }}
+                </p>
+              </div>
+            </template>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3 · 末端位姿（压缩为位置 / 姿态两行内联） -->
+      <section
+        v-show="tool === 'scene'"
+        class="data-panel pose-panel"
+        :class="{ 'is-body-collapsed': isMobile && !poseExpanded }"
+        aria-labelledby="tcp-heading"
+        data-testid="pose-panel"
       >
-        <div class="mobile-collapse-inner">
-          <div class="pose-rows">
-            <div class="pose-row">
-              <span class="pose-caption">{{ t('inspector.positionCaption') }}<i>m</i></span>
-              <div class="pose-values">
-                <span class="pose-value"><em>X</em><strong data-testid="tcp-x">{{ fmt(tcpPosition[0], 3) }}</strong></span>
-                <span class="pose-value"><em>Y</em><strong data-testid="tcp-y">{{ fmt(tcpPosition[1], 3) }}</strong></span>
-                <span class="pose-value"><em>Z</em><strong data-testid="tcp-z">{{ fmt(tcpPosition[2], 3) }}</strong></span>
-              </div>
-            </div>
-            <div class="pose-row">
-              <span class="pose-caption">{{ t('inspector.orientationCaption') }}<i>°</i></span>
-              <div class="pose-values">
-                <span class="pose-value"><em>RX</em><strong data-testid="tcp-rx">{{ fmt(tcpEulerDeg[0], 1) }}</strong></span>
-                <span class="pose-value"><em>RY</em><strong data-testid="tcp-ry">{{ fmt(tcpEulerDeg[1], 1) }}</strong></span>
-                <span class="pose-value"><em>RZ</em><strong data-testid="tcp-rz">{{ fmt(tcpEulerDeg[2], 1) }}</strong></span>
-              </div>
-            </div>
+        <header class="section-heading">
+          <div>
+            <span class="eyebrow">END EFFECTOR · LIVE</span>
+            <h2 id="tcp-heading">{{ t('inspector.tcpHeading') }}</h2>
           </div>
-          <p class="pose-note" :title="t('inspector.frameNote')">{{ t('inspector.frameNote') }}</p>
-        </div>
-      </div>
-    </section>
+          <div class="heading-tools">
+            <span class="frame-chip">{{ t('nav.base') }}</span>
+            <button
+              type="button"
+              class="panel-toggle"
+              :aria-expanded="poseExpanded"
+              aria-controls="pose-collapse"
+              :aria-label="poseToggleLabel"
+              :title="poseToggleLabel"
+              data-testid="pose-panel-toggle"
+              @click="togglePose"
+            >
+              <svg class="panel-toggle-chevron" viewBox="0 0 12 8" aria-hidden="true">
+                <path d="M1 1.5 6 6.5l5-5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" />
+              </svg>
+            </button>
+          </div>
+        </header>
 
-    <!-- 4 · 任务日志入口 -->
-    <button
-      type="button"
-      class="log-entry"
-      data-testid="open-logs"
-      aria-haspopup="dialog"
-      :aria-label="t('logs.openAria', { count: runCountDisplay })"
-      :title="t('logs.openTitle')"
-      @click="emit('open-logs')"
-    >
-      <UiIcon name="log" :size="14" />
-      <span class="log-entry-title">{{ t('logs.open') }}</span>
-      <span class="log-entry-count">{{ runCountDisplay }}</span>
-      <UiIcon name="chevronRight" :size="13" />
-    </button>
+        <div
+          id="pose-collapse"
+          class="mobile-collapse"
+          :class="{ 'is-collapsed': isMobile && !poseExpanded }"
+          :inert="isMobile && !poseExpanded ? true : undefined"
+          :aria-hidden="isMobile && !poseExpanded ? 'true' : undefined"
+        >
+          <div class="mobile-collapse-inner">
+            <div class="pose-rows">
+              <div class="pose-row">
+                <span class="pose-caption">{{ t('inspector.positionCaption') }}<i>m</i></span>
+                <div class="pose-values">
+                  <span class="pose-value"><em>X</em><strong data-testid="tcp-x">{{ fmt(tcpPosition[0], 3) }}</strong></span>
+                  <span class="pose-value"><em>Y</em><strong data-testid="tcp-y">{{ fmt(tcpPosition[1], 3) }}</strong></span>
+                  <span class="pose-value"><em>Z</em><strong data-testid="tcp-z">{{ fmt(tcpPosition[2], 3) }}</strong></span>
+                </div>
+              </div>
+              <div class="pose-row">
+                <span class="pose-caption">{{ t('inspector.orientationCaption') }}<i>°</i></span>
+                <div class="pose-values">
+                  <span class="pose-value"><em>RX</em><strong data-testid="tcp-rx">{{ fmt(tcpEulerDeg[0], 1) }}</strong></span>
+                  <span class="pose-value"><em>RY</em><strong data-testid="tcp-ry">{{ fmt(tcpEulerDeg[1], 1) }}</strong></span>
+                  <span class="pose-value"><em>RZ</em><strong data-testid="tcp-rz">{{ fmt(tcpEulerDeg[2], 1) }}</strong></span>
+                </div>
+              </div>
+            </div>
+            <p class="pose-note" :title="t('inspector.frameNote')">{{ t('inspector.frameNote') }}</p>
+          </div>
+        </div>
+      </section>
+
+    </div>
   </aside>
 </template>
 
@@ -555,6 +508,18 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
   overflow-y: auto;
 }
 
+.panel-scroll {
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.panel-scroll > :deep(*) { flex: none; }
+.target-panel { margin: 8px 10px; flex: none; }
+@media (max-width: 1024px) {
+  .panel-scroll { overflow: visible; }
+}
 .data-panel {
   padding: 8px 10px 9px;
   background: var(--color-surface-sunken);
@@ -622,7 +587,7 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 }
 
 .preset-button {
-  height: 26px;
+  min-height: 26px;
   border: 1px solid var(--color-border-subtle);
   border-radius: 1px;
   background: var(--color-surface);
@@ -814,158 +779,6 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
   color: var(--color-info);
 }
 
-.solve-button {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  width: 100%;
-  height: 32px;
-  margin-top: 8px;
-  padding: 0 9px 0 10px;
-  border: 1px solid var(--color-accent);
-  border-radius: 1px;
-  background: var(--color-accent);
-  color: var(--color-on-accent);
-  font-family: inherit;
-  font-size: 11.5px;
-  font-weight: 650;
-  letter-spacing: 0.03em;
-  cursor: pointer;
-  transition:
-    background-color var(--motion-fast) ease,
-    border-color var(--motion-fast) ease;
-}
-
-.solve-button:hover {
-  background: var(--color-accent-hover);
-  border-color: var(--color-accent-hover);
-}
-
-.solve-button:active {
-  background: var(--color-accent-active);
-}
-
-.solve-button:disabled {
-  cursor: not-allowed;
-  opacity: 0.55;
-}
-
-.solve-button:focus-visible {
-  outline: 2px solid var(--color-focus-ring);
-  outline-offset: 2px;
-}
-
-.solve-button-code {
-  margin-left: auto;
-  font-family: var(--font-mono);
-  font-size: 8.5px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  opacity: 0.78;
-}
-
-.solve-button-code i {
-  display: inline-block;
-  font-style: normal;
-  margin-left: 3px;
-}
-
-.ik-feedback {
-  display: flex;
-  gap: 7px;
-  margin-top: 7px;
-  padding: 6px 8px;
-  border: 1px solid var(--color-border-subtle);
-  border-left-width: 2px;
-  background: var(--color-surface);
-  transition:
-    background-color var(--motion-fast) ease,
-    border-color var(--motion-fast) ease;
-}
-
-.ik-feedback.is-compact {
-  margin-top: 6px;
-  padding: 5px 7px;
-}
-
-.ik-feedback.is-compact .feedback-icon {
-  padding-top: 0;
-}
-
-.feedback-icon {
-  flex: none;
-  padding-top: 1px;
-}
-
-.feedback-copy {
-  min-width: 0;
-}
-
-.feedback-copy strong {
-  display: block;
-  font-size: 11px;
-  line-height: 1.3;
-  font-weight: 650;
-  letter-spacing: 0.01em;
-}
-
-.feedback-copy p {
-  margin: 2px 0 0;
-  font-size: 9.5px;
-  line-height: 1.45;
-  color: var(--color-text-tertiary);
-}
-
-.ik-feedback.tone-idle {
-  border-left-color: var(--color-border-default);
-  color: var(--color-text-secondary);
-}
-
-.ik-feedback.tone-idle .feedback-icon {
-  color: var(--color-text-tertiary);
-}
-
-.ik-feedback.tone-success {
-  background: var(--color-success-surface);
-  border-color: var(--color-success-border);
-  border-left-color: var(--color-success-solid);
-}
-
-.ik-feedback.tone-success .feedback-icon,
-.ik-feedback.tone-success strong {
-  color: var(--color-success);
-}
-
-.ik-feedback.tone-warning {
-  background: var(--color-warning-surface);
-  border-color: var(--color-warning-border);
-  border-left-color: var(--color-warning-solid);
-}
-
-.ik-feedback.tone-warning .feedback-icon,
-.ik-feedback.tone-warning strong {
-  color: var(--color-warning);
-}
-
-.ik-feedback.tone-warning .feedback-copy p {
-  color: var(--color-text-secondary);
-}
-
-.ik-feedback.tone-danger {
-  background: var(--color-danger-surface);
-  border-color: var(--color-danger-border);
-  border-left-color: var(--color-danger-solid);
-}
-
-.ik-feedback.tone-danger .feedback-icon,
-.ik-feedback.tone-danger strong {
-  color: var(--color-danger);
-}
-
-.ik-feedback.tone-danger .feedback-copy p {
-  color: var(--color-text-secondary);
-}
-
 .target-footnote {
   margin: 5px 0 0;
   overflow: hidden;
@@ -1068,77 +881,6 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 
 /* ------------------------------------------------------------ log entry */
 
-.log-entry {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex: none;
-  width: 100%;
-  height: 34px;
-  padding: 0 9px 0 10px;
-  border: 1px solid var(--color-border-subtle);
-  border-radius: 1px;
-  background: var(--color-surface-sunken);
-  color: var(--color-text-secondary);
-  font-family: inherit;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.03em;
-  text-align: left;
-  cursor: pointer;
-  transition:
-    background-color var(--motion-fast) ease,
-    border-color var(--motion-fast) ease,
-    color var(--motion-fast) ease;
-}
-
-.log-entry > .ui-icon:first-child {
-  color: var(--color-accent);
-}
-
-.log-entry-title {
-  min-width: 0;
-  color: var(--color-text-primary);
-}
-
-.log-entry-count {
-  margin-left: auto;
-  color: var(--color-text-secondary);
-  font-family: var(--font-numeric);
-  font-size: 11px;
-  font-weight: 550;
-  font-variant-numeric: tabular-nums;
-  line-height: 1;
-}
-
-.log-entry > .ui-icon:last-child {
-  color: var(--color-text-tertiary);
-  transition: color var(--motion-fast) ease;
-}
-
-.log-entry:hover {
-  border-color: var(--color-accent-border);
-  background: var(--color-accent-subtle);
-  color: var(--color-accent);
-}
-
-.log-entry:hover .log-entry-title {
-  color: var(--color-accent);
-}
-
-.log-entry:hover > .ui-icon:last-child {
-  color: var(--color-accent);
-}
-
-.log-entry:active {
-  transform: scale(0.98);
-}
-
-.log-entry:focus-visible {
-  outline: 2px solid var(--color-focus-ring);
-  outline-offset: 2px;
-}
-
 @media (max-width: 1024px) {
   .inspector {
     overflow: visible;
@@ -1151,16 +893,6 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
     padding: 10px 12px;
   }
 
-  .log-entry {
-    height: 42px;
-    padding: 0 11px 0 12px;
-    font-size: 12px;
-  }
-
-  .log-entry-count {
-    font-size: 12px;
-  }
-
   .data-panel.is-body-collapsed .section-heading {
     margin-bottom: 0;
   }
@@ -1171,12 +903,6 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 
   .frame-chip {
     display: none;
-  }
-
-  .solve-button {
-    height: 40px;
-    margin-top: 8px;
-    font-size: 12.5px;
   }
 
   .preset-button {
@@ -1201,14 +927,6 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 
   .target-range {
     height: 22px;
-  }
-
-  .feedback-copy strong {
-    font-size: 12px;
-  }
-
-  .feedback-copy p {
-    font-size: 10.5px;
   }
 
   .target-footnote {
@@ -1242,15 +960,6 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 
   .data-panel {
     padding: 6px 9px 7px;
-  }
-
-  .log-entry {
-    height: 27px;
-    font-size: 10.5px;
-  }
-
-  .log-entry-count {
-    font-size: 10.5px;
   }
 
   .data-panel .section-heading {
@@ -1308,31 +1017,6 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
   .target-auto-hint {
     margin-top: 4px;
     padding: 3px 5px;
-    font-size: 9px;
-    line-height: 1.35;
-  }
-
-  .solve-button {
-    height: 27px;
-    margin-top: 5px;
-    font-size: 11px;
-  }
-
-  .solve-button-code {
-    font-size: 8px;
-  }
-
-  .ik-feedback {
-    gap: 6px;
-    margin-top: 5px;
-    padding: 4px 7px;
-  }
-
-  .feedback-copy strong {
-    font-size: 10.5px;
-  }
-
-  .feedback-copy p {
     font-size: 9px;
     line-height: 1.35;
   }
@@ -1400,12 +1084,6 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
 }
 
 @media (min-width: 1025px) and (max-height: 750px) {
-  .feedback-copy p {
-    display: -webkit-box;
-    overflow: hidden;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 1;
-  }
 
   .target-auto-hint {
     padding: 2px 5px;
@@ -1416,14 +1094,4 @@ function onNumberChange(field: TargetFieldDefinition, event: Event): void {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .log-entry,
-  .log-entry > .ui-icon:last-child {
-    transition: none;
-  }
-
-  .log-entry:active {
-    transform: none;
-  }
-}
 </style>

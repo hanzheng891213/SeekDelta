@@ -23,6 +23,8 @@ export interface MotionPlanCommandBase {
   phase: MotionPhase
   /** 可选名义时长（s）；缺省由采样器按路径长度 / 速度常量计算。 */
   duration?: number
+  /** V2.0-5：局部替换等编辑产生的指令保留其来源原指令 ID（原指令不被原地改写）。 */
+  sourceCommandIds?: string[]
 }
 
 export interface MotionPlanMoveJCommand extends MotionPlanCommandBase {
@@ -31,6 +33,8 @@ export interface MotionPlanMoveJCommand extends MotionPlanCommandBase {
   targetJoints: number[]
   /** 可选关节路点（含起点、终点）；缺省为当前起点 → 终点的直线路径。 */
   waypoints?: number[][]
+  /** V2.0-4：与 waypoints 平行的稳定点 ID；不以数组下标充当持久身份。 */
+  waypointIds?: string[]
 }
 
 export interface MotionPlanMoveLCommand extends MotionPlanCommandBase {
@@ -42,6 +46,8 @@ export interface MotionPlanMoveLCommand extends MotionPlanCommandBase {
    * 否则编译器仍以 targetPose 为目标做连续逆解（不得用未核对的关节角冒充目标姿态）。
    */
   targetJoints?: number[]
+  /** V2.0-4：由示教点显式转换的 MoveL 指令携带来历。 */
+  sourceTeachPointId?: string
 }
 
 export interface MotionPlanGripperCommand extends MotionPlanCommandBase {
@@ -73,6 +79,36 @@ export interface MotionPlan {
   workpieceId?: string
   pickToolQuaternion?: Quat
   pickObjectQuaternion?: Quat
+  /** V2.0-4 示教点（稳定 ID、来源、原始输入）；可随方案保存与往返。 */
+  teachPoints?: TeachPoint[]
+  /** V2.0-5 A：从部分轨迹续教产生的工作副本与原失败运行的关联。 */
+  continuationOf?: {
+    planId: string
+    mode: 'boundary' | 'split-prefix'
+    anchorCommandId: string | null
+    anchorSampleIndex: number | null
+  }
+}
+
+export type TeachPointSource = 'jog' | 'pose' | 'pause-frame' | 'copy'
+
+export interface TeachPoint {
+  id: string
+  name: string
+  source: TeachPointSource
+  phase: MotionPhase
+  /** 关节示教以关节角为准（joint）；位姿示教保留目标及选定逆解（base）。 */
+  frame: 'joint' | 'base'
+  /** 所属 / 绑定指令 ID；未绑定为 null。 */
+  commandId: string | null
+  motion: 'MoveJ' | 'MoveL'
+  joints: number[] | null
+  pose: Pose | null
+  solutionJoints: number[] | null
+  /** 原始输入（例如关节点动值、暂停帧索引与时间）；不得被后续计算改写。 */
+  rawInput: Record<string, string | number | boolean | null>
+  /** 三维点显隐（默认展示关键点）。 */
+  visible: boolean
 }
 
 export interface MotionPlanFromSequenceOptions {

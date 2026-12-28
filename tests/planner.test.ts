@@ -180,7 +180,9 @@ describe('按当前场景动态求解抓取—放置轨迹', () => {
     expect(second.ok).toBe(false)
     if (!second.ok) expect(second.error.code).toBe('no-workpiece')
 
+    // 非长方体（棱柱）倾倒：超出有限抓取策略范围，明确提示人工示教 / 策略不支持。
     const toppled = structuredClone(initialState)
+    toppled.workpieces[0].kind = 'prism'
     toppled.workpieces[0].quaternion = [Math.SQRT1_2, 0, 0, Math.SQRT1_2]
     const third = plan(toppled)
     expect(third.ok).toBe(false)

@@ -20,6 +20,7 @@ const props = defineProps<{
   apertureLabel: string
   canPlay?: boolean
   diagnostic?: boolean
+  partial?: { count: number; nextMissingTime: number | null } | null
 }>()
 
 const emit = defineEmits<{
@@ -48,7 +49,22 @@ function kindCaption(kind: MotionStepKind): string {
 }
 
 const segments = computed(() =>
-  props.steps.map((step, index) => {
+  props.steps.length === 0 && props.partial
+    ? [
+        {
+          id: 'partial-existing',
+          index: 0,
+          number: 'P',
+          title: t('timeline.partialSegmentTitle'),
+          kind: 'PART',
+          duration: Math.max(1e-6, props.duration),
+          fillPct: props.duration > 0 ? Math.min(100, Math.max(0, (props.currentTime / props.duration) * 100)) : 0,
+          isActive: props.isPlaying,
+          isDone: false,
+          partial: true,
+        },
+      ]
+    : props.steps.map((step, index) => {
     const span = Math.max(1e-6, step.endTime - step.startTime)
     const rawFill = props.isManual ? 0 : (props.currentTime - step.startTime) / span
     const fill = Math.min(1, Math.max(0, rawFill))
@@ -64,12 +80,16 @@ const segments = computed(() =>
       fillPct: fill * 100,
       isActive,
       isDone,
+      partial: false,
     }
   }),
 )
 
 const headline = computed(() => {
   if (props.isManual) return t('timeline.manualHeadline')
+  if (props.steps.length === 0 && props.partial) {
+    return t('timeline.partialHeadline', { count: props.partial.count })
+  }
   if (props.diagnostic && props.steps.length === 0) return t('verify.diagnosticReplay')
   if (props.isComplete && !props.isPlaying) return t('timeline.completeHeadline')
   const step = props.steps[props.currentStepIndex]
@@ -85,6 +105,7 @@ const headline = computed(() => {
 
 const eyebrow = computed(() => {
   if (props.isManual) return 'MOTION SEQUENCE · MANUAL HOLD'
+  if (props.steps.length === 0 && props.partial) return 'MOTION SEQUENCE · PARTIAL SAMPLES · UNVALIDATED'
   if (props.diagnostic && props.steps.length === 0) return 'MOTION SEQUENCE · PARTIAL SAMPLES'
   if (props.isComplete) return 'MOTION SEQUENCE · COMPLETE'
   if (props.isPlaying) return 'MOTION SEQUENCE · RUNNING'
@@ -94,6 +115,7 @@ const eyebrow = computed(() => {
 const playLabel = computed(() => {
   if (props.isPlaying) return t('timeline.pauseTask')
   if (props.canPlay === false) return t('timeline.playSequence')
+  if (props.steps.length === 0 && props.partial) return t('verify.playExisting')
   if (props.diagnostic) return t('verify.diagnosticReplay')
   if (props.isComplete) return t('timeline.replayTask')
   return props.isManual || props.steps.length === 0 ? t('timeline.playSequence') : t('timeline.playTask')
@@ -104,6 +126,11 @@ const totalStepNumber = computed(() => String(props.steps.length).padStart(2, '0
 const isCollapsed = computed(() => isMobile.value && !expanded.value)
 const toggleLabel = computed(() => t(expanded.value ? 'panel.collapse' : 'panel.expand', { label: t('timeline.panelLabel') }))
 const scaleTicks = computed(() => [0, 1, 2].map((index) => formatTime((props.duration * index) / 3)))
+const partialMissingText = computed(() =>
+  props.partial?.nextMissingTime !== null && props.partial?.nextMissingTime !== undefined
+    ? props.partial.nextMissingTime.toFixed(3)
+    : t('verify.interruptionUnknown'),
+)
 
 function emitSeekFromClientX(clientX: number): void {
   const element = trackRef.value
@@ -238,7 +265,8 @@ function onKeyDown(event: KeyboardEvent): void {
                 v-for="segment in segments"
                 :key="segment.id"
                 class="timeline-segment"
-                :class="{ 'is-active': segment.isActive, 'is-done': segment.isDone }"
+                :class="{ 'is-active': segment.isActive, 'is-done': segment.isDone, 'is-partial': segment.partial }"
+                :data-testid="segment.partial ? 'timeline-partial-segment' : undefined"
                 :style="{ flexGrow: segment.duration }"
                 :title="`${segment.number} · ${segment.title} · ${segment.kind}`"
                 :aria-label="`${segment.number} ${segment.title}`"
@@ -252,6 +280,13 @@ function onKeyDown(event: KeyboardEvent): void {
               <span v-for="(tick, index) in scaleTicks" :key="index">{{ tick }}</span>
               <span>{{ formatTime(duration) }} s</span>
             </div>
+            <p
+              v-if="steps.length === 0 && partial"
+              class="timeline-partial-note"
+              data-testid="timeline-partial-note"
+            >
+              {{ t('timeline.partialNote', { count: partial.count, missing: partialMissingText }) }}
+            </p>
           </div>
 
           <div class="dock-meta">
@@ -528,6 +563,28 @@ function onKeyDown(event: KeyboardEvent): void {
 .timeline-segment.is-active {
   border-color: var(--color-accent);
   background: var(--color-accent-subtle);
+}
+
+.timeline-segment.is-partial {
+  border-style: dashed;
+  border-color: var(--color-text-tertiary);
+  background: var(--color-surface-sunken);
+}
+
+.timeline-segment.is-partial .segment-fill {
+  background: var(--color-border-strong);
+  opacity: 0.35;
+}
+
+.timeline-segment.is-partial .segment-index {
+  color: var(--color-text-secondary);
+}
+
+.timeline-partial-note {
+  margin: 0;
+  font-size: 8.5px;
+  line-height: 1.45;
+  color: var(--color-warning);
 }
 
 .segment-fill {

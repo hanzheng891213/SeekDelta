@@ -203,7 +203,7 @@ input[type='number']::-webkit-outer-spin-button {
 
 .workspace {
   display: grid;
-  grid-template-columns: 288px minmax(0, 1fr) 324px;
+  grid-template-columns: 304px minmax(0, 1fr) 352px;
   min-height: 0;
   overflow: hidden;
   background: var(--color-surface);
@@ -221,19 +221,12 @@ input[type='number']::-webkit-outer-spin-button {
   scrollbar-gutter: stable;
 }
 
-/* 桌面端关节点动置顶粘附：场景对象在其下滚动，顶栏背景与底线遮挡滚动内容。 */
+/* 左栏仅保留关节和目标位姿。 */
 .workspace .left-rail > .joint-panel {
-  position: sticky;
-  top: 0;
-  z-index: 3;
   flex: none;
   background: var(--color-surface);
   border-bottom: 1px solid var(--color-border-default);
   box-shadow: 0 8px 12px -10px color-mix(in srgb, var(--color-canvas) 70%, transparent);
-}
-
-.workspace .left-rail > .object-panel {
-  flex: none;
 }
 
 .panel-section {
@@ -702,7 +695,7 @@ input[type='number']::-webkit-outer-spin-button {
     overflow: visible;
   }
 
-  /* 舞台成为主体：紧接顶栏，其后依次是时间轴、IK 检查器与场景/关节面板。 */
+  /* 舞台成为主体：紧接顶栏，其后依次是时间轴、任务面板与关节/目标面板。 */
   .workspace {
     display: contents;
   }
@@ -724,14 +717,8 @@ input[type='number']::-webkit-outer-spin-button {
     scrollbar-gutter: auto;
   }
 
-  /* 移动端取消粘附，并按“场景对象 → 关节点动”排列左栏内容。 */
-  .workspace .left-rail > .object-panel {
-    order: 1;
-  }
-
   .workspace .left-rail > .joint-panel {
     position: static;
-    order: 2;
     border-bottom: 0;
     box-shadow: none;
   }
@@ -1477,7 +1464,7 @@ input[type='number']::-webkit-outer-spin-button {
 
 .stage-workspace-note {
   position: absolute;
-  top: 56px;
+  top: 148px;
   right: 18px;
   z-index: 3;
   display: flex;
@@ -1503,7 +1490,7 @@ input[type='number']::-webkit-outer-spin-button {
 
 @media (max-width: 1024px) {
   .stage-workspace-note {
-    top: 132px;
+    top: 195px;
     right: auto;
     left: 12px;
     max-width: calc(100% - 24px);
@@ -1526,4 +1513,155 @@ input[type='number']::-webkit-outer-spin-button {
   button:active {
     transform: none !important;
   }
+}
+
+.range {
+  display: block;
+  width: 100%;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.joint-range {
+  min-width: 0;
+}
+
+.range:focus-visible {
+  outline: 2px solid var(--color-focus-ring);
+  outline-offset: 2px;
+  border-radius: 1px;
+}
+
+.range::-webkit-slider-runnable-track {
+  width: 100%;
+  height: 3px;
+  border-radius: 0;
+  background: var(--color-border-subtle);
+}
+
+.range::-webkit-slider-thumb {
+  width: 10px;
+  height: 10px;
+  margin-top: -3.5px;
+  -webkit-appearance: none;
+  appearance: none;
+  border: 1px solid var(--color-accent-border);
+  border-radius: 0;
+  background: var(--color-accent);
+  box-shadow: 0 0 0 2px var(--color-surface);
+  transform: rotate(45deg);
+}
+
+.range:hover::-webkit-slider-thumb {
+  border-color: var(--color-accent);
+}
+
+.range::-moz-range-track {
+  height: 3px;
+  background: var(--color-border-subtle);
+}
+
+.range::-moz-range-progress {
+  height: 3px;
+  background: var(--color-accent);
+}
+
+.range::-moz-range-thumb {
+  width: 10px;
+  height: 10px;
+  border: 1px solid var(--color-accent-border);
+  border-radius: 0;
+  background: var(--color-accent);
+  transform: rotate(45deg);
+}
+
+.range:hover::-moz-range-thumb {
+  border-color: var(--color-accent);
+}
+
+
+:lang(zh):is(.eyebrow, .robot-picker-eyebrow, .pose-solve-code) { display: none; }
+.workspace.is-display { grid-template-columns: minmax(0, 1fr); }
+.page-nav, .tool-nav { display: flex; align-items: stretch; }
+.page-nav { align-self: stretch; }
+.tool-nav { flex: none; gap: 2px; background: var(--color-surface-sunken); padding: 3px; }
+.page-nav button, .tool-nav button, .logs-shortcut {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  padding: 0 clamp(8px, 1vw, 18px);
+}
+.tool-nav button { flex: 1; min-height: 32px; padding: 0 6px; }
+.logs-shortcut { min-height: 30px; padding: 0 6px; }
+.page-nav button:hover, .tool-nav button:hover, .logs-shortcut:hover { background: var(--color-surface-hover); color: var(--color-accent); }
+.page-nav [aria-current], .tool-nav [aria-pressed="true"] {
+  color: var(--color-accent);
+  background: var(--color-accent-subtle);
+  border-bottom-color: var(--color-accent);
+}
+.stage-width { position: absolute; z-index: 3; top: 57px; right: 18px; align-items: center; }
+.stage-width output { font: 11px var(--font-mono); color: var(--stage-fg); }
+.stage-width .stage-tool { font-size: 16px; min-width: 30px; padding: 0 6px; }
+.stage-width button:disabled { opacity: .4; cursor: default; }
+
+.work-notice {
+  position: fixed;
+  z-index: 20;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: 142px;
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  width: max-content;
+  max-width: min(460px, 92vw);
+  max-height: 30dvh;
+  overflow: auto;
+  background: var(--color-surface-raised);
+  border: 1px solid var(--color-border-default);
+  border-left: 3px solid var(--notice-color, var(--color-accent));
+  box-shadow: var(--hud-shadow);
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.work-notice[data-tone="danger"] { --notice-color: var(--color-danger); }
+.work-notice[data-tone="warning"] { --notice-color: var(--color-warning); }
+.work-notice[data-tone="success"] { --notice-color: var(--color-success); }
+.work-notice svg { flex: none; color: var(--notice-color, var(--color-accent)); }
+.work-notice button { color: inherit; background: none; border: none; font-size: 18px; cursor: pointer; }
+.panel-scroll select, .panel-scroll select option { background-color: var(--color-surface); color: var(--color-text-primary); }
+.panel-scroll .data-panel h2 { font-size: 14px; }
+.panel-scroll .data-panel :is(button, input, select, textarea, p, li, summary) { font-size: max(11px, 0.72rem); }
+@media (max-width: 1550px) {
+  .topbar .meta-cell { display: none; }
+}
+@media (max-width: 1200px) {
+  .topbar .project-copy, .topbar .topbar-rule { display: none; }
+}
+@media (max-width: 1024px) {
+  .page-nav { order: 3; width: 100%; overflow: auto; }
+  .page-nav button { flex: 1; min-height: 36px; padding: 0 6px; font-size: 11px; }
+  .stage-width { top: 12px; right: 12px; }
+  .work-notice { bottom: 16px; }
+
+}
+@media (max-width: 480px) {
+  .stage-width { top: auto; bottom: 70px; }
+  .page-nav button { padding: 0 4px; }
 }

@@ -8,16 +8,20 @@ import {
   GridHelper,
   HemisphereLight,
   LineBasicMaterial,
+  LineSegments,
   Mesh,
   MeshBasicMaterial,
+  OctahedronGeometry,
   PCFShadowMap,
   PerspectiveCamera,
   PlaneGeometry,
   PMREMGenerator,
   Points,
   PointsMaterial,
+  Quaternion,
   Raycaster,
   Scene,
+  SphereGeometry,
   SRGBColorSpace,
   Vector2,
   Vector3,
@@ -82,7 +86,31 @@ export interface WorkcellSceneOptions {
   workspaceVisible?: boolean
   /** 当前结构化事件的相关对象 ID（源对象 × 目标对象），用于在场景中叠加高亮。 */
   eventHighlightIds?: readonly string[]
+  /** 部分候选的已生成未验证段使用中性色；正常轨迹使用主题轨迹色。 */
+  trajectoryTone?: 'normal' | 'unvalidated'
+  /** V2.0 中断标记：橙色最后有效姿态、红色失败目标（均为世界坐标）。 */
+  diagnosticMarkers?: DiagnosticMarkers | null
+  /** V2.0-4 示教点标记（世界坐标；选中高亮；可点击选回列表）。 */
+  teachPointMarkers?: readonly TeachPointMarker[] | null
+  /** V2.0-2C 位姿预览：黄色目标坐标系 + 可选半透明候选姿态（世界坐标）。 */
+  posePreview?: PosePreviewState | null
   callbacks?: WorkcellSceneCallbacks
+}
+
+export interface DiagnosticMarkers {
+  lastValid?: Vec3 | null
+  failedTarget?: Vec3 | null
+}
+
+export interface TeachPointMarker {
+  id: string
+  position: Vec3
+  selected: boolean
+}
+
+export interface PosePreviewState {
+  target: { position: Vec3; quaternion: Quat } | null
+  candidate: { position: Vec3; quaternion: Quat } | null
 }
 
 export interface CameraPreset {
@@ -419,6 +447,13 @@ export class WorkcellScene {
   private grid: GridHelper | null = null
   private trajectory: TrajectoryRig | null = null
   private trajectoryVisible = false
+  private trajectoryTone: 'normal' | 'unvalidated' = 'normal'
+  private diagnosticMarkerGroup: Group | null = null
+  private lastDiagnosticMarkers: DiagnosticMarkers | null = null
+  private teachPointMarkerGroup: Group | null = null
+  private lastTeachPointMarkers: readonly TeachPointMarker[] | null = null
+  private posePreviewGroup: Group | null = null
+  private lastPosePreview: PosePreviewState | null = null
   private palette: ScenePalette
   private shadowKey = ''
   private visibilityKey = ''
@@ -592,6 +627,7 @@ export class WorkcellScene {
 
     this.applyVisibility(this.visibility)
     this.refreshSelectionOverlay()
+    this.trajectoryTone = options.trajectoryTone ?? 'normal'
     if (options.trajectoryWorldPoints) this.setTrajectory(options.trajectoryWorldPoints)
     this.workspaceVisible = options.workspaceVisible === true
     if (options.workspaceWorldPoints && options.workspaceWorldPoints.length > 0) {
@@ -601,6 +637,9 @@ export class WorkcellScene {
     if (options.eventHighlightIds && options.eventHighlightIds.length > 0) {
       this.setEventHighlight(options.eventHighlightIds)
     }
+    if (options.diagnosticMarkers) this.setDiagnosticMarkers(options.diagnosticMarkers)
+    if (options.teachPointMarkers) this.setTeachPointMarkers(options.teachPointMarkers)
+    if (options.posePreview) this.setPosePreview(options.posePreview)
 
     canvas.addEventListener('pointerdown', this.handlePointerDown, { capture: true, passive: false })
     canvas.addEventListener('pointermove', this.handlePointerMove)
@@ -1129,7 +1168,9 @@ export class WorkcellScene {
       return line
     }
     const halo = buildStroke(this.palette.trajectoryHalo, TRAJECTORY_HALO_WIDTH_PX, 2)
-    const core = buildStroke(this.palette.trajectory, TRAJECTORY_LINE_WIDTH_PX, 3)
+    const coreColor =
+      this.trajectoryTone === 'unvalidated' ? this.palette.trajectoryUnvalidated : this.palette.trajectory
+    const core = buildStroke(coreColor, TRAJECTORY_LINE_WIDTH_PX, 3)
     const group = new Group()
     group.name = 'Planned TCP trajectory'
     group.visible = this.trajectoryVisible
@@ -1141,6 +1182,162 @@ export class WorkcellScene {
   setTrajectoryVisible(visible: boolean): void {
     this.trajectoryVisible = visible
     if (this.trajectory) this.trajectory.group.visible = visible
+    this.markRenderDirty()
+  }
+
+  /** 部分候选（未验证）改用中性色；正常候选使用主题轨迹色。 */
+  setTrajectoryTone(tone: 'normal' | 'unvalidated'): void {
+    if (this.trajectoryTone === tone) return
+    this.trajectoryTone = tone
+    if (this.trajectory) {
+      this.trajectory.core.material.color.set(
+        tone === 'unvalidated' ? this.palette.trajectoryUnvalidated : this.palette.trajectory,
+      )
+      this.markRenderDirty()
+    }
+  }
+
+  /** V2.0 中断标记：橙色 = 最后有效姿态；红色 = 方案中明确写出的失败目标。 */
+  setDiagnosticMarkers(markers: DiagnosticMarkers | null): void {
+    this.lastDiagnosticMarkers = markers
+    if (this.diagnosticMarkerGroup) {
+      this.scene.remove(this.diagnosticMarkerGroup)
+      for (const child of this.diagnosticMarkerGroup.children) {
+        const mesh = child as Mesh
+        mesh.geometry.dispose()
+        ;(mesh.material as MeshBasicMaterial).dispose()
+      }
+      this.diagnosticMarkerGroup = null
+      this.markRenderDirty()
+    }
+    if (!markers) return
+    const group = new Group()
+    group.name = 'V2 interruption markers'
+    const addMarker = (position: Vec3, color: string, name: string, size: number): void => {
+      const geometry = new OctahedronGeometry(size)
+      const material = new MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: 0.96,
+        depthTest: false,
+        depthWrite: false,
+        toneMapped: false,
+      })
+      const marker = new Mesh(geometry, material)
+      marker.name = name
+      marker.position.set(position[0], position[1], position[2])
+      marker.renderOrder = 9
+      marker.raycast = () => undefined
+      group.add(marker)
+    }
+    if (markers.lastValid) addMarker(markers.lastValid, this.palette.lastValid, 'diagnostic-last-valid-marker', 0.028)
+    if (markers.failedTarget) {
+      addMarker(markers.failedTarget, this.palette.failedTarget, 'diagnostic-failed-target-marker', 0.022)
+    }
+    if (group.children.length === 0) return
+    this.scene.add(group)
+    this.diagnosticMarkerGroup = group
+    this.markRenderDirty()
+  }
+
+  /** V2.0-4 示教点标记：未选中用目标黄、选中用选择色并放大；可拾取并回报 `teach:<id>`。 */
+  setTeachPointMarkers(markers: readonly TeachPointMarker[] | null): void {
+    this.lastTeachPointMarkers = markers
+    if (this.teachPointMarkerGroup) {
+      this.scene.remove(this.teachPointMarkerGroup)
+      for (const child of this.teachPointMarkerGroup.children) {
+        const mesh = child as Mesh
+        mesh.geometry.dispose()
+        ;(mesh.material as MeshBasicMaterial).dispose()
+      }
+      this.teachPointMarkerGroup = null
+      this.markRenderDirty()
+    }
+    if (!markers || markers.length === 0) return
+    const group = new Group()
+    group.name = 'V2 teach point markers'
+    for (const marker of markers) {
+      const geometry = new SphereGeometry(marker.selected ? 0.026 : 0.017, 12, 8)
+      const material = new MeshBasicMaterial({
+        color: marker.selected ? this.palette.selection : this.palette.target,
+        transparent: true,
+        opacity: 0.96,
+        depthTest: false,
+        depthWrite: false,
+        toneMapped: false,
+      })
+      const mesh = new Mesh(geometry, material)
+      mesh.name = `teach-point-${marker.id}`
+      mesh.position.set(marker.position[0], marker.position[1], marker.position[2])
+      mesh.renderOrder = 10
+      mesh.userData.selectableId = `teach:${marker.id}`
+      group.add(mesh)
+    }
+    this.scene.add(group)
+    this.teachPointMarkerGroup = group
+    this.markRenderDirty()
+  }
+
+  /**
+   * V2.0-2C 位姿预览：黄色三轴 = 实时目标位置 / 姿态；半透明青色三轴 = 求解后的候选姿态。
+   * 只作视觉预览，不移动机器人本体、不改变评估或执行许可。
+   */
+  setPosePreview(preview: PosePreviewState | null): void {
+    this.lastPosePreview = preview
+    if (this.posePreviewGroup) {
+      this.scene.remove(this.posePreviewGroup)
+      for (const child of this.posePreviewGroup.children) {
+        if (child instanceof LineSegments || child instanceof Mesh) {
+          child.geometry.dispose()
+          ;(child.material as LineBasicMaterial | MeshBasicMaterial).dispose()
+        }
+      }
+      this.posePreviewGroup = null
+      this.markRenderDirty()
+    }
+    if (!preview || (!preview.target && !preview.candidate)) return
+    const group = new Group()
+    group.name = 'V2 pose preview'
+    const addPoseAxes = (
+      pose: { position: Vec3; quaternion: Quat },
+      color: string,
+      opacity: number,
+      size: number,
+    ): void => {
+      const origin = new Vector3(pose.position[0], pose.position[1], pose.position[2])
+      const rotation = new Quaternion(pose.quaternion[0], pose.quaternion[1], pose.quaternion[2], pose.quaternion[3])
+      const positions: number[] = []
+      for (const direction of [[1, 0, 0], [0, 1, 0], [0, 0, 1]] as const) {
+        const end = new Vector3(direction[0], direction[1], direction[2]).applyQuaternion(rotation).multiplyScalar(size).add(origin)
+        positions.push(origin.x, origin.y, origin.z, end.x, end.y, end.z)
+      }
+      const geometry = new BufferGeometry()
+      geometry.setAttribute('position', new Float32BufferAttribute(positions, 3))
+      const material = new LineBasicMaterial({
+        color,
+        transparent: true,
+        opacity,
+        depthTest: false,
+        depthWrite: false,
+        toneMapped: false,
+      })
+      const lines = new LineSegments(geometry, material)
+      lines.renderOrder = 11
+      lines.raycast = () => undefined
+      group.add(lines)
+      const orbit = new Mesh(
+        new SphereGeometry(size * 0.22, 10, 8),
+        new MeshBasicMaterial({ color, transparent: true, opacity, depthTest: false, depthWrite: false, toneMapped: false }),
+      )
+      orbit.position.copy(origin)
+      orbit.renderOrder = 11
+      orbit.raycast = () => undefined
+      group.add(orbit)
+    }
+    if (preview.target) addPoseAxes(preview.target, this.palette.target, 1, 0.07)
+    if (preview.candidate) addPoseAxes(preview.candidate, this.palette.selection, 0.45, 0.1)
+    this.scene.add(group)
+    this.posePreviewGroup = group
     this.markRenderDirty()
   }
 
@@ -1264,9 +1461,14 @@ export class WorkcellScene {
     this.rimLight.color.set(this.palette.stageAccent)
     if (this.trajectory) {
       this.trajectory.halo.material.color.set(this.palette.trajectoryHalo)
-      this.trajectory.core.material.color.set(this.palette.trajectory)
+      this.trajectory.core.material.color.set(
+        this.trajectoryTone === 'unvalidated' ? this.palette.trajectoryUnvalidated : this.palette.trajectory,
+      )
     }
     if (this.workspaceCloud) (this.workspaceCloud.material as PointsMaterial).color.set(this.palette.workspace)
+    if (this.lastDiagnosticMarkers) this.setDiagnosticMarkers(this.lastDiagnosticMarkers)
+    if (this.lastTeachPointMarkers) this.setTeachPointMarkers(this.lastTeachPointMarkers)
+    if (this.lastPosePreview) this.setPosePreview(this.lastPosePreview)
     this.rebuildGrid(this.palette)
     // 标签 / 计数牌贴图通过 SceneMaterials.onRefresh 重绘；阴影贴图随之更新一次。
     this.markShadowDirty()
@@ -1348,6 +1550,9 @@ export class WorkcellScene {
       this.grid = null
     }
     this.disposeTrajectory()
+    this.setDiagnosticMarkers(null)
+    this.setTeachPointMarkers(null)
+    this.setPosePreview(null)
     this.disposeWorkspaceCloud()
     this.materials.dispose()
     this.environmentTexture?.dispose()

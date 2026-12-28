@@ -9,6 +9,9 @@ import type { ThemeName } from '../rendering/palette'
 import {
   WorkcellScene,
   type CameraView,
+  type DiagnosticMarkers,
+  type TeachPointMarker,
+  type PosePreviewState,
   type SceneRay,
   type WorkcellSceneCallbacks,
   type WorkcellSceneOptions,
@@ -48,6 +51,10 @@ const props = withDefaults(
     workspaceWorldPoints?: Vec3[]
     workspaceVisible?: boolean
     eventHighlightIds?: string[]
+    trajectoryTone?: 'normal' | 'unvalidated'
+    diagnosticMarkers?: DiagnosticMarkers | null
+    teachPointMarkers?: readonly TeachPointMarker[] | null
+    posePreview?: PosePreviewState | null
     selectionId: string | null
     selectionInvalid: boolean
     movableIds: string[]
@@ -62,6 +69,10 @@ const props = withDefaults(
     workspaceWorldPoints: () => [],
     workspaceVisible: false,
     eventHighlightIds: () => [],
+    trajectoryTone: 'normal',
+    diagnosticMarkers: null,
+    teachPointMarkers: null,
+    posePreview: null,
   },
 )
 
@@ -118,6 +129,10 @@ onMounted(() => {
       workspaceWorldPoints: props.workspaceWorldPoints.map((point) => [...point] as Vec3),
       workspaceVisible: props.workspaceVisible,
       eventHighlightIds: props.eventHighlightIds,
+      trajectoryTone: props.trajectoryTone,
+      diagnosticMarkers: props.diagnosticMarkers,
+      teachPointMarkers: props.teachPointMarkers,
+      posePreview: props.posePreview,
       labelsVisible: props.labelsVisible,
       containerCount: props.containerCount,
       callbacks,
@@ -194,6 +209,29 @@ watch(
 watch(
   () => props.eventHighlightIds,
   (ids) => scene?.setEventHighlight(ids ?? []),
+  { deep: true },
+)
+
+watch(
+  () => props.trajectoryTone,
+  (tone) => scene?.setTrajectoryTone(tone),
+)
+
+watch(
+  () => props.diagnosticMarkers,
+  (markers) => scene?.setDiagnosticMarkers(markers ?? null),
+  { deep: true },
+)
+
+watch(
+  () => props.teachPointMarkers,
+  (markers) => scene?.setTeachPointMarkers(markers ?? null),
+  { deep: true },
+)
+
+watch(
+  () => props.posePreview,
+  (preview) => scene?.setPosePreview(preview ?? null),
   { deep: true },
 )
 

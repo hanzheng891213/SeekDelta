@@ -283,7 +283,12 @@ export function compileMotionPlan(plan: MotionPlan, context: CompileMotionPlanCo
         joints: [...sample.joints],
         tcp: { position: [...sample.tcp.position] as Vec3, quaternion: [...sample.tcp.quaternion] as Quat },
       })),
-      lastValidPose: lastValidPoseFromSample(last, samples.length - 1, command?.id ?? null),
+      // lastValidPose.stepId 是承载最后一个真实样本的指令（不是失败指令）。
+      lastValidPose: lastValidPoseFromSample(
+        last,
+        samples.length - 1,
+        compSteps[last.stepIndex]?.spec.id ?? command?.id ?? null,
+      ),
       failureIndex: samples.length,
       failureAtTime: last.time,
       nextMissingTime,

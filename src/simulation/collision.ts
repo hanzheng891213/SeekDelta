@@ -22,7 +22,7 @@ export interface OBB {
 
 export interface StaticCollider extends OBB {
   id: string
-  kind: 'table' | 'conveyor' | 'container' | 'bin' | 'pedestal' | 'robotBase'
+  kind: 'table' | 'conveyor' | 'container' | 'bin' | 'pedestal' | 'robotBase' | 'ground'
 }
 
 export interface ArmVolumeLinkFrame {
@@ -59,6 +59,10 @@ export interface ArmCollisionHit {
   source: string
   targetId: string
   targetKind: 'environment' | 'asset' | 'self' | 'carried'
+  /** V2.0-2B：仅指垫接触的指垫角色；其他命中为 null。 */
+  contactRole?: 'fingerPad' | null
+  /** 指垫与 OBB 的 SAT 穿透深度估计（m）；非指垫命中为 null。 */
+  penetrationM?: number | null
 }
 
 export interface CarriedAttachment {
@@ -76,6 +80,11 @@ export interface ArmCollisionOptions {
   staticColliders?: readonly StaticCollider[]
   ignoreArmAssetIds?: readonly string[]
   ignoreGripperAssetIds?: readonly string[]
+  /**
+   * V2.0-2B：只允许指定目标上的指垫接触，且实测 SAT 穿透不超过 toleranceM。
+   * 其他资产 / 其他部位按原规则碰撞；不设置时保持旧行为。
+   */
+  allowFingerPadContact?: { targetId: string; toleranceM: number }
   ignoreStaticIds?: readonly string[]
   carried?: CarriedAttachment
   /** 规划布尔查询找到首个命中即返回；完整诊断保持默认 false。 */
@@ -580,6 +589,41 @@ function convexObbSatOverlaps(volume: ArmVolume, obb: OBB, tolerance = 0.0008): 
   return true
 }
 
+/**
+ * 凸多面体与 OBB 的穿透深度估计（m）：沿 SAT 各候选轴的重叠量最小值。
+ * 0 = 未超过容差（分离或只是接触）。用于 V2.0-2B 接触规则中的“允许间隙 / 穿透容差”测量。
+ */
+export function convexObbPenetrationDepth(volume: ArmVolume, obb: OBB, tolerance = 0.0008): number {
+  const data = convexSatData(volume)
+  const obbBasis = obbAxes(obb)
+  const delta = sub(obb.center, volume.center)
+  let minimumOverlap = Number.POSITIVE_INFINITY
+  const consider = (axis: Vec3): boolean => {
+    let radiusA = 0
+    for (const vertex of volume.vertices) radiusA = Math.max(radiusA, Math.abs(dot(sub(vertex, volume.center), axis)))
+    let radiusB = 0
+    for (let index = 0; index < 3; index += 1) {
+      radiusB += obb.halfExtents[index] * Math.abs(dot(obbBasis[index], axis))
+    }
+    const overlap = radiusA + radiusB - Math.abs(dot(delta, axis))
+    if (overlap <= tolerance) return false
+    if (overlap < minimumOverlap) minimumOverlap = overlap
+    return true
+  }
+  for (const axis of [...data.faceAxes, ...obbBasis]) {
+    if (!consider(axis)) return 0
+  }
+  for (const edge of data.edgeAxes) {
+    for (const basis of obbBasis) {
+      const axis = cross(edge, basis)
+      const length = Math.hypot(...axis)
+      if (length < 1e-10) continue
+      if (!consider(scale(axis, 1 / length))) return 0
+    }
+  }
+  return Number.isFinite(minimumOverlap) ? minimumOverlap : 0
+}
+
 /** 凸多面体（世界系顶点）与 OBB 的 GJK 相交检测。 */
 export function convexOverlapsOBB(volume: ArmVolume, obb: OBB): boolean {
   const obbRadius = Math.hypot(obb.halfExtents[0], obb.halfExtents[1], obb.halfExtents[2])
@@ -673,6 +717,9 @@ export function buildBinColliders(cell: CellDefinition): StaticCollider[] {
 
 /** 作业单元的固定碰撞体：台面、传送带+容器、料箱、机器人安装座。 */
 export function buildStaticColliders(cell: CellDefinition): StaticCollider[] {
+  // V2.0-2A：地面静态碰撞体让落地工件 / 地面评估时机械臂仍受地面阻挡（不穿过地面）。
+  // 物理世界的地面是中心 y=-0.1、半高 0.1（顶面 y=0）的 16 m × 16 m 静态盒，与此一致。
+  const ground = collider('ground', 'ground', [0, -0.1, 0], [16, 0.2, 16])
   const colliders: StaticCollider[] = [
     collider(
       'table',
@@ -682,6 +729,7 @@ export function buildStaticColliders(cell: CellDefinition): StaticCollider[] {
     ),
     ...buildConveyorColliders(cell),
     ...buildBinColliders(cell),
+    ground,
   ]
   const base = cell.robotBase
   colliders.push(
@@ -1611,7 +1659,15 @@ export function inspectArmCollisions(options: ArmCollisionOptions): ArmCollision
       for (const volume of group.volumes) {
         if (volume.id === 'gripper' && volume.contactRole === 'fingerPad' && ignoreGripper.has(asset.id)) continue
         if (volumeHitsOBB(volume, obb)) {
-          hits.push({ source: volume.id, targetId: asset.id, targetKind: 'asset' })
+          const hit: ArmCollisionHit = { source: volume.id, targetId: asset.id, targetKind: 'asset' }
+          if (volume.contactRole === 'fingerPad') {
+            const penetration = convexObbPenetrationDepth(volume, obb)
+            hit.contactRole = 'fingerPad'
+            hit.penetrationM = penetration
+            const allow = options.allowFingerPadContact
+            if (allow && allow.targetId === asset.id && penetration <= allow.toleranceM) continue
+          }
+          hits.push(hit)
           if (options.stopAtFirstHit) return hits
         }
       }

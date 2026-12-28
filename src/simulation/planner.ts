@@ -59,6 +59,17 @@ import {
   type ValidationViolationCode,
 } from './resultContract'
 import { getSupportSurfaces, isSupportedRestPose } from './support'
+import { evaluateSupportContact, SUPPORT_CONTACT_RULE_VERSION } from '../domain/supportContactRules'
+import type { WorkpieceRuntimeState } from '../domain/workpieceRuntime'
+import { searchBoxGraspCandidates, type GraspCandidateSearch } from './graspStrategies'
+import type { ManualGraspTeaching } from '../domain/manualGraspTeaching'
+import {
+  CONTACT_RULES,
+  CONTACT_RULE_VERSION,
+  isAllowedFingerPadContact,
+  recordAcceptedContact,
+} from './contactRules'
+import type { AcceptedContactSummary } from './resultContract'
 
 export type PlanFailureCode =
   | 'no-workpiece'
@@ -78,6 +89,8 @@ export type PlanFailureCode =
   | 'scene-changed'
   | 'worker-failed'
   | 'workpiece-collected'
+  | 'workpiece-not-stable'
+  | 'workpiece-out-of-bounds'
 
 export interface PlanFailure {
   code: PlanFailureCode
@@ -119,6 +132,18 @@ export interface PlanRequest {
    * 仅用于受控实验；MoveL 连续逆解保持 120 次不变。必须为非负整数，否则返回 invalid-start。
    */
   ikMaxIterations?: number
+  /**
+   * V2.0-2A：活动工件的运行时状态（运动 / 越界）。仅用于静态抓取前置门禁；
+   * 缺省视为旧调用方没有该信息，保持原有行为。
+   */
+  assetStates?: Record<string, Pick<WorkpieceRuntimeState, 'motion' | 'outOfBounds'>>
+  /**
+   * V2.0 G04：人工示教抓取（手动给定开度 / 夹持姿态 / 接近方向）。作为优先候选进入与自动候选
+   * 完全相同的 IK、接近 / 脱离碰撞与整体验证；不绕过任何检查，失败时同样回退到自动候选。
+   */
+  manualGrasp?: ManualGraspTeaching | null
+  /** 仅使用 manualGrasp 候选（不回退自动候选），用于受控失败对照。 */
+  manualGraspOnly?: boolean
 }
 
 export type PlanResult = { ok: true; sequence: CompiledSequence } | { ok: false; error: PlanFailure }
@@ -332,8 +357,16 @@ function createPhaseChecker(
       staticColliders,
       ignoreStaticIds: ['robot-base'],
     }
-    if (phase === 'beforeGrip' || phase === 'manual') {
+    if (phase === 'manual') {
       return { ...common, aperture: 1, assets: [active, ...otherAssets], ignoreGripperAssetIds: [active.id] }
+    }
+    if (phase === 'beforeGrip') {
+      return {
+        ...common,
+        aperture: 1,
+        assets: [active, ...otherAssets],
+        allowFingerPadContact: { targetId: active.id, toleranceM: CONTACT_RULES.penetrationToleranceM },
+      }
     }
     if (phase === 'carry') {
       return {
@@ -349,7 +382,7 @@ function createPhaseChecker(
         ...common,
         aperture: 1,
         assets: [placedActive, ...otherAssets],
-        ignoreGripperAssetIds: [active.id],
+        allowFingerPadContact: { targetId: active.id, toleranceM: CONTACT_RULES.penetrationToleranceM },
       }
     }
     return { ...common, aperture: 1, assets: [placedActive, ...otherAssets] }
@@ -1299,6 +1332,7 @@ function baseValidationChecks(
     maxSubstepAngleRad: VALIDATION_SUBSTEP_MAX_JOINT_RAD,
     maxSubstepLinearM: VALIDATION_SUBSTEP_MAX_LINEAR_M,
     contactToleranceM: VALIDATION_CONTACT_TOLERANCE_M,
+    contactRulesVersion: CONTACT_RULE_VERSION,
     collisionModel: VALIDATION_COLLISION_MODEL,
     jointLimitsChecked: true,
     activeWorkpieceId: activeWorkpieceId.length > 0 ? activeWorkpieceId : null,
@@ -1345,6 +1379,7 @@ export function validateCompiledSequence(options: SequenceValidationOptions): Se
   const staticColliderIds = staticColliders.map((collider) => collider.id)
   const failures: string[] = []
   const violations: ValidationViolation[] = []
+  const acceptedContacts = new Map<string, AcceptedContactSummary>()
 
   const build = (samplesChecked: number, substepsChecked: number, checksNotes: readonly string[] = []): SequenceValidationResult => {
     const ok = violations.length === 0
@@ -1367,6 +1402,14 @@ export function validateCompiledSequence(options: SequenceValidationOptions): Se
         substepsChecked,
         checksNotes,
       ),
+      ...(acceptedContacts.size
+        ? {
+            acceptedContacts: [...acceptedContacts.values()].map((contact) => ({
+              ...contact,
+              stepIds: [...contact.stepIds],
+            })),
+          }
+        : {}),
     }
   }
 
@@ -1424,6 +1467,16 @@ export function validateCompiledSequence(options: SequenceValidationOptions): Se
   const releaseStepIndex = sequence.steps.findIndex(
     (step) => step.spec.kind === 'Gripper' && step.spec.endWorkpieceState === 'placed',
   )
+  // V2.0 G09：放置后的支撑接触判定（合法支撑只记 notes；过量穿透等记 violation）。
+  // 目标位姿的 OBB 与支撑面在整个序列中不变，预计算一次。
+  const targetSupportContact =
+    releaseStepIndex >= 0
+      ? evaluateSupportContact({
+          obb: makeOBB(options.target.position, assetDefinition(active.kind).dims, options.target.quaternion),
+          surfaces: getSupportSurfaces(cell, otherAssets),
+        })
+      : null
+  let supportViolationRecorded = false
   const classify = (stepIndex: number, workpiece: WorkpieceState): ValidationPhase => {
     if (gripStepIndex >= 0 && stepIndex <= gripStepIndex) return 'beforeGrip'
     if (releaseStepIndex >= 0 && stepIndex < releaseStepIndex) return 'carry'
@@ -1481,7 +1534,6 @@ export function validateCompiledSequence(options: SequenceValidationOptions): Se
         joints: ctx.joints,
         aperture: ctx.aperture,
         assets: [active, ...otherAssets],
-        ignoreGripperAssetIds: [active.id],
       }
     } else if (phase === 'carry') {
       if (!attachment) {
@@ -1502,18 +1554,35 @@ export function validateCompiledSequence(options: SequenceValidationOptions): Se
         joints: ctx.joints,
         aperture: ctx.aperture,
         assets: [placedActive, ...otherAssets],
-        ignoreGripperAssetIds: [active.id],
       }
     } else {
       check = { ...base, joints: ctx.joints, aperture: ctx.aperture, assets: [placedActive, ...otherAssets] }
     }
     for (const hit of inspectArmCollisions(check)) {
+      // V2.0-2B：指垫不再整对免检。只允许 beforeGrip / afterRelease 阶段、
+      // 指垫 × 目标且实测 SAT 穿透 ≤ 4.5 mm 的接触（指垫名义嵌入测得上界）；
+      // 其他命中与超出容差的穿透仍记 violation。
+      if (isAllowedFingerPadContact(hit, phase, active.id, CONTACT_RULES)) {
+        recordAcceptedContact(acceptedContacts, phase, hit, ctx.stepId, ctx.time, CONTACT_RULES)
+        continue
+      }
       recordViolation(
         make('collision', `${ctx.label} ${hit.source}×${hit.targetId} (${hit.targetKind})`, {
           source: hit.source,
           targetId: hit.targetId,
           targetKind: hit.targetKind,
         }),
+      )
+    }
+    if (targetSupportContact?.violation && (phase === 'afterRelease' || phase === 'final') && !supportViolationRecorded) {
+      supportViolationRecorded = true
+      const gapMm = targetSupportContact.gapM === null ? 'null' : (targetSupportContact.gapM * 1000).toFixed(3)
+      recordViolation(
+        make(
+          'support-contact',
+          `${ctx.label} 支撑接触违反：${targetSupportContact.decision}（支撑 ${targetSupportContact.supportId ?? '无'}，gap ${gapMm} mm，穿透 ${(targetSupportContact.penetrationM * 1000).toFixed(3)} mm，容差 ${(targetSupportContact.toleranceM * 1000).toFixed(3)} mm，面积 ${targetSupportContact.contactAreaM2.toFixed(5)} m²，规则 ${SUPPORT_CONTACT_RULE_VERSION}）`,
+          { targetId: targetSupportContact.supportId, targetKind: targetSupportContact.supportKind },
+        ),
       )
     }
   }
@@ -1594,6 +1663,12 @@ export function validateCompiledSequence(options: SequenceValidationOptions): Se
       : violations.length > 0
         ? ['样本级均安全；已对相邻样本执行自适应子步细扫并保留全部子步级违例。']
         : ['样本与自适应子步检查均通过。']
+  if (targetSupportContact) {
+    const gapText = targetSupportContact.gapM === null ? '—' : `${(targetSupportContact.gapM * 1000).toFixed(3)} mm`
+    notes.push(
+      `支撑接触判定（${targetSupportContact.ruleVersion}）：${targetSupportContact.decision}；支撑 ${targetSupportContact.supportId ?? '—'}；gap ${gapText}；穿透 ${(targetSupportContact.penetrationM * 1000).toFixed(3)} mm；面积 ${targetSupportContact.contactAreaM2.toFixed(5)} m²；容差 ${(targetSupportContact.toleranceM * 1000).toFixed(3)} mm。`,
+    )
+  }
   return build(samples.length, substeps, notes)
 }
 
@@ -1693,6 +1768,7 @@ interface PreparedWorkcellTask {
   returnPath: number[][]
   relatedBase: RelatedObjectRef[]
   searchAttempts: SearchDiagnostic[]
+  graspSearch: GraspCandidateSearch | null
 }
 
 type PreparedWorkcellTaskResult =
@@ -1700,7 +1776,7 @@ type PreparedWorkcellTaskResult =
   | { ok: false; error: PlanFailure }
 
 export type TaskMotionPlanResult =
-  | { ok: true; plan: MotionPlan }
+  | { ok: true; plan: MotionPlan; searchAttempts: SearchDiagnostic[]; graspSearch: GraspCandidateSearch | null }
   | { ok: false; error: PlanFailure }
 
 function clonePoseTuple(pose: Pose): Pose {
@@ -1827,7 +1903,12 @@ function buildTaskMotionPlan(task: PreparedWorkcellTask): MotionPlan {
 export function planWorkcellMotionPlan(request: PlanRequest): TaskMotionPlanResult {
   const prepared = prepareWorkcellTask(request)
   if (!prepared.ok) return prepared
-  return { ok: true, plan: buildTaskMotionPlan(prepared.task) }
+  return {
+    ok: true,
+    plan: buildTaskMotionPlan(prepared.task),
+    searchAttempts: prepared.task.searchAttempts.map((item) => ({ ...item })),
+    graspSearch: prepared.task.graspSearch,
+  }
 }
 
 /**
@@ -1961,12 +2042,41 @@ function prepareWorkcellTask(request: PlanRequest): PreparedWorkcellTaskResult {
   if (!active || active.category !== 'workpiece') {
     return { ok: false, error: inputFailure('no-workpiece', 'no-active-workpiece', '当前工作台上没有可抓取的活动工件') }
   }
-  if (uprightCosine(active.quaternion) < 0.97) {
+  const activeRuntime = request.assetStates?.[active.id]
+  if (activeRuntime?.outOfBounds) {
+    const wording = `活动工件已越界（${activeRuntime.outOfBounds.reason}），不作为正常抓取目标`
+    const failure = inputFailure('workpiece-out-of-bounds', 'workpiece-out-of-bounds', wording, {
+      objectId: active.id,
+      relatedObjects: [workpieceRelated(active)],
+      notes: ['越界后停止该对象继续积分，保留 ID 与最后状态；不能正常抓取。'],
+    })
+    if (failure.diagnostics) failure.diagnostics.wording = wording
     return {
       ok: false,
-      error: inputFailure('workpiece-not-upright', 'workpiece-not-upright', `${active.code} 已倾倒，夹爪无法以工具朝下姿态抓取`, {
+      error: failure,
+    }
+  }
+  if (activeRuntime && activeRuntime.motion !== 'resting') {
+    const wording = `活动工件仍在运动（${activeRuntime.motion}），等待稳定后再评估`
+    const failure = inputFailure('workpiece-not-stable', 'workpiece-not-stable', wording, {
+      objectId: active.id,
+      relatedObjects: [workpieceRelated(active)],
+      notes: ['等待稳定不是永久拒绝；静止后同一工件可重新评估。'],
+    })
+    if (failure.diagnostics) failure.diagnostics.wording = wording
+    return {
+      ok: false,
+      error: failure,
+    }
+  }
+  const standardUpright = uprightCosine(active.quaternion) >= 0.97
+  if (!standardUpright && assetDefinition(active.kind).shape !== 'box') {
+    return {
+      ok: false,
+      error: inputFailure('workpiece-not-upright', 'workpiece-not-upright', `${active.code} 已倾倒，当前有限抓取策略仅支持长方体；需要人工示教`, {
         objectId: active.id,
         relatedObjects: [workpieceRelated(active)],
+        notes: ['标准竖直策略仅用于正放工件；其他形状无适配策略时提示人工示教，不冒充无解。'],
       }),
     }
   }
@@ -1978,8 +2088,8 @@ function prepareWorkcellTask(request: PlanRequest): PreparedWorkcellTaskResult {
   }
 
   const definition = assetDefinition(active.kind)
-  const gripAperture = gripperApertureForWidth(robot, definition.gripWidth)
-  if (gripAperture === null) {
+  let gripAperture = gripperApertureForWidth(robot, definition.gripWidth)
+  if (standardUpright && gripAperture === null) {
     return {
       ok: false,
       error: inputFailure(
@@ -1990,6 +2100,8 @@ function prepareWorkcellTask(request: PlanRequest): PreparedWorkcellTaskResult {
       ),
     }
   }
+  // 非正放长方体：候选循环会按实际夹持对面的宽度重算开度；这里只是占位。
+  if (gripAperture === null) gripAperture = 0.5
 
   const requestedTargetYaw = yawOfQuaternion(request.target.quaternion)
   const orientations = resolveTaskOrientations(robot, cell, active, request.target.position, requestedTargetYaw)
@@ -1998,8 +2110,8 @@ function prepareWorkcellTask(request: PlanRequest): PreparedWorkcellTaskResult {
     robot.orientationMode === 'yaw-coupled'
       ? yawQuaternion(orientations.targetObjectYaw)
       : quatToTuple(quatFromTuple(request.target.quaternion))
-  const qToolPick = toolDownQuaternion(orientations.pickToolYaw)
-  const qToolPlace = toolDownQuaternion(orientations.placeToolYaw)
+  let qToolPick = toolDownQuaternion(orientations.pickToolYaw)
+  let qToolPlace = toolDownQuaternion(orientations.placeToolYaw)
   const qObjectPick = quatToTuple(quatFromTuple(active.quaternion))
 
   const otherAssets = stateAssets.filter((item) => item.id !== active.id)
@@ -2010,17 +2122,30 @@ function prepareWorkcellTask(request: PlanRequest): PreparedWorkcellTaskResult {
   }
   const targetObb: OBB = makeOBB(request.target.position, definition.dims, targetQuaternion)
   const supportsAtTarget = getSupportSurfaces(cell, otherAssets)
-  if (!isSupportedRestPose(targetObb, supportsAtTarget)) {
+  // V2.0 G09：规划与验证共用支撑接触规则（合法支撑 / 容差内间隙允许；过量穿透 / 无支撑拒绝）。
+  const targetSupportContact = evaluateSupportContact({ obb: targetObb, surfaces: supportsAtTarget })
+  const supportRejectedByRule =
+    targetSupportContact.violation ||
+    targetSupportContact.decision === 'no-contact' ||
+    targetSupportContact.decision === 'unsupported'
+  if (!isSupportedRestPose(targetObb, supportsAtTarget) || supportRejectedByRule) {
+    const gapMm = targetSupportContact.gapM === null ? '—' : (targetSupportContact.gapM * 1000).toFixed(3)
     return {
       ok: false,
       error: inputFailure(
         'target-unsupported',
         'target-not-supported',
-        `${active.code} 在目标位置的四角未获得同一高度支撑`,
+        targetSupportContact.violation
+          ? `${active.code} 在目标位置支撑接触违反：${targetSupportContact.decision}（gap ${gapMm} mm，穿透 ${(targetSupportContact.penetrationM * 1000).toFixed(3)} mm，容差 ${(targetSupportContact.toleranceM * 1000).toFixed(3)} mm，规则 ${targetSupportContact.ruleVersion}）`
+          : `${active.code} 在目标位置的四角未获得同一高度支撑`,
         {
           objectId: active.id,
           relatedObjects: [workpieceRelated(active), ...obstacleRelated(request.obstacles)],
-          notes: ['目标位姿未被场景支撑面支持，属于前置条件不满足；未进入 IK/路径搜索。'],
+          notes: [
+            targetSupportContact.violation
+              ? `目标位姿支撑接触判定 ${targetSupportContact.decision}（gap ${gapMm} mm）；规划与验证共用规则 ${targetSupportContact.ruleVersion}，属前置条件不满足，未进入 IK/路径搜索。`
+              : '目标位姿未被场景支撑面支持，属于前置条件不满足；未进入 IK/路径搜索。',
+          ],
         },
       ),
     }
@@ -2054,14 +2179,14 @@ function prepareWorkcellTask(request: PlanRequest): PreparedWorkcellTaskResult {
   }
 
   const staticColliders = buildStaticColliders(cell)
-  const attachment: CarriedAttachment = {
+  let attachment: CarriedAttachment = {
     instance: active,
     pickToolQuaternion: qToolPick,
     pickObjectQuaternion: qObjectPick,
   }
 
   const beforeGrip = createPhaseChecker('beforeGrip', robot, cell, staticColliders, otherAssets, active, placedActive, 1)
-  const carry = createPhaseChecker('carry', robot, cell, staticColliders, otherAssets, active, placedActive, gripAperture, attachment)
+  let carry = createPhaseChecker('carry', robot, cell, staticColliders, otherAssets, active, placedActive, gripAperture, attachment)
   const afterRelease = createPhaseChecker('afterRelease', robot, cell, staticColliders, otherAssets, active, placedActive, 1)
   const finalChecker = createPhaseChecker('final', robot, cell, staticColliders, otherAssets, active, placedActive, 1)
 
@@ -2094,88 +2219,241 @@ function prepareWorkcellTask(request: PlanRequest): PreparedWorkcellTaskResult {
   let qPickAbove: number[] | null = null
   let qPick: number[] | null = null
   let pickFailure: PlanFailure | null = null
-  for (const clearance of APPROACH_CLEARANCES) {
+  let graspSearch: GraspCandidateSearch | null = null
+  const graspAttemptLog: Array<{ candidateId: string; order: number; outcome: string; detail: string }> = []
+
+  interface PickAttempt {
+    candidateId: string | null
+    order: number
+    toolQuaternion: Quat
+    graspPosition: Vec3
+    approachDir: Vec3
+    clearance: number
+    aperture: number
+    label: string
+  }
+  const pickPlan: PickAttempt[] = []
+  if (request.manualGrasp) {
+    const teaching = request.manualGrasp
+    const clearances = teaching.clearance !== undefined ? [teaching.clearance] : APPROACH_CLEARANCES
+    for (const clearance of clearances) {
+      pickPlan.push({
+        candidateId: teaching.id,
+        order: -100,
+        toolQuaternion: teaching.toolQuaternion,
+        graspPosition: teaching.graspPosition ?? active.position,
+        approachDir: teaching.approachDir ?? [0, 1, 0],
+        clearance,
+        aperture: teaching.aperture,
+        label: `人工示教 ${teaching.label ?? teaching.id} · +${Math.round(clearance * 1000)} mm`,
+      })
+    }
+  }
+  if (standardUpright) {
+    for (const clearance of APPROACH_CLEARANCES) {
+      pickPlan.push({
+        candidateId: null,
+        order: 0,
+        toolQuaternion: qToolPick,
+        graspPosition: active.position,
+        approachDir: [0, 1, 0],
+        clearance,
+        aperture: gripAperture,
+        label: `标准竖直 · 上方 +${Math.round(clearance * 1000)} mm`,
+      })
+    }
+  } else {
+    graspSearch = searchBoxGraspCandidates({ robot, active })
+    for (const candidate of graspSearch.candidates) {
+      for (const clearance of APPROACH_CLEARANCES) {
+        pickPlan.push({
+          candidateId: candidate.id,
+          order: candidate.order,
+          toolQuaternion: candidate.toolQuaternion,
+          graspPosition: candidate.graspPosition,
+          approachDir: candidate.approachDir,
+          clearance,
+          aperture: candidate.aperture,
+          label: `${candidate.strategy} ${candidate.id} · +${Math.round(clearance * 1000)} mm`,
+        })
+      }
+    }
+    if (pickPlan.length === 0) {
+      return {
+        ok: false,
+        error: inputFailure(
+          'workpiece-not-upright',
+          'no-finite-grasp-candidate',
+          `${active.code} 已倾倒，有限抓取候选为空：当前姿态 / 开度没有可用夹持对面或接近方向；需要人工示教`,
+          {
+            objectId: active.id,
+            relatedObjects: [workpieceRelated(active)],
+            notes: [
+              ...graspSearch.notes,
+              ...graspSearch.rejections.slice(0, 4).map((item) => item.reason),
+            ],
+          },
+        ),
+      }
+    }
+  }
+
+  if (request.manualGraspOnly) {
+    // 受控对照：只保留人工示教候选，不回退到标准 / 有限自动候选。
+    const manualId = request.manualGrasp?.id
+    const manualEntries = manualId ? pickPlan.filter((item) => item.candidateId === manualId) : []
+    pickPlan.splice(0, pickPlan.length, ...manualEntries)
+  }
+
+  for (const attempt of pickPlan) {
+    const candidateAttachment: CarriedAttachment = {
+      instance: active,
+      pickToolQuaternion: attempt.toolQuaternion,
+      pickObjectQuaternion: qObjectPick,
+    }
+    const candidateCarry = createPhaseChecker(
+      'carry',
+      robot,
+      cell,
+      staticColliders,
+      otherAssets,
+      active,
+      placedActive,
+      attempt.aperture,
+      candidateAttachment,
+    )
+    const abovePosition: Vec3 = [
+      attempt.graspPosition[0] + attempt.approachDir[0] * attempt.clearance,
+      attempt.graspPosition[1] + attempt.approachDir[1] * attempt.clearance,
+      attempt.graspPosition[2] + attempt.approachDir[2] * attempt.clearance,
+    ]
+    const attemptId = attempt.candidateId ?? 'standard-upright'
+    const logAttempt = (outcome: string, detail = ''): void => {
+      graspAttemptLog.push({ candidateId: attemptId, order: attempt.order, outcome, detail })
+    }
     const above = solveAtPose(
       robot,
       cell,
-      [active.position[0], active.position[1] + clearance, active.position[2]],
-      qToolPick,
+      abovePosition,
+      attempt.toolQuaternion,
       beforeGrip,
       [startJoints],
       home,
-      `取件上方 +${Math.round(clearance * 1000)} mm`,
+      `取件上方 ${attempt.label}`,
       'pick-unreachable',
       { ikMaxIterations, poseKind: 'pick-above', relatedObjects: relatedBase },
     )
     if (!above.ok) {
       pickAttempts.push(above.ik)
       pickFailure = above.failure
+      logAttempt('ik-above-failed', above.failure.detail)
       continue
     }
     const grasp = solveAtPose(
       robot,
       cell,
-      active.position,
-      qToolPick,
+      attempt.graspPosition,
+      attempt.toolQuaternion,
       beforeGrip,
       [above.solution.joints],
       home,
-      '取件夹持位',
+      `取件夹持位 ${attempt.label}`,
       'pick-unreachable',
       { ikMaxIterations, poseKind: 'pick-grasp', relatedObjects: relatedBase },
     )
     if (!grasp.ok) {
       pickAttempts.push(grasp.ik)
       pickFailure = grasp.failure
+      logAttempt('ik-grasp-failed', grasp.failure.detail)
       continue
     }
     if (!segmentFree(beforeGrip, above.solution.joints, grasp.solution.joints, 0.006)) {
       pickFailure = buildSegmentFailure(
         'pick-approach',
-        `取件下降段 +${clearance.toFixed(2)} m 与场景碰撞`,
+        `取件接近段（${attempt.label}）与场景碰撞`,
         relatedBase,
-        '当前规划条件下未找到无碰撞的取件下降段（不构成全局无解证明）',
+        '当前规划条件下未找到无碰撞的取件接近段（不构成全局无解证明）',
       )
+      logAttempt('approach-collision', pickFailure.detail)
       continue
     }
     if (
-      !carry.free(grasp.solution.joints) ||
-      !carry.free(above.solution.joints) ||
-      !segmentFree(carry, grasp.solution.joints, above.solution.joints, 0.006)
+      !candidateCarry.free(grasp.solution.joints) ||
+      !candidateCarry.free(above.solution.joints) ||
+      !segmentFree(candidateCarry, grasp.solution.joints, above.solution.joints, 0.006)
     ) {
-      const hits = carry.hits(grasp.solution.joints)
+      const hits = candidateCarry.hits(grasp.solution.joints)
       pickFailure = buildSegmentFailure(
         'pick-lift',
-        `夹持抬升段受碰撞阻挡：${describeHits(hits) || '路径碰撞'}`,
+        `夹持抬升段（${attempt.label}）受碰撞阻挡：${describeHits(hits) || '路径碰撞'}`,
         dedupeRelatedObjects([...relatedBase, ...hitsRelated(hits)]),
         '当前规划条件下未找到无碰撞的夹持抬升段（不构成全局无解证明）',
       )
+      logAttempt('lift-collision', pickFailure.detail)
       continue
     }
     qPickAbove = above.solution.joints
     qPick = grasp.solution.joints
+    if (attempt.candidateId) {
+      qToolPick = attempt.toolQuaternion
+      gripAperture = attempt.aperture
+      attachment = candidateAttachment
+      carry = candidateCarry
+      // 侧向抓取后：targetQ = qToolPlace × (qToolPick⁻¹ × qObjectPick)
+      qToolPlace = quatToTuple(
+        quatFromTuple(targetQuaternion)
+          .multiply(quatFromTuple(qObjectPick).invert())
+          .multiply(quatFromTuple(attempt.toolQuaternion)),
+      )
+      // V2.0 G04 手动示教：允许人工给定放置工具姿态（如恢复为默认 toolDown），仍需通过放置 IK / 碰撞 / 验证。
+      if (
+        request.manualGrasp &&
+        attempt.candidateId === request.manualGrasp.id &&
+        request.manualGrasp.placeToolQuaternion
+      ) {
+        qToolPlace = [...request.manualGrasp.placeToolQuaternion] as Quat
+      }
+    }
+    logAttempt('selected', attempt.label)
     break
   }
+  if (graspSearch) graspSearch = { ...graspSearch, attempts: graspAttemptLog }
   if (!qPickAbove || !qPick) {
+    if (graspSearch && pickFailure?.diagnostics) {
+      pickFailure.diagnostics.notes.push(
+        `有限抓取候选：枚举 ${graspSearch.candidates.length} 个、尝试 ${graspAttemptLog.length} 次、选中 0；前序结果：${graspAttemptLog
+          .slice(0, 4)
+          .map((item) => `${item.candidateId}(${item.outcome})`)
+          .join(' → ')}`,
+      )
+    }
     if (pickFailure && pickFailure.code !== 'pick-unreachable') {
       // 非 IK 失败（接近/抬升段碰撞）：保留该失败分类，同时附上此前已累计的 IK 尝试摘要。
       if (pickFailure.diagnostics) pickFailure.diagnostics.ikAttempts = summarizeIkAttempts(pickAttempts)
       return { ok: false, error: pickFailure }
     }
-    return {
-      ok: false,
-      error: finalizeIkFamilyFailure({
-        task: 'pick',
-        robot,
-        cell,
-        worldPosition: active.position,
-        toolQuaternion: qToolPick,
-        code: 'pick-unreachable',
-        fallback: pickFailure,
-        attempts: pickAttempts,
-        relatedObjects: relatedBase,
-      }),
+    const pickIkFailure = finalizeIkFamilyFailure({
+      task: 'pick',
+      robot,
+      cell,
+      worldPosition: active.position,
+      toolQuaternion: qToolPick,
+      code: 'pick-unreachable',
+      fallback: pickFailure,
+      attempts: pickAttempts,
+      relatedObjects: relatedBase,
+    })
+    if (graspSearch && pickIkFailure.diagnostics) {
+      const outcomeCounts: Record<string, number> = {}
+      for (const item of graspAttemptLog) outcomeCounts[item.outcome] = (outcomeCounts[item.outcome] ?? 0) + 1
+      pickIkFailure.diagnostics.notes.push(
+        `有限抓取候选：枚举 ${graspSearch.candidates.length} 个、尝试 ${graspAttemptLog.length} 次、选中 0；结果计数 ${JSON.stringify(outcomeCounts)}；前序：${graspAttemptLog
+          .slice(0, 4)
+          .map((item) => `${item.candidateId}(${item.outcome})`)
+          .join(' → ')}`,
+      )
     }
+    return { ok: false, error: pickIkFailure }
   }
 
   const placeAttempts: IkDiagnostic[] = []
@@ -2252,24 +2530,29 @@ function prepareWorkcellTask(request: PlanRequest): PreparedWorkcellTaskResult {
     break
   }
   if (!qPlaceAbove || !qPlace) {
+    const noteForPlace = graspSearch
+      ? `有限抓取候选：已选中 ${graspAttemptLog.find((item) => item.outcome === 'selected')?.candidateId ?? '—'}（抓取阶段通过），放置阶段未通过；放置失败与抓取候选独立。`
+      : null
     if (placeFailure && placeFailure.code !== 'place-unreachable') {
-      if (placeFailure.diagnostics) placeFailure.diagnostics.ikAttempts = summarizeIkAttempts(placeAttempts)
+      if (placeFailure.diagnostics) {
+        placeFailure.diagnostics.ikAttempts = summarizeIkAttempts(placeAttempts)
+        if (noteForPlace) placeFailure.diagnostics.notes.push(noteForPlace)
+      }
       return { ok: false, error: placeFailure }
     }
-    return {
-      ok: false,
-      error: finalizeIkFamilyFailure({
-        task: 'place',
-        robot,
-        cell,
-        worldPosition: request.target.position,
-        toolQuaternion: qToolPlace,
-        code: 'place-unreachable',
-        fallback: placeFailure,
-        attempts: placeAttempts,
-        relatedObjects: relatedBase,
-      }),
-    }
+    const placeIkFailure = finalizeIkFamilyFailure({
+      task: 'place',
+      robot,
+      cell,
+      worldPosition: request.target.position,
+      toolQuaternion: qToolPlace,
+      code: 'place-unreachable',
+      fallback: placeFailure,
+      attempts: placeAttempts,
+      relatedObjects: relatedBase,
+    })
+    if (noteForPlace && placeIkFailure.diagnostics) placeIkFailure.diagnostics.notes.push(noteForPlace)
+    return { ok: false, error: placeIkFailure }
   }
 
   const searchAttempts: SearchDiagnostic[] = []
@@ -2336,6 +2619,7 @@ function prepareWorkcellTask(request: PlanRequest): PreparedWorkcellTaskResult {
       returnPath: returnSearch.path,
       relatedBase,
       searchAttempts: searchAttempts.map((item) => ({ ...item })),
+      graspSearch,
     },
   }
 }

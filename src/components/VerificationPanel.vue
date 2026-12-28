@@ -1,8 +1,15 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import type { MotionPlan } from '../domain/motionPlan'
 import { motionPlanCommandCounts } from '../domain/motionPlan'
+import type {
+  PlanLibraryEntry,
+  PlanLibraryState,
+  PlanReviewRecord,
+} from '../domain/planLibrary'
+import { planFingerprint } from '../domain/planLibrary'
 import { useI18n, type MessageKey } from '../i18n/messages'
+import type { InterruptionInfo } from '../composables/useWorkcell'
 import type { CandidateEvaluation, ValidationEvent } from '../simulation/resultContract'
 import UiIcon from './UiIcon.vue'
 
@@ -15,6 +22,16 @@ const props = defineProps<{
   diagnosticReplayAvailable: boolean
   autoSolveEnabled: boolean
   canRevalidate: boolean
+  planLibrary?: PlanLibraryState
+  reviewPlan?: MotionPlan | null
+  reviewPlanEntry?: PlanLibraryEntry | null
+  reviewBlockedCode?: string | null
+  sceneRevision?: number
+  robotId?: string
+  latestReview?: PlanReviewRecord | null
+  latestReviewRecord?: PlanReviewRecord | null
+  interruption?: InterruptionInfo | null
+  failedTargetWorld?: [number, number, number] | null
 }>()
 
 const emit = defineEmits<{
@@ -23,9 +40,14 @@ const emit = defineEmits<{
   (event: 'locate-partial-end'): void
   (event: 'update:auto-solve', value: boolean): void
   (event: 'revalidate'): void
+  (event: 'select-review-plan', id: string | null): void
+  (event: 'designate-baseline', id: string | null): void
+  (event: 'adopt-working', id: string | null): void
 }>()
 
 const { t } = useI18n()
+
+const failedTargetPinned = ref(false)
 
 const generation = computed(() => props.evaluation?.candidate.generation ?? 'none')
 const validationStatus = computed(() => props.evaluation?.validation.status ?? 'not-validated')
@@ -35,6 +57,77 @@ const permit = computed(() => props.evaluation?.permit.normalExecution === true)
 const generationLabel = computed(() => t(`verify.generation.${generation.value}` as MessageKey))
 const validationLabel = computed(() => t(`verify.validation.${validationStatus.value}` as MessageKey))
 const replayLabel = computed(() => t(`verify.replay.${replay.value}` as MessageKey))
+
+const library = computed<PlanLibraryState>(
+  () => props.planLibrary ?? { entries: [], baselineId: null, workingId: null, reviewId: null },
+)
+const entries = computed<PlanLibraryEntry[]>(() => library.value.entries)
+const baselineEntry = computed<PlanLibraryEntry | null>(
+  () => entries.value.find((entry) => entry.id === library.value.baselineId) ?? null,
+)
+const workingEntry = computed<PlanLibraryEntry | null>(
+  () => entries.value.find((entry) => entry.id === library.value.workingId) ?? null,
+)
+const reviewBlockedText = computed(() =>
+  props.reviewBlockedCode ? t(`verify.reviewBlocked.${props.reviewBlockedCode}` as MessageKey) : '',
+)
+const staleRecord = computed<PlanReviewRecord | null>(() =>
+  props.latestReview && props.latestReview.stale ? props.latestReview : null,
+)
+const staleRecordSummary = computed(() => {
+  const record = staleRecord.value
+  if (!record) return ''
+  return t('verify.staleSummary', {
+    generation: record.evaluation.candidate.generation,
+    validation: record.evaluation.validation.status,
+    events: record.evaluation.validation.events.length,
+  })
+})
+const reviewTargetSummary = computed(() => {
+  const entry = props.reviewPlanEntry
+  if (!entry) return t('verify.reviewTargetNone')
+  return t('verify.reviewTargetSummary', {
+    label: entry.plan.name,
+    source: entry.origin,
+    id: entry.id,
+  })
+})
+const reviewFingerprint = computed(() => (props.reviewPlan ? planFingerprint(props.reviewPlan) : ''))
+const reviewInitialJoints = computed(() => (props.reviewPlan ? JSON.stringify(props.reviewPlan.initialJoints) : ''))
+
+function reviewOptionLabel(entry: PlanLibraryEntry): string {
+  return t('verify.planOption', {
+    name: entry.plan.name,
+    origin: entry.origin,
+    id: entry.id,
+    passed: entry.passed ? t('verify.passedTag') : '',
+  })
+}
+
+function onReviewPlanChange(event: Event): void {
+  const value = (event.target as HTMLSelectElement).value
+  emit('select-review-plan', value ? value : null)
+}
+
+const interruptionFact = computed<InterruptionInfo | null>(() => props.interruption ?? null)
+const interruptionFrameText = computed(() => {
+  const info = interruptionFact.value
+  if (!info || info.frame === null || info.frames === null) return t('verify.interruptionNone')
+  return t('verify.interruptionFrameValue', { frame: info.frame, frames: info.frames })
+})
+const interruptionLastSampleText = computed(() => {
+  const info = interruptionFact.value
+  if (!info || info.lastSampleIndex === null || info.lastSampleTime === null) return t('verify.interruptionNone')
+  return t('verify.interruptionSampleValue', {
+    index: info.lastSampleIndex,
+    time: info.lastSampleTime.toFixed(3),
+  })
+})
+const interruptionNextMissingText = computed(() => {
+  const info = interruptionFact.value
+  if (!info || info.nextMissingTime === null) return t('verify.interruptionUnknown')
+  return t('verify.interruptionMissingValue', { time: info.nextMissingTime.toFixed(3) })
+})
 
 const generationDetail = computed(() => {
   const e = props.evaluation
@@ -151,20 +244,96 @@ function residualText(): string | null {
       </label>
     </header>
 
-    <template v-if="!evaluation">
-      <p class="verify-empty" data-testid="verify-empty">{{ t('verify.empty') }}</p>
-      <div v-if="canRevalidate" class="verify-revalidate">
+    <div class="verify-plan-library" data-testid="plan-library">
+      <div class="verify-plan-row">
+        <label class="verify-plan-label" for="review-plan-select">{{ t('verify.reviewTarget') }}</label>
+        <select
+          id="review-plan-select"
+          class="verify-plan-select"
+          data-testid="review-plan-select"
+          :value="library.reviewId ?? ''"
+          :disabled="entries.length === 0"
+          @change="onReviewPlanChange"
+        >
+          <option value="">{{ t('verify.reviewTargetNone') }}</option>
+          <option v-for="entry in entries" :key="entry.id" :value="entry.id">
+            {{ reviewOptionLabel(entry) }}
+          </option>
+        </select>
+      </div>
+      <p
+        class="verify-plan-meta"
+        data-testid="review-target-summary"
+        :data-plan-id="reviewPlanEntry?.id ?? ''"
+        :data-plan-fingerprint="reviewFingerprint"
+        :data-plan-initial-joints="reviewInitialJoints"
+      >{{ reviewTargetSummary }}</p>
+      <p class="verify-plan-meta" data-testid="review-scene-summary">
+        {{ t('verify.reviewScene', { revision: sceneRevision ?? 0, robot: robotId ?? '—' }) }}
+      </p>
+      <p class="verify-plan-meta verify-plan-roles">
+        <span data-testid="baseline-plan">{{
+          baselineEntry ? t('verify.baseline', { name: baselineEntry.plan.name }) : t('verify.baselineNone')
+        }}</span>
+        <span data-testid="working-plan">{{
+          workingEntry ? t('verify.working', { name: workingEntry.plan.name }) : t('verify.workingNone')
+        }}</span>
+      </p>
+      <div class="verify-revalidate">
         <button
           type="button"
           class="verify-action"
           data-testid="revalidate-retained"
+          :disabled="!canRevalidate"
+          :data-blocked-reason="reviewBlockedCode ?? ''"
+          :title="canRevalidate ? t('verify.revalidateHint') : reviewBlockedText"
           @click="emit('revalidate')"
         >
           <UiIcon name="check" :size="12" />
           <span>{{ t('verify.revalidate') }}</span>
         </button>
-        <p class="verify-action-hint">{{ t('verify.revalidateHint') }}</p>
+        <button
+          type="button"
+          class="verify-action"
+          data-testid="set-baseline"
+          :disabled="!reviewPlanEntry || library.baselineId === reviewPlanEntry.id"
+          @click="emit('designate-baseline', reviewPlanEntry?.id ?? null)"
+        >
+          {{ t('verify.setBaseline') }}
+        </button>
+        <button
+          type="button"
+          class="verify-action"
+          data-testid="adopt-working"
+          :disabled="!reviewPlanEntry || library.workingId === reviewPlanEntry.id"
+          @click="emit('adopt-working', reviewPlanEntry?.id ?? null)"
+        >
+          {{ t('verify.adoptWorking') }}
+        </button>
       </div>
+      <p v-if="reviewBlockedCode" class="verify-plan-blocked" data-testid="review-blocked-reason">
+        {{ reviewBlockedText }}
+      </p>
+      <p v-else class="verify-action-hint">{{ t('verify.revalidateHint') }}</p>
+    </div>
+
+    <div v-if="staleRecord" class="verify-stale-record" data-testid="stale-review-record">
+        <strong>{{ t('verify.staleTitle') }}</strong>
+        <p data-testid="stale-review-body">
+          {{
+            t('verify.staleBody', {
+              id: staleRecord.id,
+              plan: staleRecord.planLabel,
+              revision: staleRecord.sceneRevision,
+              reason: staleRecord.staleReason ?? '',
+            })
+          }}
+        </p>
+        <p data-testid="stale-review-summary">{{ staleRecordSummary }}</p>
+    </div>
+
+    <template v-if="!evaluation">
+      <p class="verify-empty" data-testid="verify-empty">{{ t('verify.empty') }}</p>
     </template>
 
     <template v-else>
@@ -189,6 +358,42 @@ function residualText(): string | null {
           <strong>{{ replayLabel }}</strong>
           <small>{{ evaluation.replay.reason }}</small>
         </div>
+      </div>
+
+      <div v-if="interruption" class="verify-interruption" data-testid="interruption-panel">
+        <h3>{{ t('verify.interruptionHeading') }}</h3>
+        <dl>
+          <div>
+            <dt>{{ t('verify.interruptionCommand') }}</dt>
+            <dd class="mono" data-testid="interruption-command">{{
+              interruption.commandId ?? t('verify.interruptionNone')
+            }}</dd>
+          </div>
+          <div>
+            <dt>{{ t('verify.interruptionFrame') }}</dt>
+            <dd class="mono" data-testid="interruption-frame">{{ interruptionFrameText }}</dd>
+          </div>
+          <div>
+            <dt>{{ t('verify.interruptionLastSample') }}</dt>
+            <dd class="mono" data-testid="interruption-last-sample">{{ interruptionLastSampleText }}</dd>
+          </div>
+          <div>
+            <dt>{{ t('verify.interruptionNextMissing') }}</dt>
+            <dd class="mono" data-testid="interruption-next-missing">{{ interruptionNextMissingText }}</dd>
+          </div>
+        </dl>
+        <p class="verify-failure-wording" data-testid="interruption-reason">
+          {{ interruption.failureReason ?? '—' }}
+        </p>
+        <p class="verify-plan-meta" data-testid="interruption-sample-meta">
+          {{ t('verify.partialSampleMeta', { count: interruption.sampleCount }) }}
+        </p>
+        <p v-if="interruption.frame !== null && interruption.frame > 0" class="verify-plan-meta">
+          {{ t('verify.interruptionUnknownTarget') }}
+        </p>
+        <p v-else-if="failedTargetWorld" class="verify-plan-meta" data-testid="interruption-target-kind">
+          {{ t('verify.interruptionCommandTarget') }}
+        </p>
       </div>
 
       <p v-if="planSummary" class="verify-plan-summary" data-testid="verify-plan-summary">{{ planSummary }}</p>
@@ -259,7 +464,13 @@ function residualText(): string | null {
           @click="emit('diagnostic-replay')"
         >
           <UiIcon name="route" :size="12" />
-          <span>{{ diagnosticReplayActive ? t('verify.diagnosticReplayActive') : t('verify.diagnosticReplay') }}</span>
+          <span>{{
+            diagnosticReplayActive
+              ? t('verify.diagnosticReplayActive')
+              : partial
+                ? t('verify.playExisting')
+                : t('verify.diagnosticReplay')
+          }}</span>
         </button>
         <button
           v-if="partial"
@@ -270,6 +481,23 @@ function residualText(): string | null {
         >
           <span>{{ t('verify.partialLocateEnd') }}</span>
         </button>
+        <button
+          v-if="partial"
+          type="button"
+          class="verify-action"
+          data-testid="view-failed-target"
+          :disabled="!failedTargetWorld"
+          @click="failedTargetPinned = !failedTargetPinned"
+        >
+          {{ t('verify.viewFailedTarget') }}
+        </button>
+        <p
+          v-if="partial && failedTargetPinned"
+          class="verify-action-hint"
+          data-testid="failed-target-note"
+        >
+          {{ t('verify.failedTargetShown') }}
+        </p>
         <p v-if="showDiagnosticReplay" class="verify-action-hint">{{ t('verify.diagnosticReplayHint') }}</p>
       </div>
     </template>
@@ -326,6 +554,124 @@ function residualText(): string | null {
   font-size: 10px;
   line-height: 1.65;
   color: var(--color-text-secondary);
+}
+
+.verify-plan-library {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 8px;
+  border: 1px solid var(--color-border-subtle);
+  background: var(--color-surface);
+}
+
+.verify-plan-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.verify-plan-label {
+  flex: none;
+  font-size: 9px;
+  color: var(--color-text-secondary);
+}
+
+.verify-plan-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 24px;
+  padding: 0 4px;
+  border: 1px solid var(--color-border-default);
+  background: var(--color-surface-sunken);
+  color: var(--color-text-primary);
+  font-size: 9.5px;
+}
+
+.verify-plan-meta {
+  margin: 0;
+  font-size: 8.5px;
+  line-height: 1.5;
+  color: var(--color-text-tertiary);
+  overflow-wrap: anywhere;
+}
+
+.verify-plan-roles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  color: var(--color-text-secondary);
+}
+
+.verify-plan-blocked {
+  margin: 0;
+  font-size: 8.5px;
+  line-height: 1.5;
+  color: var(--color-warning);
+}
+
+.verify-stale-record {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 7px;
+  border: 1px dashed var(--color-border-strong);
+  background: var(--color-surface);
+}
+
+.verify-stale-record strong {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--color-warning);
+}
+
+.verify-stale-record p {
+  margin: 0;
+  font-size: 8.5px;
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.verify-interruption {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 7px;
+  border: 1px solid var(--color-border-subtle);
+  border-left: 2px solid var(--color-warning);
+  background: var(--color-surface);
+}
+
+.verify-interruption h3 {
+  margin: 0;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+.verify-interruption dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px 8px;
+  margin: 0;
+}
+
+.verify-interruption dl div {
+  min-width: 0;
+}
+
+.verify-interruption dt {
+  font-size: 8px;
+  color: var(--color-text-tertiary);
+}
+
+.verify-interruption dd {
+  margin: 0;
+  font-size: 9px;
+  color: var(--color-text-primary);
+  overflow-wrap: anywhere;
 }
 
 .verify-revalidate {

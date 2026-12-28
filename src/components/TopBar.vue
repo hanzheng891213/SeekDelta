@@ -54,26 +54,28 @@ function toggleTheme(): void {
       </svg>
       <div class="brand-copy">
         <div class="brand-name" data-testid="robot-brand">{{ brandParts.head }}<span v-if="brandParts.separator" class="brand-sep">{{ brandParts.separator }}</span>{{ brandParts.tail }}</div>
-        <div class="brand-sub">KINEMATIC WORKBENCH</div>
+        <div v-if="locale === 'en'" class="brand-sub">KINEMATIC WORKBENCH</div>
       </div>
       <div class="topbar-rule" aria-hidden="true"></div>
       <div class="project-copy">
         <span class="project-title">{{ t('topbar.projectTitle') }}</span>
-        <span class="project-version">REV 0.1.0 / FIRST LIGHT</span>
+        <span v-if="locale === 'en'" class="project-version">REV 0.1.0 / FIRST LIGHT</span>
       </div>
     </div>
 
+    <slot />
     <div class="topbar-meta">
       <div class="meta-cell">
-        <span class="meta-label">SOLVER</span>
+        <span class="meta-label">{{ locale === 'zh' ? '求解器' : 'SOLVER' }}</span>
         <span class="meta-value">DLS · {{ robotDof }} DOF</span>
       </div>
-      <div class="meta-cell meta-cell--wide">
+      <div v-if="locale === 'en'" class="meta-cell meta-cell--wide">
         <span class="meta-label">CELL</span>
         <span class="meta-value">{{ cellId }} / PICK &amp; PLACE</span>
       </div>
 
       <div class="topbar-controls">
+        <slot name="actions" />
         <div class="lang-switch" role="group" :aria-label="t('topbar.language')">
           <button
             type="button"
@@ -371,6 +373,8 @@ function toggleTheme(): void {
 
 @media (max-width: 1024px) {
   .topbar {
+    position: sticky;
+    top: 0;
     flex-wrap: wrap;
     gap: 7px 10px;
     height: auto;

@@ -1,10 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { AssetCategory, AssetInstance } from '../domain/assets'
-import { MAX_WORKBENCH_WIDTH, MIN_WORKBENCH_WIDTH } from '../domain/assets'
 import type { SceneObjectMeta } from '../domain/cell'
 import { AXIS_6R, type RobotDefinition } from '../domain/robot'
-import { useMobileDisclosure } from '../composables/useMobileDisclosure'
 import { useI18n, type MessageKey } from '../i18n/messages'
 import UiIcon from './UiIcon.vue'
 
@@ -33,7 +31,6 @@ const props = withDefaults(
     visibleCount: number
     selectedId: string | null
     activeWorkpieceId: string | null
-    workbenchWidth: number
     robot?: RobotDefinition
     robots?: readonly RobotDefinition[]
     conveyorLocked?: boolean
@@ -57,7 +54,6 @@ const emit = defineEmits<{
   (event: 'rotate-asset', id: string): void
   (event: 'toggle-lock', id: LockableId): void
   (event: 'select-robot', id: string): void
-  (event: 'update:workbenchWidth', value: number): void
 }>()
 
 type MenuBase =
@@ -67,8 +63,8 @@ type MenuBase =
 
 type MenuState = MenuBase & { x: number; y: number }
 
-const { t, locale } = useI18n()
-const { isMobile, expanded, toggle } = useMobileDisclosure()
+const { t } = useI18n()
+const expanded = ref(false)
 const panelLabel = computed(() => t('objects.heading'))
 const toggleLabel = computed(() => t(expanded.value ? 'panel.collapse' : 'panel.expand', { label: panelLabel.value }))
 
@@ -87,13 +83,11 @@ const fixedGroups = computed(() => [
   {
     key: 'robot',
     label: t('objects.robotGroup'),
-    english: 'ROBOT SYSTEM',
     items: props.objects.filter((item) => item.category === 'robot'),
   },
   {
     key: 'workcell',
     label: t('objects.workcellGroup'),
-    english: 'WORKCELL',
     items: props.objects.filter(
       (item) => item.category === 'workcell' && item.id !== 'workpiece' && item.id !== 'obstacle',
     ),
@@ -141,13 +135,6 @@ const lockMenuLabel = computed(() => {
   return isLocked(current.targetId)
     ? t('objects.contextUnlock', { code })
     : t('objects.contextLock', { code })
-})
-
-const widthPercent = computed(() => {
-  const span = MAX_WORKBENCH_WIDTH - MIN_WORKBENCH_WIDTH
-  if (span <= 0) return '50%'
-  const pct = Math.max(0, Math.min(100, ((props.workbenchWidth - MIN_WORKBENCH_WIDTH) / span) * 100))
-  return `${pct}%`
 })
 
 function pad2(value: number): string {
@@ -406,11 +393,6 @@ function onWindowResize(): void {
   if (picker.value) repositionPicker()
 }
 
-function onWidthInput(event: Event): void {
-  const value = Number((event.target as HTMLInputElement).value)
-  if (Number.isFinite(value)) emit('update:workbenchWidth', value)
-}
-
 function selectFixed(id: string): void {
   emit('select', id)
 }
@@ -449,7 +431,7 @@ onBeforeUnmount(() => {
           :aria-label="toggleLabel"
           :title="toggleLabel"
           data-testid="objects-panel-toggle"
-          @click="toggle"
+          @click="expanded = !expanded"
         >
           <svg class="panel-toggle-chevron" viewBox="0 0 12 8" aria-hidden="true">
             <path d="M1 1.5 6 6.5l5-5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" />
@@ -458,203 +440,174 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <div
-      id="objects-collapse"
-      class="mobile-collapse"
-      :class="{ 'is-collapsed': isMobile && !expanded }"
-      :inert="isMobile && !expanded ? true : undefined"
-      :aria-hidden="isMobile && !expanded ? 'true' : undefined"
-    >
-      <div class="mobile-collapse-inner">
-        <div v-for="group in fixedGroups" :key="group.key" class="object-group">
-          <div class="object-group-title">
-            <span>{{ group.label }}</span>
-            <span v-if="locale === 'zh'" class="object-group-en">{{ group.english }}</span>
-          </div>
-          <div class="object-list object-list--fixed">
-            <div
-              v-for="item in group.items"
-              :key="item.id"
-              :ref="item.id === 'robot' ? setRobotRowRef : undefined"
-              class="object-row object-row--fixed"
-              :class="{
-                'is-selected': selectedId === item.id,
-                'is-picker-open': item.id === 'robot' && Boolean(picker),
-                'is-locked': isLockable(item.id) && isLocked(item.id),
-              }"
-              @contextmenu="onFixedContextMenu($event, item.id)"
-            >
-              <button
-                v-if="item.id === 'robot'"
-                type="button"
-                class="object-select object-select--robot"
-                :aria-pressed="selectedId === item.id"
-                aria-haspopup="dialog"
-                :aria-expanded="Boolean(picker)"
-                :aria-label="t('objects.switchRobot')"
-                :title="fixedTitle(item)"
-                :data-testid="`object-${item.id}`"
-                @click="toggleRobotPicker"
-              >
-                <span class="object-code">{{ item.code }}</span>
-                <span class="object-label robot-current-name" data-testid="robot-current-name">{{ currentRobotName }}</span>
-                <span class="robot-switch-hint" aria-hidden="true">{{ t('objects.switchShort') }}</span>
-                <UiIcon class="robot-chevron" name="chevronDown" :size="10" />
-              </button>
-              <button
-                v-else
-                type="button"
-                class="object-select"
-                :aria-pressed="selectedId === item.id"
-                :aria-label="t('objects.selectAria', { code: item.code, name: objectLabel(item) })"
-                :title="fixedTitle(item)"
-                :data-testid="`object-${item.id}`"
-                @click="selectFixed(item.id)"
-              >
-                <span class="object-code">{{ item.code }}</span>
-                <span class="object-label">{{ objectLabel(item) }}</span>
-              </button>
-
-              <span
-                v-if="item.id === 'conveyor'"
-                class="container-mirror"
-                role="status"
-                data-testid="container-count"
-                :data-count="containerCount"
-                :aria-label="t('objects.containerCountAria', { count: containerCount })"
-                :title="t('objects.containerCountTitle', { count: containerCount })"
-              >OUT {{ containerLabel }}</span>
-
-              <button
-                v-if="isLockable(item.id)"
-                type="button"
-                class="object-lock-button"
-                :class="{ 'is-locked': isLocked(item.id) }"
-                :aria-pressed="isLocked(item.id)"
-                :aria-label="lockAria(item)"
-                :title="lockAria(item)"
-                :data-testid="`lock-${item.id}`"
-                :data-locked="isLocked(item.id) ? 'true' : 'false'"
-                @click.stop="toggleLock(item.id)"
-              >
-                <UiIcon :name="isLocked(item.id) ? 'lock' : 'unlock'" :size="12" />
-              </button>
-
-              <button
-                type="button"
-                class="object-eye-button"
-                :aria-pressed="!isHidden(item.id)"
-                :aria-label="visibilityLabel(item.id, objectLabel(item))"
-                :title="visibilityLabel(item.id, objectLabel(item))"
-                :data-testid="`toggle-${item.id}`"
-                @click.stop="emit('toggle', item.id)"
-              >
-                <UiIcon class="object-eye" :name="isHidden(item.id) ? 'eyeOff' : 'eye'" :size="14" />
-              </button>
-            </div>
-          </div>
+    <div v-show="expanded" id="objects-collapse">
+      <div v-for="group in fixedGroups" :key="group.key" class="object-group">
+        <div class="object-group-title">
+          <span>{{ group.label }}</span>
         </div>
-
-        <div
-          v-for="category in (['workpiece', 'obstacle'] as const)"
-          :key="category"
-          class="object-group asset-group"
-        >
-          <div class="asset-group-head">
+        <div class="object-list object-list--fixed">
+          <div
+            v-for="item in group.items"
+            :key="item.id"
+            :ref="item.id === 'robot' ? setRobotRowRef : undefined"
+            class="object-row object-row--fixed"
+            :class="{
+              'is-selected': selectedId === item.id,
+              'is-picker-open': item.id === 'robot' && Boolean(picker),
+              'is-locked': isLockable(item.id) && isLocked(item.id),
+            }"
+            @contextmenu="onFixedContextMenu($event, item.id)"
+          >
             <button
+              v-if="item.id === 'robot'"
               type="button"
-              class="asset-group-button"
-              :title="t('objects.rightClickHint')"
-              :data-testid="`group-${category}`"
-              @click="emit('open-catalog', category)"
-              @contextmenu.prevent="openGroupContext($event, category)"
+              class="object-select object-select--robot"
+              :aria-pressed="selectedId === item.id"
+              aria-haspopup="dialog"
+              :aria-expanded="Boolean(picker)"
+              :aria-label="t('objects.switchRobot')"
+              :title="fixedTitle(item)"
+              :data-testid="`object-${item.id}`"
+              @click="toggleRobotPicker"
             >
-              <span class="asset-group-name">{{ categoryLabel(category) }}</span>
-              <span class="asset-group-count">{{ categoryAssets(category).length }}</span>
-              <span class="asset-group-hint">{{ t('objects.manageHint') }}</span>
+              <span class="object-code">{{ item.code }}</span>
+              <span class="object-label robot-current-name" data-testid="robot-current-name">{{ currentRobotName }}</span>
+              <span class="robot-switch-hint" aria-hidden="true">{{ t('objects.switchShort') }}</span>
+              <UiIcon class="robot-chevron" name="chevronDown" :size="10" />
             </button>
             <button
+              v-else
               type="button"
-              class="asset-add-button"
-              :aria-label="t('objects.contextAdd', { name: categoryLabel(category) })"
-              :title="t('objects.contextAdd', { name: categoryLabel(category) })"
-              :data-testid="`add-${category}`"
-              @click="emit('open-catalog', category)"
+              class="object-select"
+              :aria-pressed="selectedId === item.id"
+              :aria-label="t('objects.selectAria', { code: item.code, name: objectLabel(item) })"
+              :title="fixedTitle(item)"
+              :data-testid="`object-${item.id}`"
+              @click="selectFixed(item.id)"
             >
-              <UiIcon name="plus" :size="13" />
+              <span class="object-code">{{ item.code }}</span>
+              <span class="object-label">{{ objectLabel(item) }}</span>
+            </button>
+
+            <span
+              v-if="item.id === 'conveyor'"
+              class="container-mirror"
+              role="status"
+              data-testid="container-count"
+              :data-count="containerCount"
+              :aria-label="t('objects.containerCountAria', { count: containerCount })"
+              :title="t('objects.containerCountTitle', { count: containerCount })"
+            >OUT {{ containerLabel }}</span>
+
+            <button
+              v-if="isLockable(item.id)"
+              type="button"
+              class="object-lock-button"
+              :class="{ 'is-locked': isLocked(item.id) }"
+              :aria-pressed="isLocked(item.id)"
+              :aria-label="lockAria(item)"
+              :title="lockAria(item)"
+              :data-testid="`lock-${item.id}`"
+              :data-locked="isLocked(item.id) ? 'true' : 'false'"
+              @click.stop="toggleLock(item.id)"
+            >
+              <UiIcon :name="isLocked(item.id) ? 'lock' : 'unlock'" :size="12" />
+            </button>
+
+            <button
+              type="button"
+              class="object-eye-button"
+              :aria-pressed="!isHidden(item.id)"
+              :aria-label="visibilityLabel(item.id, objectLabel(item))"
+              :title="visibilityLabel(item.id, objectLabel(item))"
+              :data-testid="`toggle-${item.id}`"
+              @click.stop="emit('toggle', item.id)"
+            >
+              <UiIcon class="object-eye" :name="isHidden(item.id) ? 'eyeOff' : 'eye'" :size="14" />
             </button>
           </div>
-          <div class="object-list asset-grid">
-            <p v-if="categoryAssets(category).length === 0" class="asset-empty">{{ t('objects.emptyCategory') }}</p>
-            <div
-              v-for="asset in categoryAssets(category)"
-              :key="asset.id"
-              class="object-row asset-row"
-              :class="{
-                'is-hidden': isHidden(asset.id),
-                'is-selected': selectedId === asset.id,
-                'is-active-task': asset.id === activeWorkpieceId,
-              }"
-              :data-active="asset.category === 'workpiece' && asset.id === activeWorkpieceId ? 'true' : undefined"
-              @contextmenu.prevent="openAssetContext($event, category, asset.id)"
-            >
-              <button
-                type="button"
-                class="object-select"
-                :aria-pressed="selectedId === asset.id"
-                :aria-label="t('objects.selectAria', { code: asset.code, name: assetName(asset) })"
-                :title="assetRowTitle(asset)"
-                :data-testid="`object-${asset.id}`"
-                @click="emit('select', asset.id)"
-              >
-                <span class="object-code">{{ asset.code }}</span>
-                <span class="object-label">{{ assetName(asset) }}</span>
-                <span
-                  v-if="asset.category === 'workpiece' && asset.id === activeWorkpieceId"
-                  class="active-dot"
-                  role="img"
-                  :aria-label="t('objects.activeTag')"
-                  :title="t('objects.activeTag')"
-                ></span>
-              </button>
-              <button
-                type="button"
-                class="object-eye-button"
-                :aria-pressed="!isHidden(asset.id)"
-                :aria-label="visibilityLabel(asset.id, assetName(asset))"
-                :title="visibilityLabel(asset.id, assetName(asset))"
-                :data-testid="`toggle-${asset.id}`"
-                @click.stop="emit('toggle', asset.id)"
-              >
-                <UiIcon class="object-eye" :name="isHidden(asset.id) ? 'eyeOff' : 'eye'" :size="14" />
-              </button>
-            </div>
-          </div>
         </div>
-
-        <div class="workbench-width">
-          <div class="width-heading">
-            <label for="workbench-width">{{ t('objects.widthLabel') }}</label>
-            <output for="workbench-width" data-testid="workbench-width-value">{{ workbenchWidth.toFixed(2) }} m</output>
-          </div>
-          <input
-            id="workbench-width"
-            class="range width-range"
-            type="range"
-            :min="MIN_WORKBENCH_WIDTH"
-            :max="MAX_WORKBENCH_WIDTH"
-            step="0.05"
-            :value="workbenchWidth"
-            :aria-label="t('objects.widthAria')"
-            :style="{ '--pct': widthPercent }"
-            data-testid="workbench-width"
-            @input="onWidthInput"
-          />
-          <p class="width-note" data-testid="workbench-width-note">{{ t('objects.widthNote') }}</p>
-        </div>
-
-        <p class="object-footnote" :title="t('objects.footnote')">{{ t('objects.footnote') }}</p>
       </div>
+
+      <p class="object-footnote" :title="t('objects.footnote')">{{ t('objects.footnote') }}</p>
+    </div>
+    <div class="asset-columns">
+      <div
+        v-for="category in (['workpiece', 'obstacle'] as const)"
+        :key="category"
+        class="object-group asset-group"
+      >
+        <div class="asset-group-head">
+          <button
+            type="button"
+            class="asset-group-button"
+            :title="t('objects.rightClickHint')"
+            :data-testid="`group-${category}`"
+            @click="emit('open-catalog', category)"
+            @contextmenu.prevent="openGroupContext($event, category)"
+          >
+            <span class="asset-group-name">{{ categoryLabel(category) }}</span>
+            <span class="asset-group-count">{{ categoryAssets(category).length }}</span>
+          </button>
+          <button
+            type="button"
+            class="asset-add-button"
+            :aria-label="t('objects.contextAdd', { name: categoryLabel(category) })"
+            :title="t('objects.contextAdd', { name: categoryLabel(category) })"
+            :data-testid="`add-${category}`"
+            @click="emit('open-catalog', category)"
+          >
+            <UiIcon name="plus" :size="13" />
+          </button>
+        </div>
+        <div class="object-list asset-grid">
+          <p v-if="categoryAssets(category).length === 0" class="asset-empty">{{ t('objects.emptyCategory') }}</p>
+          <div
+            v-for="asset in categoryAssets(category)"
+            :key="asset.id"
+            class="object-row asset-row"
+            :class="{
+              'is-hidden': isHidden(asset.id),
+              'is-selected': selectedId === asset.id,
+              'is-active-task': asset.id === activeWorkpieceId,
+            }"
+            :data-active="asset.category === 'workpiece' && asset.id === activeWorkpieceId ? 'true' : undefined"
+            @contextmenu.prevent="openAssetContext($event, category, asset.id)"
+          >
+            <button
+              type="button"
+              class="object-select"
+              :aria-pressed="selectedId === asset.id"
+              :aria-label="t('objects.selectAria', { code: asset.code, name: assetName(asset) })"
+              :title="assetRowTitle(asset)"
+              :data-testid="`object-${asset.id}`"
+              @click="emit('select', asset.id)"
+            >
+              <span class="object-code">{{ asset.code }}</span>
+              <span class="object-label">{{ assetName(asset) }}</span>
+              <span
+                v-if="asset.category === 'workpiece' && asset.id === activeWorkpieceId"
+                class="active-dot"
+                role="img"
+                :aria-label="t('objects.activeTag')"
+                :title="t('objects.activeTag')"
+              ></span>
+            </button>
+            <button
+              type="button"
+              class="object-eye-button"
+              :aria-pressed="!isHidden(asset.id)"
+              :aria-label="visibilityLabel(asset.id, assetName(asset))"
+              :title="visibilityLabel(asset.id, assetName(asset))"
+              :data-testid="`toggle-${asset.id}`"
+              @click.stop="emit('toggle', asset.id)"
+            >
+              <UiIcon class="object-eye" :name="isHidden(asset.id) ? 'eyeOff' : 'eye'" :size="14" />
+            </button>
+          </div>
+        </div>
+      </div>
+
     </div>
 
     <Teleport to="body">
@@ -756,7 +709,9 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .object-panel {
-  padding: 7px 14px 5px;
+  padding: 10px;
+  background: var(--color-surface-sunken);
+  border: 1px solid var(--color-border-subtle);
 }
 
 .object-panel .section-heading {
@@ -804,13 +759,6 @@ onBeforeUnmount(() => {
   font-size: 9.5px;
   font-weight: 500;
   letter-spacing: 0.06em;
-}
-
-.object-group-en {
-  font-family: var(--font-mono);
-  font-size: 7.5px;
-  letter-spacing: 0.11em;
-  opacity: 0.8;
 }
 
 .object-list {
@@ -1076,18 +1024,6 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
 }
 
-.asset-group-hint {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--color-text-tertiary);
-  font-size: 8px;
-  text-align: right;
-  letter-spacing: 0.02em;
-}
-
 .asset-add-button {
   display: inline-flex;
   align-items: center;
@@ -1114,10 +1050,10 @@ onBeforeUnmount(() => {
   background: var(--color-surface-active);
 }
 
-/* 工件 / 障碍物：两列网格，编号 + 名称 + 眼睛；作业中用小圆点，不占用名称宽度。 */
+/* 工件、障碍物各占一列。 */
 .asset-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px 4px;
 }
 
@@ -1164,99 +1100,6 @@ onBeforeUnmount(() => {
   height: 5px;
   border-radius: 50%;
   background: var(--color-accent);
-}
-
-.workbench-width {
-  margin-top: 5px;
-  padding: 4px 6px;
-  border: 1px solid var(--color-border-subtle);
-  background: var(--color-surface-sunken);
-}
-
-.width-heading {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  color: var(--color-text-secondary);
-  font-size: 10px;
-}
-
-.width-heading output {
-  color: var(--color-accent);
-  font-family: var(--font-numeric);
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.width-range {
-  display: block;
-  width: 100%;
-  height: 14px;
-  margin: 3px 0 0;
-  padding: 0;
-  appearance: none;
-  -webkit-appearance: none;
-  background: transparent;
-  cursor: pointer;
-}
-
-.width-range:focus-visible {
-  outline: 2px solid var(--color-focus-ring);
-  outline-offset: 3px;
-}
-
-.width-range::-webkit-slider-runnable-track {
-  height: 3px;
-  background: var(--color-border-subtle);
-}
-
-.width-range::-webkit-slider-thumb {
-  width: 10px;
-  height: 10px;
-  margin-top: -3.5px;
-  -webkit-appearance: none;
-  appearance: none;
-  border: 1px solid var(--color-accent-border);
-  border-radius: 0;
-  background: var(--color-accent);
-  box-shadow: 0 0 0 2px var(--color-surface-sunken);
-  transform: rotate(45deg);
-}
-
-.width-range:hover::-webkit-slider-thumb {
-  border-color: var(--color-accent);
-}
-
-.width-range::-moz-range-track {
-  height: 3px;
-  background: var(--color-border-subtle);
-}
-
-.width-range::-moz-range-progress {
-  height: 3px;
-  background: var(--color-accent);
-}
-
-.width-range::-moz-range-thumb {
-  width: 10px;
-  height: 10px;
-  border: 1px solid var(--color-accent-border);
-  border-radius: 0;
-  background: var(--color-accent);
-  transform: rotate(45deg);
-}
-
-.width-range:hover::-moz-range-thumb {
-  border-color: var(--color-accent);
-}
-
-.width-note {
-  margin: 0;
-  color: var(--color-text-tertiary);
-  font-size: 8.5px;
-  line-height: 1.35;
 }
 
 .object-footnote {
@@ -1329,10 +1172,6 @@ onBeforeUnmount(() => {
     width: 34px;
   }
 
-  .width-range {
-    height: 24px;
-  }
-
   .object-footnote {
     overflow: visible;
     font-size: 10px;
@@ -1340,10 +1179,10 @@ onBeforeUnmount(() => {
   }
 }
 
-/* 1366×768 等紧凑桌面视口：压缩固定行、资产行与宽度块，让障碍物与宽度滑块尽量留在首屏。 */
+/* 1366×768 等紧凑桌面视口：压缩固定行与资产行。 */
 @media (min-width: 1025px) and (max-width: 1380px), (min-width: 1025px) and (max-height: 820px) {
   .object-panel {
-    padding: 4px 14px 2px;
+    padding: 8px;
   }
 
   .object-panel .section-heading {
@@ -1404,24 +1243,27 @@ onBeforeUnmount(() => {
     height: 22px;
   }
 
-  .workbench-width {
-    margin-top: 2px;
-    padding: 2px 6px;
-  }
-
-  .width-range {
-    height: 13px;
-    margin-top: 1px;
-  }
-
-  .width-note {
-    font-size: 8px;
-  }
-
   .object-footnote {
     display: none;
   }
 }
+
+.object-panel .panel-toggle { display: inline-flex; justify-content: center; align-items: center; }
+.object-list--fixed, .asset-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
+.object-row:has(.object-select--robot) { grid-column: 1 / -1; }
+.object-row--fixed:not(:has(.object-select--robot)) .object-code { display: none; }
+.object-row--fixed .object-label, .asset-row .object-label {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.25;
+}
+.object-row--fixed .object-select, .asset-row .object-select { height: auto; min-height: 26px; }
+:lang(en) .object-panel .section-heading > div:first-child { display: block; }
+.asset-columns .asset-group { margin: 0; min-width: 0; }
+.asset-group-head { background: var(--color-accent-subtle); border: 1px solid var(--color-accent-border); }
+.asset-columns .asset-add-button { width: 28px; height: 28px; }
+.asset-columns .asset-group-name { letter-spacing: 0; }
+#objects-collapse { margin-bottom: 10px; }
 </style>
 
 <style>

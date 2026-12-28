@@ -1117,6 +1117,7 @@ describe('限位、自碰撞与容器碰撞', () => {
         'pedestal-foot',
         'pedestal-column',
         'robot-base',
+        'ground',
       ]),
     )
     const conveyorGroup = buildConveyorColliders(WORKCELL)

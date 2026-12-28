@@ -168,6 +168,11 @@ html[data-theme="blueprint"] {
   --scene-target-dim: #dfbb57;         /* 目标辅助环、刻度、夹爪标记 */
   --scene-trajectory: #5fffd7;         /* 动态规划 TCP 轨迹主线 */
   --scene-trajectory-halo: #10171b;    /* 轨迹主线描边：压住浅色机体 / 台面，避免亮色主线被冲淡 */
+  --scene-trajectory-unvalidated: #93a3a5; /* 部分轨迹：已生成但未验证的中性段 */
+  --scene-trajectory-verified: #5fd38d; /* 已验证通过的轨迹段 */
+  --scene-last-valid: #f0a34a;         /* 中断信息：最后有效姿态（橙色） */
+  --scene-failed-target: #ff6257;      /* 中断信息：求解失败的目标（红色） */
+  --scene-diagnostic: #c08cff;         /* 诊断验证专属标识（非正常执行许可） */
   --scene-workspace: #7fb2ff;          /* 固定种子工作空间点云（仅运动学可达位置近似） */
   --scene-hazard: #E7B84A;             /* 障碍物警示斜纹的亮条 */
   --scene-hazard-ink: #071018;         /* 障碍物警示斜纹的暗条 */
@@ -343,6 +348,11 @@ html[data-theme="paper"] {
   --scene-target-dim: #cebd73;         /* 目标辅助环、刻度、竖杆与夹爪标记（纸面主题暗金） */
   --scene-trajectory: #00b38c;         /* 动态规划 TCP 轨迹主线 */
   --scene-trajectory-halo: #10171b;    /* 轨迹主线描边：深色描边在浅色台面/机体上形成清晰外缘，暗色关节由主线本身拉开对比 */
+  --scene-trajectory-unvalidated: #5a6a67; /* 部分轨迹：已生成但未验证的中性段 */
+  --scene-trajectory-verified: #1c6b3f; /* 已验证通过的轨迹段 */
+  --scene-last-valid: #a55700;         /* 中断信息：最后有效姿态（橙色） */
+  --scene-failed-target: #b32320;      /* 中断信息：求解失败的目标（红色） */
+  --scene-diagnostic: #6b3fa3;         /* 诊断验证专属标识（非正常执行许可） */
   --scene-workspace: #2c5fb3;          /* 固定种子工作空间点云（仅运动学可达位置近似） */
   --scene-hazard: #ffed4a;             /* 障碍物警示斜纹的亮条 */
   --scene-hazard-ink: #11110E;         /* 障碍物警示斜纹的暗条 */

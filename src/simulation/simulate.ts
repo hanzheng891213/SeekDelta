@@ -139,6 +139,7 @@ export function simulate(
         sequence: null,
         partial,
         failure: compiled.failure,
+        interruption: compiled.interruption,
         provenance: {
           origin: settings.provenance?.origin ?? `结构化 MotionPlan ${plan.id} 编译中断（已保留部分样本）`,
           construction:
@@ -156,17 +157,20 @@ export function simulate(
         ),
       )
     }
-    const candidate = createFailedCandidate(compiled.failure, {
-      id: settings.candidateId,
-      source,
-      provenance: {
-        origin: settings.provenance?.origin ?? `结构化 MotionPlan ${plan.id} 编译失败`,
-        construction:
-          settings.provenance?.construction ??
-          '方案编译在产生任何样本前失败；仅保留失败阶段、原因与诊断，不产生轨迹样本。',
-        ...baseProvenance,
-      },
-    })
+    const candidate: CandidateRecord = {
+      ...createFailedCandidate(compiled.failure, {
+        id: settings.candidateId,
+        source,
+        provenance: {
+          origin: settings.provenance?.origin ?? `结构化 MotionPlan ${plan.id} 编译失败`,
+          construction:
+            settings.provenance?.construction ??
+            '方案编译在产生任何样本前失败；仅保留失败阶段、原因与诊断，不产生轨迹样本。',
+          ...baseProvenance,
+        },
+      }),
+      interruption: compiled.interruption,
+    }
     return createEvaluation(
       candidate,
       notValidatedRecord(candidate.id, 'not-validated', '未生成完整候选，未执行完整序列验证；不得视为通过。'),

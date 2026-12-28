@@ -70,7 +70,7 @@ async function readV10() {
       canRevalidate: Boolean(get('revalidate-retained')),
       playDisabled: get('transport-play')?.disabled ?? null,
       timelineTime: text('timeline-time'),
-      runStatus: text('run-status'),
+      runStatus: get('run-status')?.dataset.code ?? '',
       poseStatus: get('pose-solve-status')?.getAttribute('data-status') ?? 'idle',
       poseText: text('pose-solve-status'),
       workspaceVisible: get('toggle-workspace')?.getAttribute('aria-pressed') === 'true',
@@ -126,6 +126,7 @@ try {
   attachDiagnostics(page, report)
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 180000 })
   await page.waitForSelector('canvas.simulation-canvas', { timeout: 60000 })
+  await loc(page, 'page-solve').click()
   await page.waitForSelector('[data-testid="verification-panel"]', { timeout: 60000 })
   await sleep(500)
 
@@ -137,7 +138,7 @@ try {
     assert(initial.autoSolve === false, '自动任务求解开关默认未勾选', initial.autoSolve)
     assert(initial.workspaceVisible === false, '工作空间点云默认关闭')
     assert((await textOf(page, 'solve-plan')).includes('任务求解'), '舞台按钮为“任务求解”')
-    assert((await textOf(page, 'solve-ik')).includes('任务求解'), '右栏任务求解按钮同义')
+    assert(await loc(page, 'solve-ik').count() === 0, '任务求解只保留舞台入口')
     assert((await textOf(page, 'solve-pose')).includes('位姿求解'), '独立“位姿求解”按钮存在')
     assert((await loc(page, 'pose-solve-panel').count()) === 1, '独立位姿求解面板存在')
     assert((await loc(page, 'pose-solve-status').getAttribute('data-status')) === 'idle', '位姿求解初始为 idle')
@@ -199,6 +200,7 @@ try {
   })
 
   await runStep(report, 'V10-03 · 场景编辑后复核上次方案 → complete + failed + permit=false + 结构化事件', async () => {
+    await loc(page, 'page-scene').click()
     await addAssetViaCatalog(page, 'obstacle', 'tower')
     const afterAdd = await waitSettled()
     assert(afterAdd.state === 'stale', '新增障碍物后进入 stale（不自动重解）', afterAdd.state)
@@ -222,6 +224,7 @@ try {
     await screenshot(page, report, '03-edited-scene-stale.png', { note: '已解场景新增并拖动高塔 → stale，出现复核上次方案入口' })
 
     const before = await readV10()
+    await loc(page, 'page-solve').click()
     await loc(page, 'revalidate-retained').click()
     const failed = await waitSolveDone(before.revision)
     assert(failed.state === 'ready', '复核有完整候选时状态 ready（与无候选不同）', failed.state)
@@ -256,7 +259,7 @@ try {
 
     await loc(page, 'diagnostic-replay').click()
     await page.waitForFunction(
-      () => (document.querySelector('[data-testid="run-status"]')?.textContent || '').includes('RUNNING'),
+      () => (document.querySelector('[data-testid="run-status"]')?.dataset.code || '').includes('RUNNING'),
       null,
       { timeout: 5000 },
     )
@@ -306,6 +309,7 @@ try {
   })
 
   await runStep(report, 'V10-06 · 位姿求解独立于任务求解：可达/不可达、失败保留姿态、应用后旧任务评估失效', async () => {
+    await loc(page, 'tool-pose').click()
     const generationBefore = await page.getAttribute('[data-testid="result-generation"]', 'data-value')
     await loc(page, 'pose-sync-current').click()
     await sleep(100)
@@ -376,6 +380,7 @@ try {
 
   await runStep(report, 'V10-08 · 自动求解开关：默认关；打开后触发并逐次记录；关闭后编辑不自动求解', async () => {
     await page.reload({ waitUntil: 'domcontentloaded', timeout: 120000 })
+    await loc(page, 'page-solve').click()
     await page.waitForSelector('[data-testid="verification-panel"]', { timeout: 60000 })
     await sleep(600)
     const initial = await readV10()

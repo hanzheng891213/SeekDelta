@@ -2,7 +2,8 @@ import { getRobotDefinition } from '../domain/robot'
 import type { MotionPlan } from '../domain/motionPlan'
 import { armSweepStepCount, buildStaticColliders, inspectArmCollisions, type ArmCollisionOptions } from './collision'
 import { planManualJointPath, planWorkcellMotionPlan, type PlanRequest } from './planner'
-import type { CandidateEvaluation } from './resultContract'
+import type { CandidateEvaluation, SearchDiagnostic } from './resultContract'
+import type { GraspCandidateSearch } from './graspStrategies'
 import { simulate, type SimulationScenario } from './simulate'
 
 export interface ManualCollisionScene {
@@ -58,7 +59,14 @@ export type MotionJob =
   }
 
 export type MotionReply =
-  | { kind: 'task'; evaluation: CandidateEvaluation; plan: MotionPlan | null; computeMs: number }
+  | {
+      kind: 'task'
+      evaluation: CandidateEvaluation
+      plan: MotionPlan | null
+      computeMs: number
+      searchAttempts?: SearchDiagnostic[]
+      graspSearch?: GraspCandidateSearch | null
+    }
   | { kind: 'validate'; evaluation: CandidateEvaluation; computeMs: number }
   | { kind: 'joint'; blocker: string }
   | { kind: 'home'; blocker: string; path: number[][] | null }
@@ -78,10 +86,23 @@ export function runMotionJob(job: MotionJob): MotionReply {
     if (prepared.ok) {
       // 结构化方案交给统一入口 simulate：由它编译成样本并真实验证，界面只读其返回结果。
       const evaluation = simulate(prepared.plan, robot, scenario, { source: 'auto-planner' })
-      return { kind: 'task', evaluation, plan: prepared.plan, computeMs: performance.now() - started }
+      return {
+        kind: 'task',
+        evaluation,
+        plan: prepared.plan,
+        computeMs: performance.now() - started,
+        searchAttempts: prepared.searchAttempts,
+        graspSearch: prepared.graspSearch,
+      }
     }
     const evaluation = simulate({ ok: false, error: prepared.error }, robot, scenario, { source: 'auto-planner' })
-    return { kind: 'task', evaluation, plan: null, computeMs: performance.now() - started }
+    return {
+      kind: 'task',
+      evaluation,
+      plan: null,
+      computeMs: performance.now() - started,
+      searchAttempts: prepared.error.diagnostics?.searchAttempts ?? [],
+    }
   }
   if (job.kind === 'validate') {
     const started = performance.now()

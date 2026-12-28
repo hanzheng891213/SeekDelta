@@ -66,9 +66,18 @@ import {
   ROBOT_CATALOG,
   clampToLimits,
   getRobotDefinition,
+  toolDownQuaternion,
   type RobotDefinition,
 } from '../domain/robot'
 import { useI18n, type MessageKey } from '../i18n/messages'
+import {
+  validateManualGraspTeaching,
+  type ManualGraspTeaching,
+} from '../domain/manualGraspTeaching'
+import {
+  searchBoxGraspCandidates,
+  type GraspCandidateSearch,
+} from '../simulation/graspStrategies'
 import type { ThemeName } from '../rendering/palette'
 import {
   armSweepStepCount,
@@ -86,6 +95,7 @@ import { isAssetOnBelt, stepAssetOnBelt } from '../simulation/conveyor'
 import { AssetPhysicsWorld, PHYSICS_STEP, type PhysicsPose } from '../simulation/physics'
 import {
   emptySequence,
+  planManualJointPath,
   resolveTaskOrientations,
   type PlanFailure,
   type PlanRequest,
@@ -104,7 +114,6 @@ import {
 } from '../simulation/kinematics'
 import {
   findSpawnPose,
-  isAssetOffWorkbench,
   isPointOutsideWorkbench,
   resolveAssetDragPosition,
   resolveTargetDragPosition,
@@ -120,11 +129,12 @@ import {
   type TargetPresetKey,
 } from '../simulation/preset'
 import { samplePartialSamples, sampleSequence } from '../simulation/sequence'
-import { simulate } from '../simulation/simulate'
+import { simulate, type SimulationScenario } from '../simulation/simulate'
 import {
   classifyEvaluation,
   type CandidateEvaluation,
   type FailureDiagnostics,
+  type PartialLastValidPose,
 } from '../simulation/resultContract'
 import {
   sampleWorkspace,
@@ -135,16 +145,105 @@ import {
 } from '../simulation/workspaceStudy'
 import type { MotionPlan } from '../domain/motionPlan'
 import {
+  applyPlanEdit,
+  copyPlanAsNew,
+  createPlanEditorState,
+  deriveNewPlanId,
+  redoPlanEdit,
+  undoPlanEdit,
+  validatePlanDraft,
+  type PlanEdit,
+  type PlanEditorState,
+} from '../domain/motionPlanEditor'
+import {
+  createDefaultProjectConfig,
+  createProjectPackage,
+  parseProjectPackage,
+  projectIndexFromPlanLibrary,
+  projectPackageFingerprint,
+  serializeProjectPackage,
+  ProjectPackageValidationError,
+  type ProjectPackage,
+  type ProjectPackageIssue,
+  type CreateProjectRunRecordInput,
+  type ProjectRunResultSummary,
+} from '../domain/projectPackage'
+import {
+  planLocalReplacement,
+  type LocalReplacementPreview,
+  type LocalReplacementRequest,
+} from '../domain/localReplacement'
+import { analyzeContinuation, createContinuationWorkingCopy } from '../domain/continuation'
+import {
+  convertTeachPointToMoveL,
+  insertTeachPointsAsMoveJWaypoints,
+  nextTeachPointId,
+  teachPointFromCopy,
+  teachPointFromJog,
+  teachPointFromPauseFrame,
+  teachPointFromPose,
+} from '../domain/teachPoints'
+import type { TeachPoint } from '../domain/motionPlan'
+import {
+  FALL_MOTION_CONFIG,
+  appendFallHistory,
+  createWorkpieceRuntimeState,
+  postureOfQuaternion,
+  snapshotForHistory,
+  type FallHistoryKind,
+  type WorkpieceRuntimeState,
+  type WorkpieceStateSnapshot,
+} from '../domain/workpieceRuntime'
+import {
+  buildDiagnosticSample,
+  createDiagnosticSession,
+  markDiagnosticOnly,
+  summarizeReferenceSearch,
+  type DiagnosticCollisionRef,
+  type DiagnosticJogRecord,
+  type DiagnosticReferenceRecord,
+  type DiagnosticSessionRecord,
+} from '../domain/diagnostic'
+import {
+  addPlanEntry,
+  createPlanLibrary,
+  findPlanEntry,
+  markPlanEntryPassed,
+  markReviewsStale,
+  planFingerprint,
+  setBaselinePlan,
+  setPlanReviewTarget,
+  setWorkingPlan,
+  type PlanLibraryEntry,
+  type PlanLibraryState,
+  type PlanReviewRecord,
+  type PlanTaskBinding,
+  type TaskBindingDiff,
+} from '../domain/planLibrary'
+import {
   findStableRestCenter,
   getSupportSurfaces,
 } from '../simulation/support'
-import type { SceneRay } from '../rendering/WorkcellScene'
+import type { DiagnosticMarkers, SceneRay } from '../rendering/WorkcellScene'
+import {
+  buildTaskBinding,
+  diffTaskBinding,
+  gateEvaluationByBinding,
+} from '../simulation/planReview'
+import {
+  assessRestingGrasp,
+  classifyMotion,
+  detectWorkpieceSupport,
+  isOutsideWorld,
+  sameSupport,
+} from '../simulation/workpieceRuntime'
 
 export type PlaybackSpeed = 0.5 | 1 | 2
 export type InteractionSource = 'sequence' | 'manual'
 export type RunStateKey = 'ready' | 'running' | 'paused' | 'complete' | 'manual'
 export type FeedbackTone = 'idle' | 'success' | 'warning' | 'danger'
 export type PlanStateKey = 'ready' | 'planning' | 'settling' | 'stale' | 'error'
+export type ReviewBlockedCode = 'no-plan' | 'model-mismatch' | 'busy' | 'settling' | 'dragging'
 
 export interface SolveFeedback {
   tone: FeedbackTone
@@ -181,6 +280,162 @@ export interface PoseSolveOutcome {
   iterations: number
   seedsTried: number
   collision: string | null
+  /** V2.0-2C 四判断：目标有解 / 姿态安全 / 从当前直接移动安全 / 相邻路径可连接。 */
+  judgement?: PoseSolveJudgement | null
+}
+
+export interface PoseSolveJudgement {
+  targetReachable: boolean
+  targetPostureSafe: boolean
+  directMoveSafe: boolean
+  /** null = 未评估（例如无解 / 输入无效） */
+  pathConnectable: boolean | null
+  goalCollision: string | null
+  directBlocker: string | null
+}
+
+/** V2.0 中断信息：全部来自候选 / 部分候选记录，不推算任何缺失位置。 */
+export interface InterruptionInfo {
+  commandId: string | null
+  commandIndex: number | null
+  frame: number | null
+  frames: number | null
+  lastSampleIndex: number | null
+  lastSampleTime: number | null
+  lastValidPose: PartialLastValidPose | null
+  nextMissingTime: number | null
+  nextMissingStepId: string | null
+  failureIndex: number | null
+  sampleCount: number
+  failureCategory: string | null
+  failureReason: string | null
+  failureStage: string | null
+}
+
+/* -------------------------------------------------------------------------- */
+/* V2.0-4 G04 · 手动抓取示教（草稿 / 保存动作 / 校验 / 求解结果）                */
+/* -------------------------------------------------------------------------- */
+
+export type ManualGraspPlaceOrigin = 'derived' | 'manual' | 'standard-down'
+
+/** 面板表单的纯文本草稿：保留用户原始输入，解析与校验在 useWorkcell 内完成。 */
+export interface ManualGraspFormState {
+  label: string
+  width: string
+  aperture: string
+  toolQuaternion: [string, string, string, string]
+  graspPosition: [string, string, string]
+  approachDir: [string, string, string]
+  clearance: string
+  placeToolQuaternion: [string, string, string, string]
+}
+
+export interface ManualGraspIssueView {
+  field: string
+  code: string
+  message: string
+}
+
+export interface ManualGraspValidationView {
+  ok: boolean
+  issues: ManualGraspIssueView[]
+  expectedAperture: number | null
+  ruleVersion: string
+}
+
+/** 采用自动候选时的原值快照（用于“原值 / 新值”对照）。 */
+export interface ManualGraspSeedRecord {
+  candidateId: string
+  strategy: string
+  workpieceId: string | null
+  original: {
+    width: number
+    aperture: number
+    toolQuaternion: Quat
+    graspPosition: Vec3
+    approachDir: Vec3
+  }
+}
+
+/** “使用标准朝下放置姿态”辅助：原值 → 新值（新值 = toolDown(目标偏航)）。 */
+export interface ManualGraspPlaceHelperView {
+  targetYawDeg: number
+  previous: Quat | null
+  applied: Quat
+}
+
+/** 保存为抓取动作的稳定记录：ID、原始参数（冻结）与求解痕迹；保存本身不授予许可。 */
+export interface ManualGraspActionRecord {
+  id: string
+  label: string
+  robotId: string
+  workpieceId: string
+  /** 保存时冻结的原始示教参数；后续草稿编辑不会改写。 */
+  teaching: ManualGraspTeaching
+  savedSeq: number
+  seed: ManualGraspSeedRecord | null
+  placeOrigin: ManualGraspPlaceOrigin
+  placeHelper: ManualGraspPlaceHelperView | null
+  commandIds: string[]
+  planId: string | null
+  lastOutcome: { state: 'passed' | 'failed'; code: string | null } | null
+  /** 保存动作本身永远不授予正常执行许可。 */
+  permitOnSave: false
+}
+
+export type ManualGraspResultState = 'passed' | 'failed' | 'rejected' | 'static-ok'
+
+export interface ManualGraspResultView {
+  actionId: string | null
+  state: ManualGraspResultState
+  phase: 'static' | 'solve'
+  generation: string
+  validation: string
+  permit: boolean
+  code: string | null
+  detail: string
+  commandIds: string[]
+  violations: number
+  acceptedContacts: number
+  ruleVersion: string | null
+  planId: string | null
+  reviewRecordId: string | null
+}
+
+/** 工件相对工具 / 夹爪的绑定参数：q_tool⁻¹ × q_object（两者都在抓取时刻的世界系下）。 */
+export interface ManualGraspBindingView {
+  workpieceId: string
+  source: 'saved' | 'draft'
+  objectQuaternion: Quat
+  toolQuaternion: Quat | null
+  relativeQuaternion: Quat | null
+  width: number | null
+  aperture: number | null
+  expectedAperture: number | null
+}
+
+export interface ManualGraspWorkpieceView {
+  id: string
+  code: string
+  name: string
+  kind: string
+  position: Vec3
+  quaternion: Quat
+  posture: string
+  supportKind: string | null
+  supportObjectId: string | null
+  supportFace: string | null
+  motion: string | null
+}
+
+/** 当前自动求解失败时的真实原因（仅展示；来自 CandidateEvaluation，不另行推断）。 */
+export interface ManualGraspAutoFailureView {
+  code: string
+  category: string
+  phase: string
+  stage: string
+  wording: string
+  notes: string[]
 }
 
 const FIXED_OBJECT_IDS = ['robot', 'gripper', 'workbench', 'bin', 'conveyor', 'target', 'workArea'] as const
@@ -229,6 +484,34 @@ interface SolveSnapshot {
   visibility: Record<string, boolean>
 }
 
+/** 诊断验证进入前的完整工作状态；退出时逐项恢复，隔离副本的任何姿态都不写回。 */
+interface DiagnosticEntrySnapshot {
+  robotId: string
+  state: WorkcellState
+  target: TargetFields
+  joints: number[]
+  source: InteractionSource
+  time: number
+  sequence: CompiledSequence
+  evaluation: CandidateEvaluation | null
+  taskPlan: MotionPlan | null
+  planError: PlanFailure | null
+  planState: PlanStateKey
+  planDirty: boolean
+  activePlacementCommitted: boolean
+  diagnosticReplayActive: boolean
+  selectedEventId: string | null
+  selectedId: string | null
+  visibility: Record<string, boolean>
+}
+
+/** 最近一次失败的任务求解输入；诊断参考轨迹只从它出发，不重新猜测需求。 */
+interface FailedTaskSnapshot {
+  robotId: string
+  request: Omit<PlanRequest, 'robot'>
+  scenario: SimulationScenario
+}
+
 export type { RotateAxis }
 
 function readStoredTheme(): ThemeName {
@@ -265,6 +548,7 @@ function snapshotWorkcellState(source: WorkcellState): WorkcellState {
     workpieces: snapshotAssets(source.workpieces),
     obstacles: snapshotAssets(source.obstacles),
     activeWorkpieceId: source.activeWorkpieceId,
+    assetStates: JSON.parse(JSON.stringify(source.assetStates ?? {})) as WorkcellState['assetStates'],
   }
 }
 
@@ -382,6 +666,53 @@ export function useWorkcell() {
   const taskPlan = shallowRef<MotionPlan | null>(null)
   /** 上次任务求解的结构化方案：场景改动后仍可显式“按当前场景复核”，不会自动重规划。 */
   const retainedPlan = shallowRef<MotionPlan | null>(null)
+  /** V2.0 方案库：基准 / 工作方案 / 规划候选与可复核方案；候选不会自动晋升。 */
+  const planLibrary = shallowRef<PlanLibraryState>(createPlanLibrary())
+  /** V2.0 历史复核记录：结果过期只标 stale，不删除原评估与轨迹证据。 */
+  const reviewRecords = shallowRef<PlanReviewRecord[]>([])
+  /** 场景 / 关节 / 配置版本；用于判定旧复核结果过期。 */
+  const sceneRevision = ref(0)
+  /** V2.0-1 诊断验证会话（隔离副本）；null = 未进入。 */
+  const diagnosticSession = shallowRef<DiagnosticSessionRecord | null>(null)
+  const diagnosticPaused = shallowRef<DiagnosticJogRecord | null>(null)
+  const diagnosticHighlightIds = ref<string[]>([])
+  const diagnosticReferenceRunning = ref(false)
+  const lastFailedTask = shallowRef<FailedTaskSnapshot | null>(null)
+  /** V2.0-3 方案编辑会话（另建副本）；null = 未编辑。 */
+  const planEditor = shallowRef<PlanEditorState | null>(null)
+  const selectedEditorCommandId = ref<string | null>(null)
+  const planEditorError = ref<string | null>(null)
+  /** V2.0-4 示教点（存于当前编辑草案 plan.teachPoints；稳定 ID）。 */
+  const teachPoints = computed<TeachPoint[]>(() => planEditor.value?.plan.teachPoints ?? [])
+  const selectedTeachPointId = ref<string | null>(null)
+  const teachPointError = ref<string | null>(null)
+  /** V2.0-5 B 局部替换：预览 / 待确认请求 / 错误。 */
+  const localReplacementPreview = shallowRef<LocalReplacementPreview | null>(null)
+  const localReplacementError = ref<string | null>(null)
+  let pendingLocalReplacement: LocalReplacementRequest | null = null
+  /** V2.0-5 A 部分轨迹续教：可用性分析（随评估 / 方案变化）+ 操作消息。 */
+  const continuationMessage = ref<string | null>(null)
+  const continuationAnalysis = computed(() => {
+    const plan = taskPlan.value ?? reviewPlan.value ?? reviewPlanEntry.value?.plan ?? null
+    return analyzeContinuation(evaluation.value, plan)
+  })
+  /** V2.0-4 三维示教点标记：世界坐标 = 机器人基座 + 位姿 / FK TCP；显隐与选中状态跟随面板。 */
+  const teachPointMarkers = computed(() => {
+    const base = cell.value.robotBase
+    const list: Array<{ id: string; position: [number, number, number]; selected: boolean }> = []
+    for (const point of teachPoints.value) {
+      if (!point.visible) continue
+      let position: [number, number, number] | null = null
+      if (point.pose) {
+        position = [base[0] + point.pose.position[0], base[1] + point.pose.position[1], base[2] + point.pose.position[2]]
+      } else if (point.joints) {
+        const tcp = forwardKinematics(robot.value, point.joints).tcp.position
+        position = [base[0] + tcp[0], base[1] + tcp[1], base[2] + tcp[2]]
+      }
+      if (position) list.push({ id: point.id, position, selected: point.id === selectedTeachPointId.value })
+    }
+    return list
+  })
   const selectedEventId = ref<string | null>(null)
   const diagnosticReplayActive = ref(false)
   /** 自动任务求解开关：默认关闭；开启后每次自动触发都作为 trigger='auto' 的记录。 */
@@ -389,6 +720,724 @@ export function useWorkcell() {
   /** “位姿求解”独立输入与结果（不是任务求解）。 */
   const poseTarget = reactive<PoseSolveTargetFields>({ x: 0, y: 0, z: 0, rx: 0, ry: 0, rz: 0 })
   const poseSolveResult = shallowRef<PoseSolveOutcome | null>(null)
+  /** V2.0-2C 三维预览：黄色目标坐标轴实时跟随位姿输入；求解后可切换半透明候选姿态。 */
+  const showPoseCandidate = ref(true)
+  const posePreview = computed(() => {
+    const base = cell.value.robotBase
+    const rotation = new Quaternion().setFromEuler(
+      new Euler(degToRad(poseTarget.rx), degToRad(poseTarget.ry), degToRad(poseTarget.rz), 'XYZ'),
+    )
+    const target = {
+      position: [base[0] + poseTarget.x, base[1] + poseTarget.y, base[2] + poseTarget.z] as [number, number, number],
+      quaternion: [rotation.x, rotation.y, rotation.z, rotation.w] as [number, number, number, number],
+    }
+    const outcome = poseSolveResult.value
+    let candidate: typeof target | null = null
+    if (
+      showPoseCandidate.value &&
+      outcome?.joints &&
+      (outcome.status === 'solved' || outcome.status === 'collision-blocked')
+    ) {
+      const tcp = forwardKinematics(robot.value, outcome.joints).tcp
+      candidate = {
+        position: [base[0] + tcp.position[0], base[1] + tcp.position[1], base[2] + tcp.position[2]],
+        quaternion: [tcp.quaternion[0], tcp.quaternion[1], tcp.quaternion[2], tcp.quaternion[3]],
+      }
+    }
+    return { target, candidate }
+  })
+  function togglePoseCandidate(): void {
+    showPoseCandidate.value = !showPoseCandidate.value
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* V2.0-4 G04 · 手动抓取示教：草稿 / 保存动作 / 校验 / 真实求解与复核       */
+  /* ------------------------------------------------------------------ */
+
+  const manualGraspDraft = reactive<ManualGraspFormState>({
+    label: t('grasp.defaultLabel'),
+    width: '',
+    aperture: '',
+    toolQuaternion: ['', '', '', ''],
+    graspPosition: ['', '', ''],
+    approachDir: ['0', '1', '0'],
+    clearance: '',
+    placeToolQuaternion: ['', '', '', ''],
+  })
+  const manualGraspActions = shallowRef<ManualGraspActionRecord[]>([])
+  const manualGraspActiveActionId = ref<string | null>(null)
+  const manualGraspSeed = shallowRef<ManualGraspSeedRecord | null>(null)
+  const manualGraspPlaceHelper = shallowRef<ManualGraspPlaceHelperView | null>(null)
+  const manualGraspValidation = shallowRef<ManualGraspValidationView | null>(null)
+  const manualGraspStaticResult = shallowRef<ManualGraspResultView | null>(null)
+  const manualGraspMessage = ref<string | null>(null)
+  /** 最近一次真实求解（manualGraspOnly）对应的动作 ID；仅用于把评估结果归因到手动动作。 */
+  const manualGraspEvaluatedActionId = ref<string | null>(null)
+  let manualGraspSeq = 0
+
+  function manualGraspFieldNumber(text: string | undefined): number {
+    const trimmed = String(text ?? '').trim()
+    if (trimmed === '') return Number.NaN
+    return Number(trimmed)
+  }
+
+  function manualGraspNumberText(value: number): string {
+    if (!Number.isFinite(value)) return ''
+    return String(Number(value.toFixed(12)))
+  }
+
+  function manualGraspQuatText(value: Quat): [string, string, string, string] {
+    return [
+      manualGraspNumberText(value[0]),
+      manualGraspNumberText(value[1]),
+      manualGraspNumberText(value[2]),
+      manualGraspNumberText(value[3]),
+    ]
+  }
+
+  function manualGraspVec3Text(value: Vec3): [string, string, string] {
+    return [
+      manualGraspNumberText(value[0]),
+      manualGraspNumberText(value[1]),
+      manualGraspNumberText(value[2]),
+    ]
+  }
+
+  function manualGraspQuatUsable(value: Quat | undefined): value is Quat {
+    if (!value || value.length !== 4) return false
+    if (!value.every((item) => Number.isFinite(item))) return false
+    return Math.abs(Math.hypot(value[0], value[1], value[2], value[3]) - 1) <= 0.01
+  }
+
+  function cloneManualGraspTeaching(teaching: ManualGraspTeaching): ManualGraspTeaching {
+    return {
+      ...teaching,
+      toolQuaternion: [...teaching.toolQuaternion] as Quat,
+      ...(teaching.graspPosition ? { graspPosition: [...teaching.graspPosition] as Vec3 } : {}),
+      ...(teaching.approachDir ? { approachDir: [...teaching.approachDir] as Vec3 } : {}),
+      ...(teaching.placeToolQuaternion
+        ? { placeToolQuaternion: [...teaching.placeToolQuaternion] as Quat }
+        : {}),
+    }
+  }
+
+  function manualGraspNumberEqual(a: number | undefined, b: number | undefined): boolean {
+    if (a === undefined || b === undefined) return a === b
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return Number.isNaN(a) && Number.isNaN(b)
+    return Math.abs(a - b) <= 1e-9
+  }
+
+  function manualGraspNumbersEqual(
+    a: readonly number[] | undefined,
+    b: readonly number[] | undefined,
+  ): boolean {
+    if (!a || !b) return a === b
+    return a.length === b.length && a.every((value, index) => manualGraspNumberEqual(value, b[index]))
+  }
+
+  /** 草稿解析值是否与已保存动作的冻结原始参数逐项一致（id 除外；id 由保存动作决定）。 */
+  function manualGraspTeachingMatches(a: ManualGraspTeaching, b: ManualGraspTeaching): boolean {
+    return (
+      a.label === b.label &&
+      manualGraspNumberEqual(a.width, b.width) &&
+      manualGraspNumberEqual(a.aperture, b.aperture) &&
+      manualGraspNumbersEqual(a.toolQuaternion, b.toolQuaternion) &&
+      manualGraspNumbersEqual(a.graspPosition, b.graspPosition) &&
+      manualGraspNumbersEqual(a.approachDir, b.approachDir) &&
+      manualGraspNumberEqual(a.clearance, b.clearance) &&
+      manualGraspNumbersEqual(a.placeToolQuaternion, b.placeToolQuaternion)
+    )
+  }
+
+  /**
+   * 读取草稿并执行“静态”校验：域名校验（宽度 / 开度 / 四元数 / 方向 / 间隙）+
+   * 面板补充的 graspPosition 有限性与放置工具四元数归一化检查。
+   * 这里不运行 IK / 碰撞 / 接近 / 脱离，也不产生任何许可。
+   */
+  function readManualGraspDraft(): { teaching: ManualGraspTeaching; validation: ManualGraspValidationView } {
+    const fields = manualGraspDraft
+    const width = manualGraspFieldNumber(fields.width)
+    const aperture = manualGraspFieldNumber(fields.aperture)
+    const toolQuaternion = fields.toolQuaternion.map(manualGraspFieldNumber) as Quat
+    const posTexts = fields.graspPosition
+    const graspPosition = posTexts.some((text) => String(text ?? '').trim() !== '')
+      ? (posTexts.map(manualGraspFieldNumber) as Vec3)
+      : undefined
+    const dirTexts = fields.approachDir
+    const approachDir = dirTexts.some((text) => String(text ?? '').trim() !== '')
+      ? (dirTexts.map(manualGraspFieldNumber) as Vec3)
+      : undefined
+    const clearanceText = String(fields.clearance ?? '').trim()
+    const clearance = clearanceText === '' ? undefined : Number(clearanceText)
+    const placeTexts = fields.placeToolQuaternion
+    const placeToolQuaternion = placeTexts.some((text) => String(text ?? '').trim() !== '')
+      ? (placeTexts.map(manualGraspFieldNumber) as Quat)
+      : undefined
+    const label = String(fields.label ?? '').trim() || t('grasp.defaultLabel')
+    const teaching: ManualGraspTeaching = {
+      id: manualGraspActiveActionId.value ?? 'manual-grasp-draft',
+      label,
+      width,
+      aperture,
+      toolQuaternion,
+      ...(graspPosition !== undefined ? { graspPosition } : {}),
+      ...(approachDir !== undefined ? { approachDir } : {}),
+      ...(clearance !== undefined ? { clearance } : {}),
+      ...(placeToolQuaternion !== undefined ? { placeToolQuaternion } : {}),
+    }
+    const base = validateManualGraspTeaching(robot.value, teaching)
+    const issues: ManualGraspIssueView[] = base.issues.map((item) => ({
+      field: item.field,
+      code: item.code,
+      message: item.message,
+    }))
+    if (graspPosition !== undefined && !graspPosition.every((value) => Number.isFinite(value))) {
+      issues.push({
+        field: 'graspPosition',
+        code: 'grasp-position-invalid',
+        message: t('grasp.issue.graspPosition'),
+      })
+    }
+    if (placeToolQuaternion !== undefined) {
+      const finite = placeToolQuaternion.every((value) => Number.isFinite(value))
+      const norm = Math.hypot(
+        placeToolQuaternion[0],
+        placeToolQuaternion[1],
+        placeToolQuaternion[2],
+        placeToolQuaternion[3],
+      )
+      if (!finite || Math.abs(norm - 1) > 0.01) {
+        issues.push({
+          field: 'placeToolQuaternion',
+          code: 'place-quaternion-invalid',
+          message: t('grasp.issue.placeQuaternion'),
+        })
+      }
+    }
+    return {
+      teaching,
+      validation: {
+        ok: issues.length === 0,
+        issues,
+        expectedAperture: base.expectedAperture,
+        ruleVersion: base.ruleVersion,
+      },
+    }
+  }
+
+  const manualGraspDraftCheck = computed(() => readManualGraspDraft())
+  const manualGraspAutoSearch = computed<GraspCandidateSearch | null>(() => {
+    const asset = activeWorkpiece.value
+    if (!asset) return null
+    return searchBoxGraspCandidates({ robot: robot.value, active: asset })
+  })
+  /** 当前自动求解失败的真实原因（手动示教求解结果不在此展示）。 */
+  const manualGraspAutoFailure = computed<ManualGraspAutoFailureView | null>(() => {
+    if (manualGraspEvaluatedActionId.value) return null
+    const failure = evaluation.value?.candidate.failure ?? null
+    if (!failure) return null
+    return {
+      code: failure.reason,
+      category: failure.category,
+      phase: failure.phase,
+      stage: failure.stage,
+      wording: failure.wording,
+      notes: failure.notes.slice(0, 6),
+    }
+  })
+  const manualGraspWorkpiece = computed<ManualGraspWorkpieceView | null>(() => {
+    const asset = activeWorkpiece.value
+    if (!asset) return null
+    const runtime = state.assetStates?.[asset.id] ?? null
+    const posture =
+      runtime && runtime.posture !== 'unknown' ? runtime.posture : postureOfQuaternion(asset.quaternion)
+    return {
+      id: asset.id,
+      code: asset.code,
+      name: t(`assets.workpiece.${asset.kind}.name` as MessageKey),
+      kind: asset.kind,
+      position: [...asset.position] as Vec3,
+      quaternion: [...asset.quaternion] as Quat,
+      posture,
+      supportKind: runtime?.support?.kind ?? null,
+      supportObjectId: runtime?.support?.objectId ?? null,
+      supportFace: runtime?.support?.contactFace ?? null,
+      motion: runtime?.motion ?? null,
+    }
+  })
+  const manualGraspActiveAction = computed<ManualGraspActionRecord | null>(() => {
+    const id = manualGraspActiveActionId.value
+    return id ? manualGraspActions.value.find((item) => item.id === id) ?? null : null
+  })
+  const manualGraspActiveTargetMatches = computed(() => {
+    const action = manualGraspActiveAction.value
+    const asset = activeWorkpiece.value
+    return Boolean(
+      action && asset && action.robotId === robot.value.id && action.workpieceId === asset.id,
+    )
+  })
+  /** 草稿与已保存动作的原始参数一致、静态有效且机器人 / 工件匹配时，才视为“生效”。 */
+  const manualGraspDraftMatchesActive = computed(() => {
+    const action = manualGraspActiveAction.value
+    if (!action || !manualGraspActiveTargetMatches.value) return false
+    const check = manualGraspDraftCheck.value
+    return check.validation.ok && manualGraspTeachingMatches(check.teaching, action.teaching)
+  })
+  const manualGraspExpectedAperture = computed<number | null>(
+    () => manualGraspDraftCheck.value.validation.expectedAperture,
+  )
+  const manualGraspEffective = computed<ManualGraspTeaching | null>(() =>
+    manualGraspDraftMatchesActive.value ? manualGraspActiveAction.value?.teaching ?? null : null,
+  )
+  const manualGraspEffectiveId = computed(() => manualGraspEffective.value?.id ?? null)
+  /** 进入 buildPlanRequest 的手动示教字段（仅生效动作；始终 manualGraspOnly）。 */
+  const manualGraspRequestFields = computed<Pick<PlanRequest, 'manualGrasp' | 'manualGraspOnly'>>(() => {
+    const teaching = manualGraspEffective.value
+    if (!teaching) return {}
+    return { manualGrasp: cloneManualGraspTeaching(teaching), manualGraspOnly: true }
+  })
+  const manualGraspBinding = computed<ManualGraspBindingView | null>(() => {
+    const asset = activeWorkpiece.value
+    if (!asset) return null
+    const effective = manualGraspEffective.value
+    const check = manualGraspDraftCheck.value
+    const teaching = effective ?? check.teaching
+    const toolQuaternion = effective
+      ? effective.toolQuaternion
+      : manualGraspQuatUsable(check.teaching.toolQuaternion)
+        ? check.teaching.toolQuaternion
+        : null
+    const objectQuaternion = [...asset.quaternion] as Quat
+    let relativeQuaternion: Quat | null = null
+    if (toolQuaternion) {
+      relativeQuaternion = quatToTuple(
+        quatFromTuple(toolQuaternion).invert().multiply(quatFromTuple(objectQuaternion)),
+      )
+    }
+    return {
+      workpieceId: asset.id,
+      source: effective ? 'saved' : 'draft',
+      objectQuaternion,
+      toolQuaternion: toolQuaternion ? ([...toolQuaternion] as Quat) : null,
+      relativeQuaternion,
+      width: Number.isFinite(teaching.width) ? teaching.width : null,
+      aperture: Number.isFinite(teaching.aperture) ? teaching.aperture : null,
+      expectedAperture: check.validation.expectedAperture,
+    }
+  })
+  /** 标准朝下放置姿态：与规划器默认 tool-down 放置一致（toolDown(目标偏航)）。 */
+  const manualGraspStandardPlace = computed(() => {
+    const yawDeg = target.yawDeg
+    return {
+      targetYawDeg: yawDeg,
+      quaternion: toolDownQuaternion(degToRad(yawDeg)) as Quat,
+    }
+  })
+  /** 未覆盖放置工具姿态时，规划器将按 targetQ × qObjectPick⁻¹ × qToolPick 推导的默认值。 */
+  const manualGraspDerivedPlace = computed<Quat | null>(() => {
+    const asset = activeWorkpiece.value
+    const check = manualGraspDraftCheck.value
+    if (!asset || !manualGraspQuatUsable(check.teaching.toolQuaternion)) return null
+    const pose = getTargetWorldPose([target.x, target.y, target.z], target.yawDeg, cell.value)
+    return quatToTuple(
+      quatFromTuple(pose.quaternion)
+        .multiply(quatFromTuple([...asset.quaternion] as Quat).invert())
+        .multiply(quatFromTuple(check.teaching.toolQuaternion)),
+    )
+  })
+
+  function manualGraspRejectedResult(
+    code: string,
+    detail: string,
+    ruleVersion: string | null,
+    actionId: string | null = null,
+  ): ManualGraspResultView {
+    return {
+      actionId,
+      state: 'rejected',
+      phase: 'static',
+      generation: 'none',
+      validation: 'not-validated',
+      permit: false,
+      code,
+      detail,
+      commandIds: [],
+      violations: 0,
+      acceptedContacts: 0,
+      ruleVersion,
+      planId: null,
+      reviewRecordId: null,
+    }
+  }
+
+  /** 草稿被修改：清除旧校验 / 静态结果；若已有手动结果在当前草案下不再成立，则旧评估立即过期。 */
+  function manualGraspDraftChanged(): void {
+    manualGraspValidation.value = null
+    manualGraspStaticResult.value = null
+    const action = manualGraspActiveAction.value
+    if (action && (evaluation.value !== null || planState.value === 'ready' || planState.value === 'error')) {
+      // 修改草稿可能改变 manualGraspEffective：旧轨迹 / 旧许可不得继续显示为当前结果。
+      markPlanStale(cloneJoints(currentJoints.value))
+    }
+  }
+
+  function setManualGraspField(path: string, value: string): void {
+    const text = value === null || value === undefined ? '' : String(value)
+    const parts = path.split('.')
+    const root = parts[0]
+    if (parts.length === 1) {
+      if (root === 'label' || root === 'width' || root === 'aperture' || root === 'clearance') {
+        manualGraspDraft[root] = text
+      } else {
+        return
+      }
+    } else {
+      const index = Number(parts[1])
+      if (!Number.isInteger(index)) return
+      if (root === 'toolQuaternion' || root === 'placeToolQuaternion') {
+        if (index < 0 || index > 3) return
+        manualGraspDraft[root][index] = text
+      } else if (root === 'graspPosition' || root === 'approachDir') {
+        if (index < 0 || index > 2) return
+        manualGraspDraft[root][index] = text
+      } else {
+        return
+      }
+    }
+    if (root === 'placeToolQuaternion') manualGraspPlaceHelper.value = null
+    manualGraspDraftChanged()
+    manualGraspMessage.value = null
+  }
+
+  function seedManualGraspFromCandidate(candidateId?: string): boolean {
+    const search = manualGraspAutoSearch.value
+    if (!search) {
+      manualGraspMessage.value = t('grasp.message.noWorkpiece')
+      return false
+    }
+    const candidate = candidateId
+      ? search.candidates.find((item) => item.id === candidateId)
+      : search.candidates[0]
+    if (!candidate) {
+      manualGraspMessage.value = t('grasp.message.noCandidate')
+      return false
+    }
+    manualGraspDraft.width = manualGraspNumberText(candidate.width)
+    manualGraspDraft.aperture = manualGraspNumberText(candidate.aperture)
+    manualGraspDraft.toolQuaternion = manualGraspQuatText(candidate.toolQuaternion)
+    manualGraspDraft.graspPosition = manualGraspVec3Text(candidate.graspPosition)
+    manualGraspDraft.approachDir = manualGraspVec3Text(candidate.approachDir)
+    manualGraspDraft.clearance = ''
+    manualGraspSeed.value = {
+      candidateId: candidate.id,
+      strategy: candidate.strategy,
+      workpieceId: state.activeWorkpieceId ?? null,
+      original: {
+        width: candidate.width,
+        aperture: candidate.aperture,
+        toolQuaternion: [...candidate.toolQuaternion] as Quat,
+        graspPosition: [...candidate.graspPosition] as Vec3,
+        approachDir: [...candidate.approachDir] as Vec3,
+      },
+    }
+    manualGraspDraftChanged()
+    manualGraspMessage.value = t('grasp.message.seeded', { id: candidate.id })
+    return true
+  }
+
+  /** “使用标准朝下放置姿态”：填入 toolDown(目标偏航)，并记录原值 / 新值供追溯。 */
+  function applyManualGraspStandardPlacePose(): void {
+    const standard = manualGraspStandardPlace.value
+    const before = readManualGraspDraft().teaching.placeToolQuaternion
+    const previous = before && manualGraspQuatUsable(before) ? ([...before] as Quat) : null
+    const applied = [...standard.quaternion] as Quat
+    manualGraspDraft.placeToolQuaternion = manualGraspQuatText(applied)
+    manualGraspPlaceHelper.value = {
+      targetYawDeg: standard.targetYawDeg,
+      previous,
+      applied,
+    }
+    manualGraspDraftChanged()
+    manualGraspMessage.value = t('grasp.message.standardPlaceApplied')
+  }
+
+  /** 清除放置工具姿态覆盖：回到规划器按公式推导。 */
+  function clearManualGraspPlaceOverride(): void {
+    manualGraspDraft.placeToolQuaternion = ['', '', '', '']
+    manualGraspPlaceHelper.value = null
+    manualGraspDraftChanged()
+    manualGraspMessage.value = t('grasp.message.placeCleared')
+  }
+
+  function manualGraspPlaceOrigin(): ManualGraspPlaceOrigin {
+    const check = manualGraspDraftCheck.value
+    const place = check.teaching.placeToolQuaternion
+    const helper = manualGraspPlaceHelper.value
+    if (place && helper && manualGraspNumbersEqual(place, helper.applied)) return 'standard-down'
+    if (place) return 'manual'
+    return 'derived'
+  }
+
+  /** “验证抓取姿态”：只做静态输入校验（不运行规划，不产生许可）。 */
+  function validateManualGraspDraft(): ManualGraspValidationView {
+    const check = readManualGraspDraft()
+    manualGraspValidation.value = check.validation
+    if (check.validation.ok) {
+      manualGraspStaticResult.value = {
+        actionId: manualGraspEffective.value?.id ?? null,
+        state: 'static-ok',
+        phase: 'static',
+        generation: 'none',
+        validation: 'not-validated',
+        permit: false,
+        code: null,
+        detail: t('grasp.result.staticOkDetail'),
+        commandIds: [],
+        violations: 0,
+        acceptedContacts: 0,
+        ruleVersion: check.validation.ruleVersion,
+        planId: null,
+        reviewRecordId: null,
+      }
+      manualGraspMessage.value = t('grasp.message.staticOk')
+    } else {
+      manualGraspStaticResult.value = manualGraspRejectedResult(
+        check.validation.issues[0].code,
+        check.validation.issues.map((item) => `${item.field}: ${item.message}`).join('；'),
+        check.validation.ruleVersion,
+        manualGraspActiveActionId.value,
+      )
+      manualGraspMessage.value = t('grasp.message.staticFailed', {
+        count: check.validation.issues.length,
+      })
+    }
+    return check.validation
+  }
+
+  /**
+   * “保存为抓取动作”：校验通过才写入动作库，冻结原始参数并分配稳定 ID。
+   * 保存使旧评估过期；不求解、不授予任何许可。
+   */
+  function saveManualGraspAction(): ManualGraspActionRecord | null {
+    const check = readManualGraspDraft()
+    manualGraspValidation.value = check.validation
+    if (!check.validation.ok) {
+      manualGraspStaticResult.value = manualGraspRejectedResult(
+        check.validation.issues[0].code,
+        check.validation.issues.map((item) => `${item.field}: ${item.message}`).join('；'),
+        check.validation.ruleVersion,
+        manualGraspActiveActionId.value,
+      )
+      manualGraspMessage.value = t('grasp.message.saveBlocked', {
+        count: check.validation.issues.length,
+      })
+      return null
+    }
+    const asset = activeWorkpiece.value
+    if (!asset) {
+      manualGraspMessage.value = t('grasp.message.noWorkpiece')
+      return null
+    }
+    const active = manualGraspActiveAction.value
+    if (active && manualGraspDraftMatchesActive.value) {
+      manualGraspMessage.value = t('grasp.message.alreadySaved', { id: active.id })
+      return active
+    }
+    manualGraspSeq += 1
+    const id = `manual-grasp-${manualGraspSeq}`
+    const teaching = cloneManualGraspTeaching({ ...check.teaching, id, label: check.teaching.label ?? id })
+    const seed = manualGraspSeed.value
+    const helper = manualGraspPlaceHelper.value
+    const record: ManualGraspActionRecord = {
+      id,
+      label: teaching.label ?? id,
+      robotId: robot.value.id,
+      workpieceId: asset.id,
+      teaching,
+      savedSeq: manualGraspSeq,
+      seed:
+        seed && seed.workpieceId === (state.activeWorkpieceId ?? null)
+          ? {
+              ...seed,
+              original: {
+                ...seed.original,
+                toolQuaternion: [...seed.original.toolQuaternion] as Quat,
+                graspPosition: [...seed.original.graspPosition] as Vec3,
+                approachDir: [...seed.original.approachDir] as Vec3,
+              },
+            }
+          : null,
+      placeOrigin: manualGraspPlaceOrigin(),
+      placeHelper: helper
+        ? {
+            targetYawDeg: helper.targetYawDeg,
+            previous: helper.previous ? ([...helper.previous] as Quat) : null,
+            applied: [...helper.applied] as Quat,
+          }
+        : null,
+      commandIds: [],
+      planId: null,
+      lastOutcome: null,
+      permitOnSave: false,
+    }
+    manualGraspActions.value = [...manualGraspActions.value, record]
+    manualGraspActiveActionId.value = id
+    manualGraspStaticResult.value = null
+    // 新保存的动作立即成为生效的 manualGrasp 输入：旧自动 / 旧手动评估过期。
+    markPlanStale(cloneJoints(currentJoints.value))
+    manualGraspMessage.value = t('grasp.message.saved', { id })
+    return record
+  }
+
+  /** 采用历史已保存动作：把冻结的原始参数回填草稿并设为当前动作（仍需重新验证）。 */
+  function selectManualGraspAction(id: string): boolean {
+    const record = manualGraspActions.value.find((item) => item.id === id)
+    if (!record) return false
+    manualGraspActiveActionId.value = record.id
+    manualGraspDraft.label = record.teaching.label ?? t('grasp.defaultLabel')
+    manualGraspDraft.width = manualGraspNumberText(record.teaching.width)
+    manualGraspDraft.aperture = manualGraspNumberText(record.teaching.aperture)
+    manualGraspDraft.toolQuaternion = manualGraspQuatText(record.teaching.toolQuaternion)
+    manualGraspDraft.graspPosition = record.teaching.graspPosition
+      ? manualGraspVec3Text(record.teaching.graspPosition)
+      : ['', '', '']
+    manualGraspDraft.approachDir = record.teaching.approachDir
+      ? manualGraspVec3Text(record.teaching.approachDir)
+      : ['', '', '']
+    manualGraspDraft.clearance =
+      record.teaching.clearance === undefined ? '' : manualGraspNumberText(record.teaching.clearance)
+    manualGraspDraft.placeToolQuaternion = record.teaching.placeToolQuaternion
+      ? manualGraspQuatText(record.teaching.placeToolQuaternion)
+      : ['', '', '', '']
+    manualGraspSeed.value = record.seed
+      ? {
+          ...record.seed,
+          original: {
+            ...record.seed.original,
+            toolQuaternion: [...record.seed.original.toolQuaternion] as Quat,
+            graspPosition: [...record.seed.original.graspPosition] as Vec3,
+            approachDir: [...record.seed.original.approachDir] as Vec3,
+          },
+        }
+      : null
+    manualGraspPlaceHelper.value = record.placeHelper
+      ? {
+          targetYawDeg: record.placeHelper.targetYawDeg,
+          previous: record.placeHelper.previous
+            ? ([...record.placeHelper.previous] as Quat)
+            : null,
+          applied: [...record.placeHelper.applied] as Quat,
+        }
+      : null
+    manualGraspValidation.value = null
+    manualGraspStaticResult.value = null
+    if (evaluation.value !== null || planState.value === 'ready' || planState.value === 'error') {
+      markPlanStale(cloneJoints(currentJoints.value))
+    }
+    manualGraspMessage.value = manualGraspActiveTargetMatches.value
+      ? t('grasp.message.selected', { id: record.id })
+      : t('grasp.message.targetMismatch', { id: record.id })
+    return true
+  }
+
+  /** 停用当前手动动作（历史保留）；当前求解回退到自动标准 / 有限候选。 */
+  function deactivateManualGraspAction(): void {
+    if (manualGraspActiveActionId.value === null) return
+    manualGraspActiveActionId.value = null
+    manualGraspValidation.value = null
+    manualGraspStaticResult.value = null
+    manualGraspPlaceHelper.value = null
+    if (evaluation.value !== null || planState.value === 'ready' || planState.value === 'error') {
+      markPlanStale(cloneJoints(currentJoints.value))
+    }
+    manualGraspMessage.value = t('grasp.message.deactivated')
+  }
+
+  /**
+   * “验证接近与脱离并复核”：先做静态校验，再要求草稿与已保存动作一致，
+   * 最后以 manualGraspOnly 触发真实 Worker 规划 + 统一 simulate 验证。
+   * 静态失败 / 未保存 / 目标不匹配时明确拒绝，不启动规划，也不产生许可。
+   */
+  function verifyManualGrasp(): void {
+    if (isSettling.value || planState.value === 'planning') {
+      manualGraspMessage.value = t('grasp.message.busy')
+      return
+    }
+    if (!activeWorkpiece.value) {
+      manualGraspValidation.value = null
+      manualGraspStaticResult.value = manualGraspRejectedResult(
+        'no-active-workpiece',
+        t('grasp.message.noWorkpiece'),
+        null,
+      )
+      manualGraspMessage.value = t('grasp.message.noWorkpiece')
+      return
+    }
+    const check = readManualGraspDraft()
+    manualGraspValidation.value = check.validation
+    if (!check.validation.ok) {
+      manualGraspStaticResult.value = manualGraspRejectedResult(
+        check.validation.issues[0].code,
+        check.validation.issues.map((item) => `${item.field}: ${item.message}`).join('；'),
+        check.validation.ruleVersion,
+        manualGraspActiveActionId.value,
+      )
+      manualGraspMessage.value = t('grasp.message.verifyBlockedStatic', {
+        count: check.validation.issues.length,
+      })
+      return
+    }
+    const action = manualGraspActiveAction.value
+    if (!action) {
+      manualGraspStaticResult.value = manualGraspRejectedResult(
+        'no-saved-action',
+        t('grasp.message.verifyNeedsSaved'),
+        check.validation.ruleVersion,
+      )
+      manualGraspMessage.value = t('grasp.message.verifyNeedsSaved')
+      return
+    }
+    if (!manualGraspActiveTargetMatches.value) {
+      const detail = t('grasp.message.verifyMismatch', { id: action.id })
+      manualGraspStaticResult.value = manualGraspRejectedResult(
+        'action-target-mismatch',
+        detail,
+        check.validation.ruleVersion,
+        action.id,
+      )
+      manualGraspMessage.value = detail
+      return
+    }
+    if (!manualGraspDraftMatchesActive.value) {
+      const detail = t('grasp.message.verifyDirty', { id: action.id })
+      manualGraspStaticResult.value = manualGraspRejectedResult(
+        'draft-unsaved',
+        detail,
+        check.validation.ruleVersion,
+        action.id,
+      )
+      manualGraspMessage.value = detail
+      return
+    }
+    manualGraspStaticResult.value = null
+    manualGraspMessage.value = t('grasp.message.verifyStarted', { id: action.id })
+    if (isPlaying.value) pausePlayback()
+    const start = cloneJoints(source.value === 'manual' ? manualJoints.value : currentJoints.value)
+    recordOperation('task.solve', robot.value.id, { trigger: 'manual' })
+    scheduleReplan(start, 'manual')
+  }
+
+  // 机器人或活动工件改变：候选原值 / 标准放置辅助 / 静态校验不再对应当前工件。
+  watch(
+    () => [robotId.value, state.activeWorkpieceId] as const,
+    () => {
+      manualGraspSeed.value = null
+      manualGraspPlaceHelper.value = null
+      manualGraspValidation.value = null
+      manualGraspStaticResult.value = null
+    },
+  )
+
   /** 固定种子工作空间点云（joint-space-uniform 运动学采样）。 */
   const workspaceVisible = ref(false)
   const workspaceResult = shallowRef<WorkspaceSampleResult | null>(null)
@@ -408,6 +1457,7 @@ export function useWorkcell() {
   let tweenRaf = 0
   const planJobs = createMotionJobRunner()
   const manualJobs = createMotionJobRunner()
+  const diagnosticJobs = createMotionJobRunner()
   let jogRaf = 0
   let jogTarget: { index: number; radians: number } | null = null
   let checkedJogPose: { query: ReturnType<typeof createManualCollisionQuery>; pose: readonly number[] } | null = null
@@ -427,6 +1477,12 @@ export function useWorkcell() {
   let beltLast = 0
   let disposed = false
   let autoSolveTimer: ReturnType<typeof setTimeout> | null = null
+  let librarySeq = 0
+  let reviewSeq = 0
+  let reviewEpoch = 0
+  let diagnosticSeq = 0
+  let diagnosticEpoch = 0
+  let diagnosticEntrySnapshot: DiagnosticEntrySnapshot | null = null
 
   function robotHomeJoints(def: RobotDefinition = robot.value): number[] {
     return clampToLimits(def, def.homeJointsDeg.map(degToRad))
@@ -465,6 +1521,87 @@ export function useWorkcell() {
     })
   }
 
+  /** 当前场景（不含机器人对象；机器人单独取 robot.value）的纯数据快照。 */
+  function currentSimulationScenario(): SimulationScenario {
+    const pose = getTargetWorldPose([target.x, target.y, target.z], target.yawDeg, cell.value)
+    return {
+      cell: cell.value,
+      workpieces: snapshotAssets(state.workpieces),
+      obstacles: snapshotAssets(state.obstacles),
+      activeWorkpieceId: state.activeWorkpieceId ?? '',
+      target: { position: [...pose.position] as Vec3, quaternion: [...pose.quaternion] as Quat },
+    }
+  }
+
+  function planOrigin(source: MotionPlan['source']): PlanLibraryEntry['origin'] {
+    return source === 'auto-planner' || source === 'manual' || source === 'imported' || source === 'diagnostic-fixture'
+      ? (source === 'diagnostic-fixture' ? 'diagnostic' : source)
+      : 'unknown'
+  }
+
+  /** 场景、关节或配置变化：版本号 +1，把旧复核记录标为 stale（不删除），并使迟到结果失效。 */
+  function invalidateSceneReviews(): void {
+    sceneRevision.value += 1
+    reviewEpoch += 1
+    // 手动抓取结果的归因随场景 / 配置失效；旧评估不得再显示为当前手动求解结果。
+    manualGraspEvaluatedActionId.value = null
+    reviewRecords.value = markReviewsStale(
+      reviewRecords.value,
+      sceneRevision.value,
+      '场景、关节或配置已改变，该结果已过期',
+    )
+    invalidateAssessment('场景、关节或配置已改变，旧抓取评估已过期')
+  }
+
+  function recordPlanReview(
+    plan: MotionPlan,
+    evaluation: CandidateEvaluation,
+    mismatch: TaskBindingDiff | null,
+    trigger: PlanReviewRecord['trigger'],
+    taskBinding: PlanTaskBinding | null,
+  ): PlanReviewRecord {
+    reviewSeq += 1
+    const record: PlanReviewRecord = {
+      id: `RV-${String(reviewSeq).padStart(4, '0')}`,
+      planId: plan.id,
+      planLabel: plan.name,
+      planSource: plan.source,
+      planFingerprint: planFingerprint(plan),
+      evaluation,
+      taskBinding,
+      mismatch,
+      sceneRevision: sceneRevision.value,
+      trigger,
+      stale: false,
+      staleReason: null,
+      computedAtSeq: reviewSeq,
+      note: null,
+    }
+    reviewRecords.value = [...reviewRecords.value, record].slice(-60)
+    return record
+  }
+
+  /** 规划得到的新方案只作为候选进入方案库；不自动成为基准或工作方案。 */
+  function registerPlannedPlan(plan: MotionPlan, evaluation: CandidateEvaluation): void {
+    librarySeq += 1
+    const binding = buildTaskBinding(robot.value, currentSimulationScenario())
+    const passed = evaluation.permit.normalExecution
+    planLibrary.value = addPlanEntry(planLibrary.value, {
+      id: plan.id,
+      plan,
+      parentId: null,
+      origin: planOrigin(plan.source),
+      note: '任务求解候选',
+      taskBinding: binding,
+      createdSeq: librarySeq,
+      passed,
+      passedSeq: passed ? librarySeq : null,
+    })
+    planLibrary.value = setPlanReviewTarget(planLibrary.value, plan.id)
+    retainedPlan.value = plan
+    recordPlanReview(plan, evaluation, null, 'solve', binding)
+  }
+
   function evaluationPerformance(candidate: CandidateEvaluation, computeMs: number): SolveRun['performance'] {
     const measured = Number.isFinite(computeMs) && computeMs > 0 ? Math.round(computeMs * 1000) / 1000 : 0
     const seq = candidate.candidate.sequence
@@ -494,6 +1631,8 @@ export function useWorkcell() {
       'start-joints-out-of-limits': 'joint-limit',
       'compiled-sample-out-of-limits': 'joint-limit',
       'complete-candidate-failed-validation': 'validation-failed',
+      'workpiece-not-stable': 'workpiece-not-stable',
+      'workpiece-out-of-bounds': 'workpiece-out-of-bounds',
     }
     if (reason in reasonCodes) return reasonCodes[reason]
     if (reason.startsWith('invalid-search-budget') || reason.startsWith('invalid-ik-max-iterations')) return 'invalid-start'
@@ -641,7 +1780,7 @@ export function useWorkcell() {
   /** 可回放时长：完整候选为整条轨迹；部分候选只到最后一个已保留样本的时刻。 */
   const playbackDuration = computed(() => {
     const current = evaluation.value
-    if (current?.candidate.generation === 'partial' && diagnosticReplayActive.value) {
+    if (current?.candidate.generation === 'partial') {
       const samples = current.candidate.partial?.samples ?? []
       return samples.length > 0 ? samples[samples.length - 1].time : 0
     }
@@ -767,6 +1906,14 @@ export function useWorkcell() {
     return { position: [...targetWorldPosition.value] as Vec3, quaternion: [...targetQuaternion.value] as Quat }
   })
 
+  /** V2.0-2A 活动工件运行状态：运动 / 支撑 / 姿态 / 抓取评估 / 历史事件。 */
+  const activeWorkpieceRuntime = computed<WorkpieceRuntimeState | null>(() => {
+    const asset = activeWorkpiece.value
+    if (!asset) return null
+    return state.assetStates?.[asset.id] ?? null
+  })
+  const assetRuntimeStates = computed<Record<string, WorkpieceRuntimeState>>(() => state.assetStates ?? {})
+
   const trajectoryWorldPoints = computed<Vec3[]>(() => {
     const base = cell.value.robotBase
     const current = evaluation.value
@@ -787,10 +1934,87 @@ export function useWorkcell() {
   )
   /** 事件定位时传给三维场景的相关对象 ID（源对象 × 目标对象；未命中映射时由场景回落）。 */
   const eventHighlightIds = computed<string[]>(() => {
+    if (diagnosticHighlightIds.value.length > 0) return [...diagnosticHighlightIds.value]
     const event = selectedEvent.value
     if (!event) return []
     return [event.source, event.targetId].filter((id): id is string => typeof id === 'string' && id.length > 0)
   })
+
+  /** V2.0：部分候选 / 无候选的中断事实（指令、帧、最后样本、首个缺失时间、原因）。 */
+  const interruptionInfo = computed<InterruptionInfo | null>(() => {
+    const current = evaluation.value
+    if (!current) return null
+    const candidate = current.candidate
+    if (candidate.generation === 'complete') return null
+    const inter = candidate.interruption ?? null
+    const partial = candidate.partial
+    const failure = candidate.failure
+    return {
+      commandId: inter?.commandId ?? partial?.nextMissingStepId ?? failure?.stage ?? null,
+      commandIndex: inter?.commandIndex ?? null,
+      frame: inter?.frame ?? null,
+      frames: inter?.frames ?? null,
+      lastSampleIndex: partial?.lastValidPose?.sampleIndex ?? null,
+      lastSampleTime: partial?.lastValidPose?.time ?? null,
+      lastValidPose: partial?.lastValidPose ?? null,
+      nextMissingTime: partial?.nextMissingTime ?? null,
+      nextMissingStepId: partial?.nextMissingStepId ?? null,
+      failureIndex: partial?.failureIndex ?? null,
+      sampleCount: partial?.samples.length ?? 0,
+      failureCategory: failure?.category ?? null,
+      failureReason: failure?.wording ?? null,
+      failureStage: failure?.stage ?? null,
+    }
+  })
+
+  /**
+   * 失败目标点（红色标记）：只使用方案中明确写出的指令目标。
+   * 若编译中断发生在 MoveL 中间帧（frame > 0），当前记录没有该帧的位姿，返回 null，
+   * 面板显示“失败帧位姿未记录”，不推算补画。
+   */
+  const failedTargetWorld = computed<Vec3 | null>(() => {
+    const info = interruptionInfo.value
+    if (!info) return null
+    if (info.frame !== null && info.frame > 0) return null
+    const plan = taskPlan.value ?? reviewPlan.value
+    if (!plan || !info.commandId) return null
+    const command = plan.commands.find((item) => item.id === info.commandId)
+    if (!command) return null
+    const base = cell.value.robotBase
+    if (command.kind === 'MoveL') {
+      return [
+        base[0] + command.targetPose.position[0],
+        base[1] + command.targetPose.position[1],
+        base[2] + command.targetPose.position[2],
+      ]
+    }
+    if (command.kind === 'MoveJ') {
+      const tcp = forwardKinematics(robot.value, command.targetJoints).tcp
+      return [base[0] + tcp.position[0], base[1] + tcp.position[1], base[2] + tcp.position[2]]
+    }
+    return null
+  })
+
+  const diagnosticMarkers = computed<DiagnosticMarkers | null>(() => {
+    const lastValid = interruptionInfo.value?.lastValidPose ?? null
+    if (!lastValid && !failedTargetWorld.value) return null
+    const base = cell.value.robotBase
+    return {
+      lastValid: lastValid
+        ? [
+            base[0] + lastValid.tcp.position[0],
+            base[1] + lastValid.tcp.position[1],
+            base[2] + lastValid.tcp.position[2],
+          ]
+        : null,
+      failedTarget: failedTargetWorld.value,
+    }
+  })
+
+  /** 部分候选的已生成段是未验证中性色，不能染成已通过的颜色。 */
+  const trajectoryTone = computed<'normal' | 'unvalidated'>(() =>
+    evaluation.value?.candidate.generation === 'partial' ? 'unvalidated' : 'normal',
+  )
 
   /** 固定种子点云的场景世界坐标（基座系 TCP 位置 + 机械臂基座偏移）。 */
   const workspaceWorldPoints = computed<Vec3[]>(() => {
@@ -1104,6 +2328,9 @@ export function useWorkcell() {
   function buildPlanRequest(startJoints: readonly number[]): PlanRequest {
     syncThreeRTargetYaw()
     const pose = getTargetWorldPose([target.x, target.y, target.z], target.yawDeg, cell.value)
+    // V2.0-4 G04：只有与当前草稿一致且针对当前机器人 / 工件的手动示教动作才进入请求；
+    // manualGraspOnly 使真实 Worker 只尝试人工候选，不回退到自动标准 / 有限候选。
+    const manualFields = manualGraspRequestFields.value
     return {
       robot: robot.value,
       cell: cell.value,
@@ -1113,6 +2340,18 @@ export function useWorkcell() {
       target: { position: [...pose.position] as Vec3, quaternion: [...pose.quaternion] as Quat },
       startJoints: cloneJoints(startJoints),
       homeJoints: robotHomeJoints(),
+      // 纯数据快照：Vue 响应式代理不能直接 postMessage 给 Worker。
+      assetStates: JSON.parse(
+        JSON.stringify(
+          Object.fromEntries(
+            Object.entries(state.assetStates ?? {}).map(([id, runtime]) => [
+              id,
+              { motion: runtime.motion, outOfBounds: runtime.outOfBounds },
+            ]),
+          ),
+        ),
+      ) as PlanRequest['assetStates'],
+      ...manualFields,
     }
   }
 
@@ -1190,6 +2429,12 @@ export function useWorkcell() {
   function startPlanning(request: PlanRequest, trigger: SolveTrigger, snapshot: ExperimentSnapshot): void {
     const { robot: model, ...input } = request
     const startJoints = request.startJoints
+    const epoch = ++reviewEpoch
+    const manualActionId =
+      request.manualGraspOnly && request.manualGrasp ? request.manualGrasp.id : null
+    // 结果归因：只有真实以 manualGraspOnly 求解的评估才归到对应手动动作。
+    manualGraspEvaluatedActionId.value = manualActionId
+    manualGraspStaticResult.value = null
     planState.value = 'planning'
     planError.value = null
     evaluation.value = null
@@ -1205,6 +2450,8 @@ export function useWorkcell() {
       target: request.target,
     }
     planJobs.run({ kind: 'task', robotId: model.id, request: input }, (reply) => {
+      // 迟到的后台结果不得覆盖新选择 / 新场景（epoch 在场景、选择或下一次复核时递增）。
+      if (epoch !== reviewEpoch) return
       let currentEvaluation: CandidateEvaluation
       let plan: MotionPlan | null = null
       if (reply?.kind === 'task') {
@@ -1220,78 +2467,910 @@ export function useWorkcell() {
       const computeMs = reply?.kind === 'task' ? reply.computeMs : 0
       recordSolveRun({ trigger, evaluation: currentEvaluation, motionPlan: plan, snapshot, computeMs })
       planRevision.value += 1
+      // 失败任务的原始输入（求解调用时的场景与配置）保留给诊断参考轨迹使用。
+      lastFailedTask.value = currentEvaluation.permit.normalExecution
+        ? null
+        : {
+            robotId: model.id,
+            request: JSON.parse(JSON.stringify(input)) as Omit<PlanRequest, 'robot'>,
+            scenario: JSON.parse(JSON.stringify(scenario)) as SimulationScenario,
+          }
+      if (plan) registerPlannedPlan(plan, currentEvaluation)
+      applyGraspAssessmentFromEvaluation(currentEvaluation)
       applySolveEvaluation(currentEvaluation, plan, startJoints)
+      if (manualActionId) {
+        const passed = currentEvaluation.permit.normalExecution
+        const failure = currentEvaluation.candidate.failure
+        const code = passed
+          ? null
+          : failure?.reason ??
+            (currentEvaluation.candidate.generation === 'complete'
+              ? 'validation-failed'
+              : 'not-validated')
+        const commandIds = plan?.commands.map((command) => command.id) ?? []
+        manualGraspActions.value = manualGraspActions.value.map((item) =>
+          item.id === manualActionId
+            ? {
+                ...item,
+                commandIds: [...commandIds],
+                planId: plan?.id ?? null,
+                lastOutcome: { state: passed ? 'passed' : 'failed', code },
+              }
+            : item,
+        )
+        manualGraspMessage.value = passed
+          ? t('grasp.message.verifyPassed', { id: manualActionId })
+          : t('grasp.message.verifyFailed', { id: manualActionId, code: code ?? 'failed' })
+      }
     })
   }
 
-  /** 用上次任务求解的结构化 MotionPlan 在当前场景重新验证：不重规划、不改写候选、不自动触发。 */
+  /** 当前复核对象：方案库显式选中的方案；V1.0 遗留的 retainedPlan 作为兜底。 */
+  const reviewPlanEntry = computed<PlanLibraryEntry | null>(
+    () => findPlanEntry(planLibrary.value, planLibrary.value.reviewId),
+  )
+  const reviewPlan = computed<MotionPlan | null>(() => reviewPlanEntry.value?.plan ?? retainedPlan.value)
+
+  /** 「按当前场景复核」的禁用原因；null = 可以发起。 */
+  const reviewBlockedCode = computed<ReviewBlockedCode | null>(() => {
+    const plan = reviewPlan.value
+    if (!plan) return 'no-plan'
+    if (plan.robotId && plan.robotId !== robot.value.id) return 'model-mismatch'
+    if (planState.value === 'planning') return 'busy'
+    if (isSettling.value || planState.value === 'settling') return 'settling'
+    if (isDragging.value) return 'dragging'
+    return null
+  })
+  /** 兼容 V1.0 的导出名：现在表示“复核入口可用”，不再受 stale 限制。 */
+  const canRevalidateRetainedPlan = computed(() => reviewBlockedCode.value === null)
+
+  /** 当前复核方案最近一条记录（可为 stale）。 */
+  const latestReviewForReviewPlan = computed<PlanReviewRecord | null>(() => {
+    const planId = reviewPlanEntry.value?.id ?? null
+    if (!planId) return null
+    for (let index = reviewRecords.value.length - 1; index >= 0; index -= 1) {
+      if (reviewRecords.value[index].planId === planId) return reviewRecords.value[index]
+    }
+    return null
+  })
+
+  /** 最近一条复核记录（任意方案），用于“旧结果已过期但原记录保留”的展示。 */
+  const latestReviewRecord = computed<PlanReviewRecord | null>(
+    () => reviewRecords.value[reviewRecords.value.length - 1] ?? null,
+  )
+
+  /**
+   * V2.0-4 G04 手动抓取结果：通过 / 失败只读真实四层评估（evaluation / taskPlan / 复核记录）；
+   * 静态校验或被拒绝（未进入求解）时展示静态结果，绝不自行给出许可。
+   */
+  const manualGraspResult = computed<ManualGraspResultView | null>(() => {
+    const current = evaluation.value
+    const evaluatedActionId = manualGraspEvaluatedActionId.value
+    if (current && evaluatedActionId && evaluatedActionId === manualGraspActiveActionId.value) {
+      const failure = current.candidate.failure
+      const passed = current.permit.normalExecution
+      const plan = taskPlan.value
+      const code = passed
+        ? null
+        : failure?.reason ??
+          (current.candidate.generation === 'complete' ? 'validation-failed' : 'not-validated')
+      return {
+        actionId: evaluatedActionId,
+        state: passed ? 'passed' : 'failed',
+        phase: 'solve',
+        generation: current.candidate.generation,
+        validation: current.validation.status,
+        permit: passed,
+        code,
+        detail: failure
+          ? failure.wording
+          : passed
+            ? t('grasp.result.passedDetail')
+            : current.validation.note ?? current.validation.detail ?? t('grasp.result.failedDetail'),
+        commandIds: plan?.commands.map((command) => command.id) ?? [],
+        violations: current.validation.violations.length,
+        acceptedContacts: current.validation.acceptedContacts?.length ?? 0,
+        ruleVersion: current.validation.checks?.contactRulesVersion ?? null,
+        planId: plan?.id ?? null,
+        reviewRecordId: latestReviewRecord.value?.id ?? null,
+      }
+    }
+    return manualGraspStaticResult.value
+  })
+
+  /**
+   * 用当前复核对象的结构化 MotionPlan 在当前场景重新验证：
+   * 显式从方案初态编译、不重规划、不改写方案；旧结果仅标 stale。
+   */
   function revalidateRetainedPlan(): void {
-    const plan = retainedPlan.value
-    if (!plan || plan.robotId !== robot.value.id) return
-    if (planState.value === 'planning' || planState.value === 'settling' || isSettling.value) return
+    const plan = reviewPlan.value
+    if (!plan || reviewBlockedCode.value) return
     if (isPlaying.value) pausePlayback()
     cancelManualMotion()
     cancelTween()
     cancelRotationTimer()
     cancelPlanning()
+    const epoch = ++reviewEpoch
+    const revision = sceneRevision.value
     planState.value = 'planning'
     planError.value = null
     evaluation.value = null
     taskPlan.value = null
+    // 复核已有方案不是 manualGraspOnly 求解：不把结果归因到手动动作。
+    manualGraspEvaluatedActionId.value = null
     selectedEventId.value = null
     diagnosticReplayActive.value = false
     time.value = 0
     recordOperation('task.solve', robot.value.id, { trigger: 'revalidate' })
-    const scenario = {
-      cell: cell.value,
-      workpieces: snapshotAssets(state.workpieces),
-      obstacles: snapshotAssets(state.obstacles),
-      activeWorkpieceId: state.activeWorkpieceId ?? '',
-      target: {
-        position: [...targetWorldPosition.value] as Vec3,
-        quaternion: [...targetQuaternion.value] as Quat,
-      },
-    }
+    const scenario = currentSimulationScenario()
+    const entry = reviewPlanEntry.value
+    const binding = entry?.taskBinding ?? null
+    const mismatch = diffTaskBinding(binding, buildTaskBinding(robot.value, scenario))
     const snapshot = snapshotFromRequest({
       robot: robot.value,
-      cell: cell.value,
-      workpieces: snapshotAssets(state.workpieces),
-      obstacles: snapshotAssets(state.obstacles),
-      activeWorkpieceId: state.activeWorkpieceId ?? '',
+      cell: scenario.cell,
+      workpieces: scenario.workpieces,
+      obstacles: scenario.obstacles,
+      activeWorkpieceId: scenario.activeWorkpieceId,
       target: scenario.target,
       startJoints: [...plan.initialJoints],
       homeJoints: robotHomeJoints(),
     })
     planJobs.run({ kind: 'validate', robotId: robot.value.id, plan, scenario }, (reply) => {
+      // 计算期间切换模型、方案或场景：迟到结果不得覆盖新选择。
+      if (epoch !== reviewEpoch || revision !== sceneRevision.value) return
       if (!reply || reply.kind !== 'validate') {
         planError.value = { code: 'worker-failed', detail: t('plan.codes.worker-failed') }
         planState.value = 'error'
         return
       }
+      const gated = gateEvaluationByBinding(reply.evaluation, mismatch)
       recordSolveRun({
         trigger: 'revalidate',
-        evaluation: reply.evaluation,
+        evaluation: gated,
         motionPlan: plan,
         snapshot,
         computeMs: reply.computeMs,
       })
+      recordPlanReview(plan, gated, mismatch, 'revalidate', binding)
+      if (gated.permit.normalExecution) {
+        librarySeq += 1
+        planLibrary.value = markPlanEntryPassed(planLibrary.value, plan.id, librarySeq)
+      }
       planRevision.value += 1
-      applySolveEvaluation(reply.evaluation, plan, plan.initialJoints)
+      applySolveEvaluation(gated, plan, plan.initialJoints)
     })
   }
 
-  const canRevalidateRetainedPlan = computed(
-    () =>
-      retainedPlan.value !== null &&
-      retainedPlan.value.robotId === robot.value.id &&
-      planState.value === 'stale' &&
-      !isSettling.value,
-  )
+  /** 显式把方案设为基准（用户动作，不自动触发）。 */
+  function designateBaseline(planId: string | null): void {
+    const entry = findPlanEntry(planLibrary.value, planId)
+    if (!entry) return
+    planLibrary.value = setBaselinePlan(planLibrary.value, planId)
+    recordOperation('plan.baseline', entry.id, { robot: robot.value.id })
+  }
+
+  /** 显式采用方案为工作方案（用户动作，不自动触发）。 */
+  function adoptWorkingPlan(planId: string | null): void {
+    const entry = findPlanEntry(planLibrary.value, planId)
+    if (!entry) return
+    planLibrary.value = setWorkingPlan(planLibrary.value, planId)
+    recordOperation('plan.adopt', entry.id, { robot: robot.value.id })
+  }
+
+  /** 切换“按当前场景复核”的对象；旧 active 评估清空，历史记录保留并标记过期。 */
+  function selectReviewPlan(planId: string | null): void {
+    if (planLibrary.value.reviewId === planId) return
+    if (planId !== null && !findPlanEntry(planLibrary.value, planId)) return
+    planLibrary.value = setPlanReviewTarget(planLibrary.value, planId)
+    reviewEpoch += 1
+    cancelPlanning()
+    cancelManualMotion()
+    cancelTween()
+    pausePlayback()
+    evaluation.value = null
+    taskPlan.value = null
+    manualGraspEvaluatedActionId.value = null
+    selectedEventId.value = null
+    diagnosticReplayActive.value = false
+    planError.value = null
+    sequence.value = emptySequence(cloneJoints(manualJoints.value))
+    planState.value = 'stale'
+    planDirty.value = true
+    time.value = 0
+  }
+
+  /**
+   * 把一个外部 / 受控样例方案登记进方案库并设为复核对象（V2.0-0 受控验收入口，
+   * V2.0-6 导入沿用同一入口）。不自动采用为基准或工作方案。
+   */
+  function registerExternalPlan(plan: MotionPlan, note = '受控样例'): void {
+    librarySeq += 1
+    planLibrary.value = addPlanEntry(planLibrary.value, {
+      id: plan.id,
+      plan,
+      parentId: null,
+      origin: planOrigin(plan.source),
+      note,
+      taskBinding: null,
+      createdSeq: librarySeq,
+      passed: false,
+      passedSeq: null,
+    })
+    selectReviewPlan(plan.id)
+    retainedPlan.value = plan
+    recordOperation('plan.select', plan.id, { note })
+  }
+
+  /* ------------------------------------------------------------ V2.0-3 方案编辑 */
+
+  function replaceLibraryPlan(plan: MotionPlan): void {
+    planLibrary.value = {
+      ...planLibrary.value,
+      entries: planLibrary.value.entries.map((entry) =>
+        entry.id === plan.id ? { ...entry, plan } : entry,
+      ),
+    }
+  }
+
+  /** 方案内容改变：旧评估 / 旧复核记录过期，当前草案回到待复核。 */
+  function invalidateForPlanEdit(): void {
+    evaluation.value = null
+    taskPlan.value = null
+    selectedEventId.value = null
+    diagnosticReplayActive.value = false
+    planError.value = null
+    planState.value = 'stale'
+    sequence.value = emptySequence(cloneJoints(manualJoints.value))
+    time.value = 0
+    invalidateSceneReviews()
+  }
+
+  /**
+   * 从当前复核对象另建编辑副本：新方案 ID，未改指令 ID 不变；父方案与来源由方案库保存。
+   * 不覆盖原方案，不自动采用为基准。
+   */
+  function beginPlanEdit(): void {
+    const entry = reviewPlanEntry.value
+    if (!entry) return
+    const newId = deriveNewPlanId(planLibrary.value.entries.map((item) => item.id), entry.id)
+    const newPlan = copyPlanAsNew(entry.plan, {
+      id: newId,
+      name: `${entry.plan.name} · 编辑`,
+      source: 'manual',
+    })
+    librarySeq += 1
+    planLibrary.value = addPlanEntry(planLibrary.value, {
+      id: newId,
+      plan: newPlan,
+      parentId: entry.id,
+      origin: 'manual',
+      note: '方案编辑副本',
+      taskBinding: entry.taskBinding,
+      createdSeq: librarySeq,
+      passed: false,
+      passedSeq: null,
+    })
+    planLibrary.value = setPlanReviewTarget(planLibrary.value, newId)
+    retainedPlan.value = newPlan
+    planEditor.value = createPlanEditorState(newPlan, robot.value.joints.length)
+    selectedEditorCommandId.value = newPlan.commands[0]?.id ?? null
+    planEditorError.value = null
+    selectedTeachPointId.value = null
+    teachPointError.value = null
+    localReplacementPreview.value = null
+    localReplacementError.value = null
+    pendingLocalReplacement = null
+    invalidateForPlanEdit()
+    recordOperation('plan.select', newId, { editedFrom: entry.id })
+  }
+
+  function syncAfterEditorChange(next: PlanEditorState): void {
+    localReplacementPreview.value = null
+    localReplacementError.value = null
+    pendingLocalReplacement = null
+    planEditor.value = next
+    replaceLibraryPlan(next.plan)
+    retainedPlan.value = next.plan
+    invalidateForPlanEdit()
+    if (
+      selectedEditorCommandId.value &&
+      !next.plan.commands.some((command) => command.id === selectedEditorCommandId.value)
+    ) {
+      selectedEditorCommandId.value = null
+    }
+  }
+
+  function applyEditorEdit(edit: PlanEdit): void {
+    const current = planEditor.value
+    if (!current) return
+    const outcome = applyPlanEdit(current, edit)
+    if (outcome.error) {
+      planEditorError.value = outcome.error
+      return
+    }
+    if (outcome.state === current) return
+    planEditorError.value = null
+    syncAfterEditorChange(outcome.state)
+  }
+
+  function undoEditorEdit(): void {
+    const current = planEditor.value
+    if (!current) return
+    const next = undoPlanEdit(current)
+    if (next === current) return
+    planEditorError.value = null
+    syncAfterEditorChange(next)
+  }
+
+  function redoEditorEdit(): void {
+    const current = planEditor.value
+    if (!current) return
+    const next = redoPlanEdit(current)
+    if (next === current) return
+    planEditorError.value = null
+    syncAfterEditorChange(next)
+  }
+
+  function selectEditorCommand(id: string | null): void {
+    if (id !== null && planEditor.value && !planEditor.value.plan.commands.some((c) => c.id === id)) return
+    selectedEditorCommandId.value = id
+  }
+
+  function closePlanEditor(): void {
+    planEditor.value = null
+    selectedEditorCommandId.value = null
+    planEditorError.value = null
+    selectedTeachPointId.value = null
+    teachPointError.value = null
+    localReplacementPreview.value = null
+    localReplacementError.value = null
+    pendingLocalReplacement = null
+  }
+
+  /** 结构错误列表（只读展示；applyPlanEdit 已拒绝非法修改）。 */
+  function planEditorIssues(): string[] {
+    const editor = planEditor.value
+    if (!editor) return []
+    return validatePlanDraft(editor.plan, { dof: robot.value.joints.length }).map(
+      (issue) => `${issue.path} ${issue.message}`,
+    )
+  }
+
+  /* ------------------------------------------------------------ V2.0-4 示教点 */
+
+  function requireTeachEditor(): PlanEditorState | null {
+    const editor = planEditor.value
+    if (!editor) {
+      teachPointError.value = '请先在方案编辑器中另建编辑副本，再添加示教点。'
+      return null
+    }
+    return editor
+  }
+
+  /** 来源 1：当前关节点动值（以关节角为准）。 */
+  function addTeachPointFromJog(): void {
+    const editor = requireTeachEditor()
+    if (!editor) return
+    const point = teachPointFromJog({
+      id: nextTeachPointId(editor.plan),
+      joints: currentJoints.value,
+      rawInput: {
+        jointDegrees: currentJoints.value.map((value) => ((value * 180) / Math.PI).toFixed(2)).join(', '),
+        origin: 'current-joints',
+      },
+    })
+    applyEditorEdit({ type: 'teach-add', point })
+    if (planEditorError.value) {
+      teachPointError.value = planEditorError.value
+      return
+    }
+    teachPointError.value = null
+    selectedTeachPointId.value = point.id
+  }
+
+  /** 来源 2：位姿候选（保留目标及选定逆解）。 */
+  function addTeachPointFromPoseCandidate(): void {
+    const editor = requireTeachEditor()
+    if (!editor) return
+    const outcome = poseSolveResult.value
+    if (!outcome || !outcome.joints || (outcome.status !== 'solved' && outcome.status !== 'collision-blocked')) {
+      teachPointError.value = '需要先求解得到一个有位姿候选的逆解，才能创建位姿示教点。'
+      return
+    }
+    const orientation = new Quaternion().setFromEuler(
+      new Euler(degToRad(poseTarget.rx), degToRad(poseTarget.ry), degToRad(poseTarget.rz), 'XYZ'),
+    )
+    const point = teachPointFromPose({
+      id: nextTeachPointId(editor.plan),
+      pose: {
+        position: [poseTarget.x, poseTarget.y, poseTarget.z],
+        quaternion: [orientation.x, orientation.y, orientation.z, orientation.w],
+      },
+      solutionJoints: outcome.joints,
+      rawInput: {
+        x: poseTarget.x,
+        y: poseTarget.y,
+        z: poseTarget.z,
+        rxDeg: poseTarget.rx,
+        ryDeg: poseTarget.ry,
+        rzDeg: poseTarget.rz,
+        candidateStatus: outcome.status,
+        targetPostureSafe: outcome.judgement?.targetPostureSafe ?? false,
+      },
+    })
+    applyEditorEdit({ type: 'teach-add', point })
+    if (planEditorError.value) {
+      teachPointError.value = planEditorError.value
+      return
+    }
+    teachPointError.value = null
+    selectedTeachPointId.value = point.id
+  }
+
+  /** 来源 3：已暂停的真实播放帧（只记录该帧，不把它当作原指令终点）。 */
+  function addTeachPointFromPausedFrame(): void {
+    const editor = requireTeachEditor()
+    if (!editor) return
+    if (isPlaying.value) {
+      teachPointError.value = '播放中不能取暂停帧；请先暂停。'
+      return
+    }
+    if (!(time.value > 0) || !currentStep.value || sequence.value.samples.length === 0) {
+      teachPointError.value = '当前没有可用的暂停帧（需已有序列样本并停在一个中间时刻）。'
+      return
+    }
+    const point = teachPointFromPauseFrame({
+      id: nextTeachPointId(editor.plan),
+      joints: currentJoints.value,
+      pose: currentTcp.value,
+      phase: currentStep.value.spec.phase,
+      commandId: currentStep.value.spec.id,
+      rawInput: {
+        time: Number(time.value.toFixed(3)),
+        stepId: currentStep.value.spec.id,
+        stepIndex: currentStepIndex.value,
+        sampleCount: sequence.value.samples.length,
+      },
+    })
+    applyEditorEdit({ type: 'teach-add', point })
+    if (planEditorError.value) {
+      teachPointError.value = planEditorError.value
+      return
+    }
+    teachPointError.value = null
+    selectedTeachPointId.value = point.id
+  }
+
+  /** 来源 4：已有点副本（新 ID，保留来源关系）。 */
+  function duplicateSelectedTeachPoint(): void {
+    const editor = requireTeachEditor()
+    if (!editor) return
+    const list = editor.plan.teachPoints ?? []
+    const sourceId = selectedTeachPointId.value ?? list[list.length - 1]?.id
+    if (!sourceId) {
+      teachPointError.value = '暂无可复制的示教点。'
+      return
+    }
+    const copied = teachPointFromCopy(editor.plan, sourceId)
+    if (!copied.point) {
+      teachPointError.value = copied.error ?? '复制示教点失败'
+      return
+    }
+    applyEditorEdit({ type: 'teach-add', point: copied.point })
+    if (planEditorError.value) {
+      teachPointError.value = planEditorError.value
+      return
+    }
+    teachPointError.value = null
+    selectedTeachPointId.value = copied.point.id
+  }
+
+  function selectTeachPoint(id: string | null): void {
+    selectedTeachPointId.value = id
+  }
+
+  function moveTeachPoint(id: string, direction: 'up' | 'down'): void {
+    applyEditorEdit({ type: 'teach-move', id, direction })
+  }
+
+  function removeTeachPointById(id: string): void {
+    applyEditorEdit({ type: 'teach-remove', id })
+    if (!planEditorError.value && selectedTeachPointId.value === id) selectedTeachPointId.value = null
+  }
+
+  function toggleTeachPointVisibilityById(id: string): void {
+    applyEditorEdit({ type: 'teach-toggle', id })
+  }
+
+  /** 显式把所选示教点绑定为选中 MoveJ（或首个 MoveJ）指令的关节路点。 */
+  function bindSelectedTeachPointAsWaypoint(): void {
+    const editor = requireTeachEditor()
+    if (!editor) return
+    const pointId = selectedTeachPointId.value
+    if (!pointId) {
+      teachPointError.value = '请先选择一个示教点，再转换为 MoveJ 路点。'
+      return
+    }
+    const selected = editor.plan.commands.find((command) => command.id === selectedEditorCommandId.value)
+    const moveJ = selected?.kind === 'MoveJ' ? selected : editor.plan.commands.find((command) => command.kind === 'MoveJ')
+    if (!moveJ) {
+      teachPointError.value = '草案中没有 MoveJ 指令可绑定为路点。'
+      return
+    }
+    const outcome = insertTeachPointsAsMoveJWaypoints(editor.plan, moveJ.id, [pointId])
+    if (outcome.error) {
+      teachPointError.value = outcome.error
+      return
+    }
+    applyEditorEdit({ type: 'replace-plan', plan: outcome.plan })
+    if (planEditorError.value) {
+      teachPointError.value = planEditorError.value
+      return
+    }
+    teachPointError.value = null
+  }
+
+  /** 显式把带目标位姿的所选示教点转换为 MoveL 指令（保留来源映射）。 */
+  function convertSelectedTeachPointToMoveL(): void {
+    const editor = requireTeachEditor()
+    if (!editor) return
+    const pointId = selectedTeachPointId.value
+    if (!pointId) {
+      teachPointError.value = '请先选择一个示教点，再转换为 MoveL 指令。'
+      return
+    }
+    const outcome = convertTeachPointToMoveL(editor.plan, pointId, { beforeCommandId: selectedEditorCommandId.value })
+    if (outcome.error) {
+      teachPointError.value = outcome.error
+      return
+    }
+    applyEditorEdit({ type: 'replace-plan', plan: outcome.plan })
+    if (planEditorError.value) {
+      teachPointError.value = planEditorError.value
+      return
+    }
+    teachPointError.value = null
+  }
+
+  /* ------------------------------------------------------------ V2.0-5 局部替换（预览 / 确认 / 放弃） */
+
+  /** 预览局部替换：不改方案 / 不生成评估；成功时保存待确认请求。 */
+  function previewLocalReplacement(request: LocalReplacementRequest): boolean {
+    const editor = planEditor.value
+    localReplacementError.value = null
+    localReplacementPreview.value = null
+    pendingLocalReplacement = null
+    if (!editor) {
+      localReplacementError.value = '请先在方案编辑器中另建编辑副本，再做局部替换。'
+      return false
+    }
+    const result = planLocalReplacement(editor.plan, request)
+    if (!result.ok || !result.plan || !result.preview) {
+      localReplacementError.value = result.error ?? '局部替换预览失败'
+      return false
+    }
+    localReplacementPreview.value = result.preview
+    pendingLocalReplacement = JSON.parse(JSON.stringify(request)) as LocalReplacementRequest
+    return true
+  }
+
+  /** 确认替换：作为一次 replace-plan 编辑写入工作副本（可整次撤销）；随后仍需重新复核。 */
+  function confirmLocalReplacement(): boolean {
+    const editor = planEditor.value
+    if (!editor || !pendingLocalReplacement) {
+      localReplacementError.value = '没有待确认的局部替换预览。'
+      return false
+    }
+    const result = planLocalReplacement(editor.plan, pendingLocalReplacement)
+    if (!result.ok || !result.plan) {
+      localReplacementError.value = result.error ?? '局部替换失败'
+      return false
+    }
+    applyEditorEdit({ type: 'replace-plan', plan: result.plan })
+    if (planEditorError.value) {
+      localReplacementError.value = planEditorError.value
+      return false
+    }
+    localReplacementError.value = null
+    localReplacementPreview.value = null
+    pendingLocalReplacement = null
+    return true
+  }
+
+  function abandonLocalReplacement(): void {
+    localReplacementPreview.value = null
+    localReplacementError.value = null
+    pendingLocalReplacement = null
+  }
+
+  /* ------------------------------------------------------------ V2.0-5 A 部分轨迹续教 */
+
+  /**
+   * 从部分候选的当前评估复制续教工作副本（新方案 ID，可进入方案编辑器继续示教）。
+   * 不可续教 / 无可回退边界时明确说明原因，不改方案库。
+   */
+  function startContinuationFromInterruption(): boolean {
+    continuationMessage.value = null
+    const currentEvaluation = evaluation.value
+    const plan = taskPlan.value ?? reviewPlan.value ?? reviewPlanEntry.value?.plan ?? null
+    if (!currentEvaluation || !plan) {
+      continuationMessage.value = '没有可续教的部分候选评估（需先生成部分轨迹并复核）。'
+      return false
+    }
+    const analysis = analyzeContinuation(currentEvaluation, plan)
+    if (!analysis.available || !analysis.preferred) {
+      continuationMessage.value = analysis.reasons.join(' ') || '当前状态不可续教。'
+      return false
+    }
+    const newId = deriveNewPlanId(planLibrary.value.entries.map((entry) => entry.id), plan.id)
+    const result = createContinuationWorkingCopy(plan, analysis.preferred, { newPlanId: newId })
+    if (!result.ok || !result.copy) {
+      continuationMessage.value = result.error ?? '创建续教工作副本失败。'
+      return false
+    }
+    librarySeq += 1
+    planLibrary.value = addPlanEntry(planLibrary.value, {
+      id: newId,
+      plan: result.copy.plan,
+      parentId: plan.id,
+      origin: 'manual',
+      note: '部分轨迹续教副本',
+      taskBinding: reviewPlanEntry.value?.taskBinding ?? null,
+      createdSeq: librarySeq,
+      passed: false,
+      passedSeq: null,
+    })
+    planLibrary.value = setPlanReviewTarget(planLibrary.value, newId)
+    retainedPlan.value = result.copy.plan
+    planEditor.value = createPlanEditorState(result.copy.plan, robot.value.joints.length)
+    selectedEditorCommandId.value =
+      result.copy.splitCommandId ?? result.copy.anchor.commandId ?? result.copy.plan.commands[0]?.id ?? null
+    selectedTeachPointId.value = null
+    teachPointError.value = null
+    planEditorError.value = null
+    localReplacementPreview.value = null
+    localReplacementError.value = null
+    pendingLocalReplacement = null
+    invalidateForPlanEdit()
+    continuationMessage.value =
+      `已从${result.copy.mode === 'boundary' ? '最近完整指令边界' : '采样中断点的可表示前段'}复制续教工作副本 ${newId}：` +
+      `${result.copy.notes.join(' ')} ${analysis.fallbackReason ?? ''}`.trim()
+    return true
+  }
+
+  /* ------------------------------------------------------------ V2.0-6 项目包导出 / 导入 */
+
+  const projectPackageMessage = ref<string | null>(null)
+  const projectPackageIssues = ref<ProjectPackageIssue[]>([])
+  const PROJECT_DRAFT_KEY = 'seekdelta.project.draft/1'
+  const projectDraftAvailable = ref(false)
+
+  function refreshProjectDraftFlag(): void {
+    try {
+      projectDraftAvailable.value =
+        typeof localStorage !== 'undefined' && Boolean(localStorage.getItem(PROJECT_DRAFT_KEY))
+    } catch {
+      projectDraftAvailable.value = false
+    }
+  }
+  refreshProjectDraftFlag()
+
+  /** 把当前项目包写入浏览器 localStorage 草稿（刷新后可手动恢复）。 */
+  function saveProjectDraft(): boolean {
+    const pkg = collectProjectPackage()
+    if (!pkg) return false
+    try {
+      localStorage.setItem(PROJECT_DRAFT_KEY, serializeProjectPackage(pkg))
+      refreshProjectDraftFlag()
+      projectPackageMessage.value = `已保存浏览器草稿：${pkg.plans.length} 个方案 → localStorage（刷新后点“恢复草稿”）。`
+      return true
+    } catch (error) {
+      projectPackageIssues.value = [{ path: '$', code: 'draft.save', message: String((error as Error).message) }]
+      projectPackageMessage.value = '保存浏览器草稿失败。'
+      return false
+    }
+  }
+
+  /** 从 localStorage 草稿恢复（与项目包导入相同：全量校验，失败不污染工作区）。 */
+  function restoreProjectDraft(): boolean {
+    projectPackageMessage.value = null
+    projectPackageIssues.value = []
+    let text: string | null = null
+    try {
+      text = typeof localStorage === 'undefined' ? null : localStorage.getItem(PROJECT_DRAFT_KEY)
+    } catch {
+      text = null
+    }
+    if (!text) {
+      projectPackageMessage.value = '没有可恢复的浏览器草稿。'
+      return false
+    }
+    const ok = importProjectPackageText(text)
+    if (ok) {
+      projectPackageMessage.value = `已从浏览器草稿恢复工作区：${projectPackageMessage.value ?? ''}`
+    }
+    return ok
+  }
+
+  /**
+   * 把当前评估（reviewPlanEntry 的方案 + evaluation 的四层结果）转成运行记录摘要。
+   * 没有评估 / 没有复核对象时返回空数组（不伪造历史运行）。
+   */
+  function buildRunRecordsForPackage(): CreateProjectRunRecordInput[] {
+    const current = evaluation.value
+    const entry = reviewPlanEntry.value
+    if (!current || !entry) return []
+    const candidate = current.candidate
+    const sequence = candidate.sequence
+    const partialSamples = candidate.partial?.samples ?? []
+    const sampleCount = sequence?.samples.length ?? partialSamples.length
+    const duration = sequence?.duration ?? candidate.partial?.lastValidPose?.time ?? 0
+    const sampleInterval = sequence?.sampleInterval ?? entry.plan.sampleInterval
+    const failure = candidate.failure
+    const result: ProjectRunResultSummary = {
+      status: current.permit.normalExecution ? 'success' : 'failure',
+      generation: candidate.generation,
+      validation: current.validation.status,
+      normalExecution: current.permit.normalExecution,
+      replay: current.replay.eligibility,
+      failureCategory: failure?.category ?? null,
+      failureCode: failure?.reason ?? null,
+      failureStage: failure?.stage ?? null,
+      failureDetail: failure?.wording ?? null,
+    }
+    return [
+      {
+        runId: 'RUN-0001',
+        planId: entry.id,
+        planFingerprint: planFingerprint(entry.plan),
+        sceneFingerprint: null,
+        createdAt: new Date().toISOString(),
+        trigger: 'revalidate',
+        executionMode: 'normal',
+        softwareVersion: '2.0.0',
+        seed: null,
+        budget: null,
+        samples:
+          sampleCount > 0
+            ? {
+                count: sampleCount,
+                duration: duration ?? 0,
+                sampleInterval,
+                trajectoryFingerprint: null,
+              }
+            : null,
+        events: current.validation.events.map((event) => ({
+          id: event.id,
+          time: event.firstTime,
+          kind: event.kind,
+          objectId: event.targetId,
+          stepId: event.stepId,
+        })),
+        failureIntervals: current.validation.events.map((event) => ({
+          code: event.kind,
+          detail: event.label || event.note || event.kind,
+          stage: event.stepId,
+          stepId: event.stepId,
+          fromTime: event.firstTime,
+          toTime: event.lastTime,
+          fromSample: event.fromSampleIndex,
+          toSample: event.toSampleIndex,
+        })),
+        result,
+      },
+    ]
+  }
+
+  /** 用当前方案库、场景快照、目标与配置构建项目包（导出前完整校验）；失败写入 issues。 */
+  function collectProjectPackage(): ProjectPackage | null {
+    try {
+      return createProjectPackage({
+        index: projectIndexFromPlanLibrary(planLibrary.value),
+        scene: {
+          robotId: robotId.value,
+          state: snapshotWorkcellState(state),
+          target: { x: target.x, y: target.y, z: target.z, yawDeg: target.yawDeg },
+        },
+        plans: planLibrary.value.entries.map((entry) => entry.plan),
+        runRecords: buildRunRecordsForPackage(),
+        config: createDefaultProjectConfig(),
+      })
+    } catch (error) {
+      if (error instanceof ProjectPackageValidationError) {
+        projectPackageIssues.value = error.issues.map((issue) => ({ ...issue }))
+      } else {
+        projectPackageIssues.value = [{ path: '$', code: 'export.failed', message: String((error as Error).message) }]
+      }
+      projectPackageMessage.value = '导出失败：项目包校验未通过，未生成文件。'
+      return null
+    }
+  }
+
+  /** 导出：返回项目包 JSON 文本（调用方负责下载）；失败返回 null。 */
+  function exportProjectPackageJson(): string | null {
+    projectPackageMessage.value = null
+    projectPackageIssues.value = []
+    const pkg = collectProjectPackage()
+    if (!pkg) return null
+    const json = serializeProjectPackage(pkg)
+    projectPackageMessage.value = `已生成项目包：${pkg.plans.length} 个方案、${pkg.index.entries.length} 条方案索引（${projectPackageFingerprint(pkg)}）`
+    return json
+  }
+
+  /**
+   * 导入：先全量校验；任一 issue 都拒绝且不修改工作区。全部通过才切换工作区；
+   * 历史 passed 仅供参考，导入后一律回到待复核（不继承任何当前许可）。
+   */
+  function importProjectPackageText(text: string): boolean {
+    projectPackageMessage.value = null
+    projectPackageIssues.value = []
+    const parsed = parseProjectPackage(text)
+    if (!parsed.ok) {
+      projectPackageIssues.value = parsed.issues.map((issue) => ({ ...issue }))
+      projectPackageMessage.value = `导入失败：${parsed.issues.length} 个问题，工作区未修改。`
+      return false
+    }
+    const pkg = parsed.package
+    const planById = new Map(pkg.plans.map((plan) => [plan.id, plan]))
+    const entries = pkg.index.entries.map((entry) => ({
+      ...entry,
+      plan: JSON.parse(JSON.stringify(planById.get(entry.id))) as MotionPlan,
+    }))
+    const sceneState = JSON.parse(JSON.stringify(pkg.scene.state)) as WorkcellState
+
+    // 全部必要数据准备完毕后才切换工作区（校验失败 / 异常都在前面返回）。
+    pausePlayback()
+    cancelPlanning()
+    stopPhysicsAnimation()
+    cancelManualMotion()
+    cancelRotationTimer()
+    dragSession = null
+    isDragging.value = false
+    dragDeleteArmed.value = false
+    selectionInvalid.value = false
+    rotationMode.value = null
+    selectedId.value = null
+    for (const key of Object.keys(state)) delete (state as unknown as Record<string, unknown>)[key]
+    Object.assign(state, sceneState)
+    robotId.value = pkg.scene.robotId
+    Object.assign(target, pkg.scene.target)
+    planLibrary.value = {
+      entries,
+      baselineId: pkg.index.baselineId,
+      workingId: pkg.index.workingId,
+      reviewId: pkg.index.reviewId,
+    }
+    retainedPlan.value =
+      entries.find((entry) => entry.id === pkg.index.reviewId)?.plan ??
+      entries.find((entry) => entry.id === pkg.index.workingId)?.plan ??
+      entries.find((entry) => entry.id === pkg.index.baselineId)?.plan ??
+      null
+    planEditor.value = null
+    selectedEditorCommandId.value = null
+    planEditorError.value = null
+    selectedTeachPointId.value = null
+    teachPointError.value = null
+    reviewRecords.value = []
+    evaluation.value = null
+    taskPlan.value = null
+    selectedEventId.value = null
+    planError.value = null
+    planState.value = 'stale'
+    sequence.value = emptySequence(cloneJoints(manualJoints.value))
+    time.value = 0
+    invalidateSceneReviews()
+    projectPackageMessage.value =
+      `已导入项目包：${pkg.plans.length} 个方案 / ${pkg.index.entries.length} 条方案索引（${projectPackageFingerprint(pkg)}）。` +
+      '历史通过记录仅供查阅，当前无正常执行许可；请按当前场景重新复核。'
+    return true
+  }
 
   /** 只标记“旧轨迹已过期”，不启动求解；保留容器计数，等待用户手动求解。 */
   function markPlanStale(startJoints: readonly number[] = manualJoints.value): void {
     cancelPlanning()
     cancelRotationTimer()
+    invalidateSceneReviews()
     evaluation.value = null
     taskPlan.value = null
     selectedEventId.value = null
@@ -1354,14 +3433,262 @@ export function useWorkcell() {
       asset.position = [...pose.position] as Vec3
       asset.quaternion = [...pose.quaternion] as Quat
     }
-    // 掉出工作台即删除实体（工件与障碍物都适用）。
-    const fallen = allAssets(state).filter((asset) => isAssetOffWorkbench(asset, cell.value))
-    if (fallen.length > 0) deleteAssetsFromState(new Set(fallen.map((asset) => asset.id)))
+    // V2.0-2A：离开台面不再删除。有限世界地面 / 物理边界接住它，身份与状态继续保留。
+  }
+
+  let fallEventSeq = 0
+  let runtimeSnapshots: Record<string, WorkpieceStateSnapshot> = {}
+
+  function nextFallEventId(): string {
+    fallEventSeq += 1
+    return `FALL-${String(fallEventSeq).padStart(4, '0')}`
+  }
+
+  function runtimeSnapshotFor(asset: AssetInstance): WorkpieceStateSnapshot {
+    const runtime = state.assetStates?.[asset.id] ?? createWorkpieceRuntimeState()
+    return snapshotForHistory({
+      motion: runtime.motion,
+      support: runtime.support,
+      posture: runtime.posture,
+      position: asset.position,
+      quaternion: asset.quaternion,
+    })
+  }
+
+  function ensureRuntimeStates(): void {
+    if (!state.assetStates) state.assetStates = {}
+    const assets = allAssets(state)
+    for (const asset of assets) {
+      if (!state.assetStates[asset.id]) {
+        const runtime = createWorkpieceRuntimeState()
+        runtime.posture = postureOfQuaternion(asset.quaternion)
+        runtime.support = detectWorkpieceSupport(asset, cell.value, assets)
+        runtime.stableSeconds = FALL_MOTION_CONFIG.restHoldSeconds
+        state.assetStates[asset.id] = runtime
+      }
+      if (!runtimeSnapshots[asset.id]) runtimeSnapshots[asset.id] = runtimeSnapshotFor(asset)
+    }
+  }
+
+  /** 场景 / 关节改变时，把旧抓取评估标为过期；不删除历史事件。 */
+  function invalidateAssessment(reason: string): void {
+    if (!state.assetStates) return
+    for (const runtime of Object.values(state.assetStates)) {
+      if (runtime.assessment.status !== 'not-evaluated') {
+        runtime.assessment = { status: 'not-evaluated', reason, evaluatedAtRevision: null }
+      }
+    }
+  }
+
+  function updateRuntimeFromPhysics(world: AssetPhysicsWorld, elapsedSeconds: number): void {
+    ensureRuntimeStates()
+    const motionStates = world.getMotionStates()
+    const assets = allAssets(state)
+    for (const asset of assets) {
+      const runtime = state.assetStates![asset.id]
+      if (runtime.outOfBounds) continue
+      const motion = motionStates[asset.id]
+      if (!motion) continue
+      const before = runtimeSnapshots[asset.id] ?? runtimeSnapshotFor(asset)
+      const outside = isOutsideWorld(asset.position)
+      if (outside.outside) {
+        const frozen = world.freezeBody(asset.id)
+        if (frozen) {
+          asset.position = [...frozen.position] as Vec3
+          asset.quaternion = [...frozen.quaternion] as Quat
+        }
+        runtime.outOfBounds = { reason: outside.reason, time: world.elapsed, position: [...asset.position] as Vec3 }
+        runtime.motion = 'out-of-bounds'
+        runtime.stableSeconds = 0
+        runtime.support = detectWorkpieceSupport(asset, cell.value, assets)
+        runtime.posture = postureOfQuaternion(asset.quaternion)
+        runtime.assessment = {
+          status: 'not-evaluated',
+          reason: `已越界（${outside.reason}），不作为正常抓取目标`,
+          evaluatedAtRevision: null,
+        }
+        const after = runtimeSnapshotFor(asset)
+        appendFallHistory(
+          runtime,
+          { kind: 'out-of-bounds', time: world.elapsed, objectId: asset.id, before, after, reason: outside.reason },
+          nextFallEventId,
+        )
+        runtimeSnapshots[asset.id] = after
+        continue
+      }
+      const nextMotion = classifyMotion(motion.linear, motion.angular)
+      const nextSupport = detectWorkpieceSupport(asset, cell.value, assets)
+      const nextPosture = postureOfQuaternion(asset.quaternion)
+      const after = snapshotForHistory({
+        motion: nextMotion,
+        support: nextSupport,
+        posture: nextPosture,
+        position: asset.position,
+        quaternion: asset.quaternion,
+      })
+      const emit = (kind: FallHistoryKind, reason: string | null = null): void => {
+        appendFallHistory(
+          runtime,
+          { kind, time: world.elapsed, objectId: asset.id, before, after, reason },
+          nextFallEventId,
+        )
+      }
+      if (runtime.support.kind === 'table' && nextSupport.kind !== 'table') {
+        emit('leave-table', `离开台面，当前支撑 ${nextSupport.kind}`)
+      }
+      if (runtime.support.kind === 'none' && nextSupport.kind !== 'none') {
+        emit('landed', `接触支撑 ${nextSupport.objectId ?? nextSupport.kind}`)
+      }
+      if (
+        runtime.support.kind !== 'none' &&
+        nextSupport.kind !== 'none' &&
+        !sameSupport(runtime.support, nextSupport) &&
+        !(runtime.support.kind === 'table' && nextSupport.kind !== 'table')
+      ) {
+        emit('support-changed', `${runtime.support.objectId ?? runtime.support.kind} → ${nextSupport.objectId ?? nextSupport.kind}`)
+      }
+      const wasStable = runtime.stableSeconds >= FALL_MOTION_CONFIG.restHoldSeconds
+      if (nextMotion === 'resting') runtime.stableSeconds += elapsedSeconds
+      else runtime.stableSeconds = 0
+      if (nextMotion !== 'resting' && runtime.assessment.status !== 'waiting-stable') {
+        runtime.assessment = {
+          status: 'waiting-stable',
+          reason: `工件仍在运动（${nextMotion}），等待稳定后再评估；不是永久拒绝`,
+          evaluatedAtRevision: null,
+        }
+      } else if (
+        nextMotion === 'resting' &&
+        runtime.assessment.status === 'waiting-stable' &&
+        runtime.stableSeconds >= FALL_MOTION_CONFIG.restHoldSeconds
+      ) {
+        runtime.assessment = { status: 'not-evaluated', reason: '', evaluatedAtRevision: null }
+      }
+      if (!wasStable && runtime.stableSeconds >= FALL_MOTION_CONFIG.restHoldSeconds) {
+        emit('stabilized', `静止持续 ${runtime.stableSeconds.toFixed(3)} s`)
+      }
+      runtime.motion = nextMotion
+      runtime.support = nextSupport
+      runtime.posture = nextPosture
+      runtime.lastLinearSpeed = Math.hypot(motion.linear[0], motion.linear[1], motion.linear[2])
+      runtime.lastAngularSpeed = Math.hypot(motion.angular[0], motion.angular[1], motion.angular[2])
+      runtimeSnapshots[asset.id] = after
+    }
+  }
+
+  function finalizeWorkpieceRuntime(settled: boolean, physicsElapsed: number): void {
+    ensureRuntimeStates()
+    const assets = allAssets(state)
+    for (const asset of assets) {
+      const runtime = state.assetStates![asset.id]
+      const before = runtimeSnapshots[asset.id] ?? runtimeSnapshotFor(asset)
+      runtime.posture = postureOfQuaternion(asset.quaternion)
+      runtime.support = detectWorkpieceSupport(asset, cell.value, assets)
+      if (!runtime.outOfBounds) {
+        const wasStable = runtime.stableSeconds >= FALL_MOTION_CONFIG.restHoldSeconds
+        if (settled) {
+          runtime.motion = 'resting'
+          runtime.stableSeconds = Math.max(runtime.stableSeconds, FALL_MOTION_CONFIG.restHoldSeconds)
+          if (!wasStable) {
+            appendFallHistory(
+              runtime,
+              {
+                kind: 'stabilized',
+                time: physicsElapsed,
+                objectId: asset.id,
+                before,
+                after: runtimeSnapshotFor(asset),
+                reason: '沉降结束并达到静止阈值',
+              },
+              nextFallEventId,
+            )
+          }
+        }
+        runtime.assessment = assessRestingGrasp(asset, runtime, robot.value, sceneRevision.value)
+      }
+      runtimeSnapshots[asset.id] = runtimeSnapshotFor(asset)
+    }
+  }
+
+  /** 重新评估当前活动工件的静止 / 支撑 / 姿态 / 抓取前置状态。 */
+  function reevaluateActiveWorkpiece(): void {
+    ensureRuntimeStates()
+    const asset = activeWorkpiece.value
+    if (!asset) return
+    const runtime = state.assetStates![asset.id]
+    if (runtime.motion !== 'resting' || runtime.stableSeconds < FALL_MOTION_CONFIG.restHoldSeconds) {
+      // 仍在运动：重新沉降（继续积分），不永久禁用。
+      startSettle(cloneJoints(currentJoints.value))
+      return
+    }
+    runtime.posture = postureOfQuaternion(asset.quaternion)
+    runtime.support = detectWorkpieceSupport(asset, cell.value, allAssets(state))
+    runtime.assessment = assessRestingGrasp(asset, runtime, robot.value, sceneRevision.value)
+  }
+
+  /**
+   * 受控验收入口（V2.0-2A 跌落 / 越界样例）：把指定资产放到给定位置并重新沉降。
+   * 不跳过物理或验证；只是把“从哪掉落”作为显式输入。
+   */
+  function placeAssetForTest(id: string, position: Vec3, quaternion?: Quat): boolean {
+    const asset = findAsset(state, id)
+    if (!asset || isSettling.value || isPlaying.value) return false
+    const start = beginSceneMutation()
+    asset.position = [...position] as Vec3
+    if (quaternion) asset.quaternion = [...quaternion] as Quat
+    const runtime = state.assetStates?.[id]
+    if (runtime) {
+      runtime.outOfBounds = null
+      runtime.motion = 'resting'
+      runtime.stableSeconds = 0
+      runtime.assessment = { status: 'not-evaluated', reason: '', evaluatedAtRevision: null }
+      runtime.history = []
+    }
+    startSettle(start)
+    return true
+  }
+
+  /** 最近一次求解结果映射到抓取评估（仅活动工件的真实候选结果）。 */
+  function applyGraspAssessmentFromEvaluation(result: CandidateEvaluation): void {
+    const asset = activeWorkpiece.value
+    if (!asset) return
+    ensureRuntimeStates()
+    const runtime = state.assetStates![asset.id]
+    if (result.permit.normalExecution) {
+      runtime.assessment = {
+        status: 'graspable',
+        reason: '任务求解完整通过（抓取—放置全过程已验证）',
+        evaluatedAtRevision: sceneRevision.value,
+      }
+      return
+    }
+    const failure = result.candidate.failure
+    if (!failure) return
+    const reason = failure.wording || failure.reason
+    if (failure.category === 'search-budget-exhausted') {
+      runtime.assessment = { status: 'budget-exhausted', reason, evaluatedAtRevision: sceneRevision.value }
+      return
+    }
+    if (failure.stage === 'pick-lift' || failure.reason.includes('lift')) {
+      runtime.assessment = { status: 'cannot-detach', reason, evaluatedAtRevision: sceneRevision.value }
+      return
+    }
+    if (failure.stage === 'pick-approach' || failure.reason.includes('approach')) {
+      runtime.assessment = { status: 'approach-blocked', reason, evaluatedAtRevision: sceneRevision.value }
+      return
+    }
+    if (failure.category === 'geometric-unreachable' || failure.category === 'ik-not-converged') {
+      runtime.assessment = { status: 'posture-unreachable', reason, evaluatedAtRevision: sceneRevision.value }
+      return
+    }
+    if (failure.category === 'ik-collision-blocked') {
+      runtime.assessment = { status: 'approach-blocked', reason, evaluatedAtRevision: sceneRevision.value }
+    }
   }
 
   function startSettle(startJoints: readonly number[]): void {
     cancelPlanning()
     cancelRotationTimer()
+    invalidateSceneReviews()
     pausePlayback()
     cancelTween()
     stopPhysicsAnimation()
@@ -1392,13 +3719,17 @@ export function useWorkcell() {
       const steps = Math.max(1, Math.min(24, Math.ceil(dt / PHYSICS_STEP)))
       for (let step = 0; step < steps; step += 1) world.step()
       applyPhysicsPoses(world.getPoses())
+      updateRuntimeFromPhysics(world, dt)
       if (world.elapsed >= PHYSICS_ANIMATION_MAX_SECONDS || (world.elapsed >= 0.55 && world.isSettled())) {
+        const settled = world.elapsed >= 0.55 && world.isSettled()
         applyPhysicsPoses(world.getPoses())
         physicsWorld = null
         physicsRaf = 0
         isSettling.value = false
         // 沉降只负责把物体放稳；轨迹必须由用户点击“求解轨迹”显式生成。
         markPlanStale(start)
+        // markPlanStale 会把旧评估标为过期；结算后的抓取前置评估必须在它之后写入。
+        finalizeWorkpieceRuntime(settled, world.elapsed)
         return
       }
       physicsRaf = requestAnimationFrame(tick)
@@ -1595,6 +3926,44 @@ export function useWorkcell() {
    * “位姿求解”：用当前关节状态作初始种子求到给定 TCP 位姿。只返回能否到达该位姿的 IK 结果，
    * 不创建任务轨迹、不改变四层任务评估、不产生任何正常执行许可。
    */
+  function computePoseJudgement(outcome: PoseSolveOutcome): PoseSolveJudgement {
+    const reachable = outcome.status === 'solved' || outcome.status === 'collision-blocked'
+    if (!reachable || !outcome.joints) {
+      return {
+        targetReachable: reachable,
+        targetPostureSafe: false,
+        directMoveSafe: false,
+        pathConnectable: null,
+        goalCollision: outcome.collision ?? null,
+        directBlocker: null,
+      }
+    }
+    const directBlocker =
+      manualSweepBlocker(robot.value, currentJoints.value, outcome.joints, manualCollisionQuery.value) || null
+    let pathConnectable: boolean | null = null
+    if (outcome.status === 'solved' && !directBlocker) pathConnectable = true
+    else {
+      const path = planManualJointPath({
+        robot: robot.value,
+        cell: cell.value,
+        assets: snapshotAssets(allAssets(state)),
+        activeWorkpieceId: state.activeWorkpieceId,
+        start: currentJoints.value,
+        goal: outcome.joints,
+        homeJoints: robotHomeJoints(),
+      })
+      pathConnectable = path !== null
+    }
+    return {
+      targetReachable: true,
+      targetPostureSafe: outcome.status === 'solved',
+      directMoveSafe: outcome.status === 'solved' && !directBlocker,
+      pathConnectable,
+      goalCollision: outcome.status === 'collision-blocked' ? outcome.collision : null,
+      directBlocker,
+    }
+  }
+
   function solvePoseTarget(): void {
     const values = [poseTarget.x, poseTarget.y, poseTarget.z, poseTarget.rx, poseTarget.ry, poseTarget.rz]
     if (!values.every(Number.isFinite)) {
@@ -1647,6 +4016,9 @@ export function useWorkcell() {
         collision: null,
       }
     }
+    if (poseSolveResult.value) {
+      poseSolveResult.value = { ...poseSolveResult.value, judgement: computePoseJudgement(poseSolveResult.value) }
+    }
     recordOperation('task.poseSolve', robot.value.id, {
       status: poseSolveResult.value.status,
       reason: poseSolveResult.value.reason,
@@ -1659,7 +4031,16 @@ export function useWorkcell() {
   /** 仅当位姿解 status='solved' 且经过连续碰撞检查后才可应用到手动关节状态。 */
   function applyPoseSolve(): void {
     const result = poseSolveResult.value
-    if (!result || result.status !== 'solved' || !result.joints) return
+    if (!result || !result.joints) return
+    if (result.status !== 'solved' && !diagnosticSession.value) return
+    if (diagnosticSession.value) {
+      if (isPlaying.value) pausePlayback()
+      cancelManualMotion()
+      cancelTween()
+      cancelRotationTimer()
+      runDiagnosticMove(cloneJoints(result.joints), 'pose-apply', null)
+      return
+    }
     if (isPlaying.value) pausePlayback()
     cancelManualMotion()
     cancelTween()
@@ -1780,6 +4161,10 @@ export function useWorkcell() {
   function onJointInput(index: number, degrees: number): void {
     const joint = robot.value.joints[index]
     if (!joint || isPlaying.value || isSettling.value || isDragging.value || !Number.isFinite(degrees)) return
+    if (diagnosticSession.value) {
+      runDiagnosticJog(index, degrees)
+      return
+    }
     cancelManualMotion()
     cancelTween()
     const before = currentJoints.value
@@ -1861,6 +4246,10 @@ export function useWorkcell() {
   function onJointDrag(index: number, degrees: number): void {
     const joint = robot.value.joints[index]
     if (!joint || isPlaying.value || isSettling.value || isDragging.value || !Number.isFinite(degrees)) return
+    if (diagnosticSession.value) {
+      runDiagnosticJog(index, degrees)
+      return
+    }
     manualJobs.cancel()
     manualChecking.value = false
     cancelTween()
@@ -1868,8 +4257,358 @@ export function useWorkcell() {
     if (!jogRaf) jogRaf = requestAnimationFrame(advanceJointDrag)
   }
 
+  /* ------------------------------------------------------ V2.0-1 诊断验证（隔离副本） */
+
+  function diagnosticHitsAt(joints: readonly number[]): DiagnosticCollisionRef | null {
+    const [hit] = inspectArmCollisions({
+      robot: robot.value,
+      cell: cell.value,
+      joints: [...joints],
+      aperture: 1,
+      assets: snapshotAssets(allAssets(state)),
+      staticColliders: buildStaticColliders(cell.value),
+      ignoreGripperAssetIds: state.activeWorkpieceId ? [state.activeWorkpieceId] : [],
+      stopAtFirstHit: true,
+    })
+    return hit ? { source: hit.source, targetId: hit.targetId, targetKind: hit.targetKind } : null
+  }
+
+  /** 显式进入诊断验证：复制当前工作状态为隔离副本，允许几何碰撞并保持检测与记录。 */
+  function enterDiagnosticMode(): void {
+    if (diagnosticSession.value) return
+    if (isPlaying.value || isSettling.value || planState.value === 'planning' || isDragging.value) return
+    cancelManualMotion()
+    cancelTween()
+    cancelRotationTimer()
+    pausePlayback()
+    const joints = cloneJoints(currentJoints.value)
+    diagnosticEntrySnapshot = {
+      robotId: robotId.value,
+      state: snapshotWorkcellState(state),
+      target: { ...target },
+      joints: [...joints],
+      source: source.value,
+      time: time.value,
+      sequence: sequence.value,
+      evaluation: evaluation.value,
+      taskPlan: taskPlan.value,
+      planError: planError.value,
+      planState: planState.value,
+      planDirty: planDirty.value,
+      activePlacementCommitted: activePlacementCommitted.value,
+      diagnosticReplayActive: diagnosticReplayActive.value,
+      selectedEventId: selectedEventId.value,
+      selectedId: selectedId.value,
+      visibility: { ...visibility },
+    }
+    diagnosticSeq += 1
+    diagnosticSession.value = createDiagnosticSession({
+      id: `DIAG-${String(diagnosticSeq).padStart(4, '0')}`,
+      enteredAt: new Date().toISOString(),
+      entryJoints: joints,
+      entrySimulatedTime: time.value,
+      entryCommandId: currentStep.value?.spec.id ?? null,
+    })
+    diagnosticPaused.value = null
+    diagnosticHighlightIds.value = []
+    manualJoints.value = cloneJoints(joints)
+    source.value = 'manual'
+    recordOperation('diagnostic.enter', robot.value.id, { sessionId: diagnosticSession.value.id })
+  }
+
+  /** 退出诊断验证：恢复进入前的场景、关节、评估与选择；诊断姿态不写回。 */
+  function exitDiagnosticMode(): void {
+    const snap = diagnosticEntrySnapshot
+    if (!snap || !diagnosticSession.value) return
+    diagnosticEpoch += 1
+    diagnosticJobs.cancel()
+    diagnosticReferenceRunning.value = false
+    cancelManualMotion()
+    cancelTween()
+    robotId.value = snap.robotId
+    Object.assign(state, snapshotWorkcellState(snap.state))
+    Object.assign(target, snap.target)
+    manualJoints.value = [...snap.joints]
+    source.value = snap.source
+    time.value = snap.time
+    sequence.value = snap.sequence
+    evaluation.value = snap.evaluation
+    taskPlan.value = snap.taskPlan
+    planError.value = snap.planError
+    planState.value = snap.planState
+    planDirty.value = snap.planDirty
+    activePlacementCommitted.value = snap.activePlacementCommitted
+    diagnosticReplayActive.value = snap.diagnosticReplayActive
+    selectedEventId.value = snap.selectedEventId
+    selectedId.value = snap.selectedId
+    for (const key of Object.keys(visibility)) delete visibility[key]
+    Object.assign(visibility, snap.visibility)
+    diagnosticSession.value = null
+    diagnosticPaused.value = null
+    diagnosticHighlightIds.value = []
+    diagnosticEntrySnapshot = null
+    recordOperation('diagnostic.exit', robot.value.id, { restored: true })
+  }
+
+  /** 诊断移动：沿关节空间直线逐样本检测，默认首碰暂停；可显式继续查看。 */
+  function runDiagnosticMove(attempted: number[], kind: 'jog' | 'pose-apply', jointIndex: number | null): void {
+    const session = diagnosticSession.value
+    if (!session) return
+    const from = cloneJoints(manualJoints.value)
+    const steps = Math.max(1, armSweepStepCount(robot.value, from, attempted))
+    let hit: DiagnosticCollisionRef | null = null
+    let hitStep = 0
+    for (let step = 1; step <= steps; step += 1) {
+      const pose = from.map((value, index) => value + (attempted[index] - value) * (step / steps))
+      const found = diagnosticHitsAt(pose)
+      if (found) {
+        hit = found
+        hitStep = step
+        break
+      }
+    }
+    diagnosticSeq += 1
+    const safeStep = hit ? Math.max(0, hitStep - 1) : steps
+    const pausedAt = hit
+      ? from.map((value, index) => value + (attempted[index] - value) * (safeStep / steps))
+      : null
+    const hitPose = hit
+      ? from.map((value, index) => value + (attempted[index] - value) * (hitStep / steps))
+      : null
+    const axis = jointIndex ?? 0
+    const record: DiagnosticJogRecord = {
+      id: `DIAG-JOG-${String(diagnosticSeq).padStart(4, '0')}`,
+      operationId: `DIAG-OP-${String(diagnosticSeq).padStart(4, '0')}`,
+      kind,
+      commandId: session.entryCommandId,
+      simulatedTime: time.value,
+      fromJoints: from,
+      attemptedJoints: cloneJoints(attempted),
+      pausedAtJoints: pausedAt,
+      continuedToJoints: null,
+      hit,
+      hitFromDeg: hit && pausedAt && hitPose ? radToDeg(pausedAt[axis]) : null,
+      hitToDeg: hit && hitPose ? radToDeg(hitPose[axis]) : null,
+      continued: false,
+    }
+    manualJoints.value = cloneJoints(hit && pausedAt ? pausedAt : attempted)
+    diagnosticPaused.value = hit ? record : null
+    diagnosticHighlightIds.value = hit ? [hit.source, hit.targetId] : []
+    diagnosticSession.value = { ...session, records: [...session.records, record] }
+    recordOperation('diagnostic.jog', robot.value.id, {
+      operationId: record.operationId,
+      kind,
+      commandId: record.commandId ?? '',
+      simulatedTime: Math.round(record.simulatedTime * 1000) / 1000,
+      hit: hit ? `${hit.source}×${hit.targetId}` : 'none',
+      hitFromDeg: record.hitFromDeg ?? '',
+      hitToDeg: record.hitToDeg ?? '',
+    })
+    pulseJointMotion()
+  }
+
+  function runDiagnosticJog(index: number, degrees: number): void {
+    const joint = robot.value.joints[index]
+    if (!diagnosticSession.value || !joint || !Number.isFinite(degrees)) return
+    const attempted = cloneJoints(manualJoints.value)
+    attempted[index] = clamp(degToRad(degrees), joint.min, joint.max)
+    runDiagnosticMove(attempted, 'jog', index)
+  }
+
+  /** 首碰暂停后显式继续：把关节写到原本请求的尝试目标并保留“已续看”标记。 */
+  function continueDiagnosticJog(): void {
+    const session = diagnosticSession.value
+    const paused = diagnosticPaused.value
+    if (!session || !paused) return
+    manualJoints.value = cloneJoints(paused.attemptedJoints)
+    diagnosticSession.value = {
+      ...session,
+      records: session.records.map((record) =>
+        record.id === paused.id
+          ? { ...record, continued: true, continuedToJoints: cloneJoints(record.attemptedJoints) }
+          : record,
+      ),
+    }
+    diagnosticPaused.value = null
+    recordOperation('diagnostic.jog', robot.value.id, { operationId: paused.operationId, continued: true })
+    pulseJointMotion()
+  }
+
+  /** 回放一条诊断记录（从起点的关节路径到暂停/继续后的位置）。 */
+  function replayDiagnosticRecord(recordId: string): void {
+    const session = diagnosticSession.value
+    if (!session) return
+    const record = session.records.find((item) => item.id === recordId)
+    if (!record) return
+    const target = record.continued && record.continuedToJoints
+      ? record.continuedToJoints
+      : record.pausedAtJoints ?? record.attemptedJoints
+    const path: number[][] = []
+    const samples = 18
+    for (let step = 0; step <= samples; step += 1) {
+      path.push(record.fromJoints.map((value, index) => value + (target[index] - value) * (step / samples)))
+    }
+    tweenManualAlong(path)
+  }
+
+  function downloadText(filename: string, content: string): void {
+    if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return
+    const blob = new Blob([content], { type: 'application/json;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = filename
+    anchor.rel = 'noopener'
+    anchor.style.display = 'none'
+    document.body.appendChild(anchor)
+    anchor.click()
+    anchor.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  /** 保存独立诊断失败样例；固定 permit=false，不授予正常执行许可。 */
+  function saveDiagnosticSample(): void {
+    const session = diagnosticSession.value
+    if (!session) return
+    const sample = buildDiagnosticSample({
+      session,
+      robotId: robot.value.id,
+      planId: taskPlan.value?.id ?? reviewPlan.value?.id ?? null,
+      exitedAndRestored: false,
+    })
+    downloadText(`seekdelta-diagnostic-${session.id}.json`, JSON.stringify(sample, null, 2))
+    recordOperation('diagnostic.save', robot.value.id, { sessionId: session.id })
+  }
+
+  const diagnosticJointOptions = computed(() =>
+    robot.value.joints.map((joint, index) => ({
+      index,
+      id: joint.id,
+      label: joint.label,
+      minDeg: radToDeg(joint.min),
+      maxDeg: radToDeg(joint.max),
+      currentDeg: radToDeg(currentJoints.value[index] ?? 0),
+    })),
+  )
+  const diagnosticObstacleOptions = computed(() =>
+    (lastFailedTask.value?.request.obstacles ?? []).map((obstacle) => ({
+      id: obstacle.id,
+      label: `${obstacle.code ?? obstacle.id} · ${obstacle.kind}`,
+    })),
+  )
+  const canGenerateDiagnosticReference = computed(() => {
+    if (!diagnosticSession.value) return false
+    if (diagnosticReferenceRunning.value) return false
+    const failed = lastFailedTask.value
+    const current = evaluation.value
+    if (!failed || !current || current.permit.normalExecution) return false
+    if (current.candidate.generation === 'partial') return true
+    const failure = current.candidate.failure
+    if (!failure) return false
+    return failure.category === 'search-budget-exhausted' || failure.phase === 'path-search'
+  })
+
+  function updateDiagnosticReference(id: string, patch: Partial<DiagnosticReferenceRecord>): void {
+    const session = diagnosticSession.value
+    if (!session) return
+    diagnosticSession.value = {
+      ...session,
+      references: session.references.map((reference) =>
+        reference.id === id ? { ...reference, ...patch } : reference,
+      ),
+    }
+  }
+
+  /**
+   * 显式生成诊断参考轨迹：只用最近一次失败任务的输入，在隔离副本里忽略选定外部障碍物，
+   * 保留自碰撞 / 关节限制 / 其他约束；生成后回到原完整场景复核，并固定为诊断专用。
+   */
+  function generateDiagnosticReference(ignoredObstacleIds: readonly string[]): void {
+    const failed = lastFailedTask.value
+    const session = diagnosticSession.value
+    if (!failed || !session || !canGenerateDiagnosticReference.value) return
+    diagnosticSeq += 1
+    const recordId = `DIAG-REF-${String(diagnosticSeq).padStart(4, '0')}`
+    const ignoredSet = new Set(ignoredObstacleIds)
+    const ignored = failed.request.obstacles.filter((item) => ignoredSet.has(item.id)).map((item) => item.id)
+    const request: Omit<PlanRequest, 'robot'> = JSON.parse(JSON.stringify(failed.request))
+    request.obstacles = request.obstacles.filter((item) => !ignoredSet.has(item.id))
+    const record: DiagnosticReferenceRecord = {
+      id: recordId,
+      status: 'running',
+      ignoredObstacleIds: ignored,
+      seed: null,
+      budget: { configured: null, actual: null },
+      computeMs: null,
+      sampling: { sampleInterval: request.sampleInterval ?? null, samples: null },
+      exitReason: 'running',
+      plan: null,
+      filteredEvaluation: null,
+      fullEvaluation: null,
+      diagnosticOnly: true,
+      normalExecutionPermitted: false,
+    }
+    diagnosticSession.value = { ...session, references: [...session.references, record] }
+    diagnosticReferenceRunning.value = true
+    const epoch = ++diagnosticEpoch
+    const fullScenario: SimulationScenario = JSON.parse(JSON.stringify(failed.scenario))
+    recordOperation('diagnostic.reference', failed.robotId, { referenceId: recordId, ignored: ignored.join(',') })
+    diagnosticJobs.run({ kind: 'task', robotId: failed.robotId, request }, (reply) => {
+      if (epoch !== diagnosticEpoch) return
+      diagnosticReferenceRunning.value = false
+      const attempts = reply?.kind === 'task' ? reply.searchAttempts ?? [] : []
+      const search = summarizeReferenceSearch(attempts)
+      const filtered = reply?.kind === 'task' ? markDiagnosticOnly(reply.evaluation) : null
+      const plan = reply?.kind === 'task' ? reply.plan : null
+      if (reply?.kind !== 'task' || !plan) {
+        updateDiagnosticReference(recordId, {
+          status: 'failed',
+          seed: search.seed,
+          budget: search.budget,
+          computeMs: reply?.kind === 'task' ? reply.computeMs : null,
+          filteredEvaluation: filtered,
+          exitReason: filtered?.candidate.failure?.wording ?? t('plan.codes.worker-failed'),
+        })
+        return
+      }
+      const robotDef = getRobotDefinition(failed.robotId)
+      const fullEvaluation = markDiagnosticOnly(simulate(plan, robotDef, fullScenario, { source: 'auto-planner' }))
+      const samples = fullEvaluation.candidate.sequence?.samples.length
+        ?? fullEvaluation.candidate.partial?.samples.length
+        ?? null
+      updateDiagnosticReference(recordId, {
+        status: 'complete',
+        seed: search.seed,
+        budget: search.budget,
+        computeMs: reply.computeMs,
+        sampling: { sampleInterval: plan.sampleInterval, samples },
+        exitReason: fullEvaluation.validation.status === 'passed'
+          ? '已生成；原完整场景验证通过，但诊断专用，无正常执行许可'
+          : `已生成；原完整场景验证 ${fullEvaluation.validation.status}，诊断专用`,
+        plan,
+        filteredEvaluation: filtered,
+        fullEvaluation,
+      })
+    })
+  }
+
+  function cancelDiagnosticReference(): void {
+    if (!diagnosticReferenceRunning.value) return
+    diagnosticEpoch += 1
+    diagnosticJobs.cancel()
+    diagnosticReferenceRunning.value = false
+    const session = diagnosticSession.value
+    const running = session?.references.find((item) => item.status === 'running')
+    if (running) updateDiagnosticReference(running.id, { status: 'cancelled', exitReason: '用户取消计算' })
+    recordOperation('diagnostic.reference', robot.value.id, { cancelled: true })
+  }
+
   function resetManualHome(): void {
     if (isPlaying.value || isSettling.value || isDragging.value) return
+    if (diagnosticSession.value) {
+      runDiagnosticMove(robotHomeJoints(), 'jog', null)
+      return
+    }
     cancelRotationTimer()
     cancelManualMotion()
     cancelTween()
@@ -2095,6 +4834,7 @@ export function useWorkcell() {
     if (isSettling.value) stopPhysicsAnimation()
     cancelRotationTimer()
     const start = beginSceneMutation()
+    recordManualDeleteEvent(asset, 'button')
     deleteAssetsFromState(new Set([id]))
     recordOperation('asset.delete', id, {
       kind: asset.kind,
@@ -2103,6 +4843,31 @@ export function useWorkcell() {
     })
     startSettle(start)
     return true
+  }
+
+  /** 主动删除也写入历史事件（与越界等自动事件分开），保留删除前的运动 / 支撑 / 姿态。 */
+  function recordManualDeleteEvent(asset: AssetInstance | null | undefined, via: 'drag-out' | 'button'): void {
+    if (!asset) return
+    const runtime = state.assetStates?.[asset.id]
+    if (!runtime) return
+    appendFallHistory(
+      runtime,
+      {
+        kind: 'manual-delete',
+        time: physicsWorld?.elapsed ?? 0,
+        objectId: asset.id,
+        before: snapshotForHistory({
+          motion: runtime.motion,
+          support: runtime.support,
+          posture: runtime.posture,
+          position: asset.position,
+          quaternion: asset.quaternion,
+        }),
+        after: null,
+        reason: via === 'drag-out' ? '拖出台面松手删除（主动删除）' : '按钮删除（主动删除）',
+      },
+      nextFallEventId,
+    )
   }
 
   function setWorkbenchWidth(width: number): void {
@@ -2653,6 +5418,7 @@ export function useWorkcell() {
     if (deleteArmed) {
       // 资产被拖出台面区域即视作垃圾桶：松手直接删除并让其余物体沉降，计数保持不变。
       const removed = findAsset(state, session.id)
+      recordManualDeleteEvent(removed, 'drag-out')
       deleteAssetsFromState(new Set([session.id]))
       recordOperation('asset.delete', session.id, {
         kind: removed?.kind ?? null,
@@ -2764,7 +5530,6 @@ export function useWorkcell() {
     for (const field of fields) target[field.key] = clamp(target[field.key], field.min, field.max)
     ensureTargetSupported()
     markPlanStale(start)
-    retainedPlan.value = null
     if (workspaceVisible.value) rebuildWorkspace()
     poseSolveResult.value = null
     // 切臂后旧提示不残留，但新 home 在当前布局中是否真的安全必须重新实测。
@@ -2818,6 +5583,7 @@ export function useWorkcell() {
     taskPlan.value = null
     selectedEventId.value = null
     diagnosticReplayActive.value = false
+    invalidateSceneReviews()
     planError.value = {
       code: 'workpiece-collected',
       stage: 'conveyor',
@@ -2918,6 +5684,7 @@ export function useWorkcell() {
     robot: robot.value.id,
     modelVersion: robot.value.model,
   })
+  ensureRuntimeStates()
   // V1.0：初始加载不自动求解；自动求解开关默认关闭，必须由用户显式打开并逐次记录来源。
   syncPoseTargetToCurrent()
   if (state.workpieces.length > 0) startBeltLoop()
@@ -2962,12 +5729,110 @@ export function useWorkcell() {
     evaluation,
     taskPlan,
     retainedPlan,
+    planLibrary,
+    reviewRecords,
+    sceneRevision,
+    reviewPlanEntry,
+    reviewPlan,
+    reviewBlockedCode,
+    latestReviewForReviewPlan,
+    latestReviewRecord,
     canRevalidateRetainedPlan,
     revalidateRetainedPlan,
+    designateBaseline,
+    adoptWorkingPlan,
+    selectReviewPlan,
+    registerExternalPlan,
+    planEditor,
+    selectedEditorCommandId,
+    planEditorError,
+    beginPlanEdit,
+    applyEditorEdit,
+    undoEditorEdit,
+    redoEditorEdit,
+    selectEditorCommand,
+    closePlanEditor,
+    planEditorIssues,
+    teachPoints,
+    teachPointMarkers,
+    projectPackageMessage,
+    projectPackageIssues,
+    exportProjectPackageJson,
+    importProjectPackageText,
+    projectDraftAvailable,
+    saveProjectDraft,
+    restoreProjectDraft,
+    localReplacementPreview,
+    localReplacementError,
+    previewLocalReplacement,
+    confirmLocalReplacement,
+    abandonLocalReplacement,
+    continuationMessage,
+    continuationAnalysis,
+    startContinuationFromInterruption,
+    selectedTeachPointId,
+    teachPointError,
+    addTeachPointFromJog,
+    addTeachPointFromPoseCandidate,
+    addTeachPointFromPausedFrame,
+    duplicateSelectedTeachPoint,
+    selectTeachPoint,
+    moveTeachPoint,
+    removeTeachPointById,
+    toggleTeachPointVisibilityById,
+    bindSelectedTeachPointAsWaypoint,
+    convertSelectedTeachPointToMoveL,
+    manualGraspDraft,
+    manualGraspActions,
+    manualGraspActiveActionId,
+    manualGraspActiveTargetMatches,
+    manualGraspDraftMatchesActive,
+    manualGraspEffectiveId,
+    manualGraspExpectedAperture,
+    manualGraspRequestFields,
+    manualGraspAutoSearch,
+    manualGraspAutoFailure,
+    manualGraspWorkpiece,
+    manualGraspBinding,
+    manualGraspStandardPlace,
+    manualGraspDerivedPlace,
+    manualGraspPlaceHelper,
+    manualGraspSeed,
+    manualGraspValidation,
+    manualGraspResult,
+    manualGraspMessage,
+    setManualGraspField,
+    seedManualGraspFromCandidate,
+    applyManualGraspStandardPlacePose,
+    clearManualGraspPlaceOverride,
+    validateManualGraspDraft,
+    saveManualGraspAction,
+    selectManualGraspAction,
+    deactivateManualGraspAction,
+    verifyManualGrasp,
+    diagnosticSession,
+    diagnosticPaused,
+    diagnosticHighlightIds,
+    diagnosticReferenceRunning,
+    diagnosticJointOptions,
+    diagnosticObstacleOptions,
+    canGenerateDiagnosticReference,
+    enterDiagnosticMode,
+    exitDiagnosticMode,
+    runDiagnosticJog,
+    continueDiagnosticJog,
+    replayDiagnosticRecord,
+    saveDiagnosticSample,
+    generateDiagnosticReference,
+    cancelDiagnosticReference,
     validationEvents,
     selectedEvent,
     selectedEventId,
     eventHighlightIds,
+    interruptionInfo,
+    failedTargetWorld,
+    diagnosticMarkers,
+    trajectoryTone,
     diagnosticReplayActive,
     diagnosticReplayAvailable,
     playbackAllowed,
@@ -2978,6 +5843,9 @@ export function useWorkcell() {
     locatePartialEnd,
     poseTarget,
     poseSolveResult,
+    posePreview,
+    showPoseCandidate,
+    togglePoseCandidate,
     solvePoseTarget,
     applyPoseSolve,
     syncPoseTargetToCurrent,
@@ -2994,6 +5862,10 @@ export function useWorkcell() {
     workpieceState,
     workpieceLabel,
     workpiecePose,
+    activeWorkpieceRuntime,
+    assetRuntimeStates,
+    reevaluateActiveWorkpiece,
+    placeAssetForTest,
     effectiveAssets,
     currentStepIndex,
     currentStep,

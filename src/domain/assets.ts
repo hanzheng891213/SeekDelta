@@ -80,6 +80,11 @@ export interface WorkcellState {
   workpieces: AssetInstance[]
   obstacles: AssetInstance[]
   activeWorkpieceId: string | null
+  /**
+   * V2.0-2A 工件运行状态（跌落 / 静止 / 支撑 / 姿态 / 抓取评估 / 历史事件）。
+   * 可选：旧快照与夹具没有该字段时按“未评估”处理，不伪造历史。
+   */
+  assetStates?: Record<string, import('./workpieceRuntime').WorkpieceRuntimeState>
 }
 
 export function assetDefinition(kind: AssetKind): AssetDefinition {
@@ -155,6 +160,7 @@ export function createInitialWorkcellState(cell: CellDefinition): WorkcellState 
       ]),
     ],
     activeWorkpieceId: 'P-01',
+    assetStates: {},
   }
 }
 

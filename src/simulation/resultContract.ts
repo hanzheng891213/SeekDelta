@@ -73,6 +73,8 @@ export type ValidationViolationCode =
   | 'missing-carried-attachment'
   | 'sequence-empty'
   | 'missing-active-workpiece'
+  /** V2.0 G09：放置后的支撑接触违反（过量穿透等）；合法支撑接触只记 notes，不记 violation。 */
+  | 'support-contact'
 
 export type ValidationPhaseName = 'beforeGrip' | 'carry' | 'afterRelease' | 'final' | 'unknown'
 
@@ -240,6 +242,14 @@ export interface PartialCandidateRecord {
   note: string | null
 }
 
+/** V2.0：编译中断的指令 / 帧位置；null 表示该阶段未知，不能用 0 或猜测填充。 */
+export interface GenerationInterruption {
+  commandId: string | null
+  commandIndex: number | null
+  frame: number | null
+  frames: number | null
+}
+
 export interface CandidateRecord {
   id: string
   source: CandidateSource
@@ -250,6 +260,8 @@ export interface CandidateRecord {
   /** 仅生成阶段失败的诊断（none / partial）。完整候选的验证失败由 ValidationRecord 表达。 */
   failure: FailureDiagnostics | null
   provenance: CandidateProvenance
+  /** 仅编译中断（partial / none）时有值；完整候选与非编译失败不填充。 */
+  interruption?: GenerationInterruption | null
 }
 
 export interface ValidationCheckConfig {
@@ -272,6 +284,25 @@ export interface ValidationCheckConfig {
   staticColliderIds: string[]
   target: { position: Vec3; quaternion: Quat } | null
   notes: string[]
+  /** V2.0-2B 接触规则版本（旧记录可缺省）。 */
+  contactRulesVersion?: string
+}
+
+/** 规则允许的接触聚合：与 violations 分开记录，含测量值、容差与判定依据。 */
+export interface AcceptedContactSummary {
+  ruleId: string
+  ruleVersion: string
+  phase: ValidationPhaseName
+  source: string
+  targetId: string
+  targetKind: string | null
+  count: number
+  maxPenetrationM: number
+  toleranceM: number
+  basis: string
+  stepIds: string[]
+  firstTime: number
+  lastTime: number
 }
 
 /** 结构化违反记录：对象对、样本/子步、stepId、时间、阶段与诊断均可定位。 */
@@ -335,6 +366,8 @@ export interface ValidationRecord {
   events: ValidationEvent[]
   checks: ValidationCheckConfig | null
   note: string | null
+  /** V2.0-2B：被规则判定为合法的接触（与 violations 分开）；旧记录可缺省。 */
+  acceptedContacts?: AcceptedContactSummary[]
 }
 
 /** planner.validateCompiledSequence 的返回结构；原有 ok/failures/samples/substeps/detail 保留。 */
@@ -347,6 +380,7 @@ export interface CompiledValidationResult {
   violations: ValidationViolation[]
   events: ValidationEvent[]
   checks: ValidationCheckConfig
+  acceptedContacts?: AcceptedContactSummary[]
 }
 
 export interface ExecutionPermit {
@@ -503,6 +537,14 @@ export function validationRecordFromResult(
           notes: [...result.checks.notes],
         }
       : null,
+    ...(result.acceptedContacts
+      ? {
+          acceptedContacts: result.acceptedContacts.map((contact) => ({
+            ...contact,
+            stepIds: [...contact.stepIds],
+          })),
+        }
+      : {}),
     note:
       result.ok || note !== null
         ? note

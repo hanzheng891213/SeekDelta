@@ -26,6 +26,8 @@ export interface PhysicsPose {
 export class AssetPhysicsWorld {
   readonly world: World
   readonly bodies = new Map<string, Body>()
+  /** 越界后冻结的最终位姿；冻结的 body 已从 world 移除，不再继续积分。 */
+  private readonly frozenPoses = new Map<string, PhysicsPose>()
   elapsed = 0
 
   constructor(cell: CellDefinition, assets: readonly AssetInstance[]) {
@@ -105,6 +107,7 @@ export class AssetPhysicsWorld {
 
   getPoses(): Record<string, PhysicsPose> {
     const result: Record<string, PhysicsPose> = {}
+    for (const [id, pose] of this.frozenPoses) result[id] = pose
     for (const [id, body] of this.bodies) {
       const q = body.quaternion
       const normalized = new CannonQuaternion(q.x, q.y, q.z, q.w)
@@ -115,6 +118,35 @@ export class AssetPhysicsWorld {
       }
     }
     return result
+  }
+
+  /** 读取每个仍参与积分的物体的线速度 / 角速度（用于 motion 分类与静止阈值）。 */
+  getMotionStates(): Record<string, { linear: Vec3; angular: Vec3; sleeping: boolean }> {
+    const result: Record<string, { linear: Vec3; angular: Vec3; sleeping: boolean }> = {}
+    for (const [id, body] of this.bodies) {
+      result[id] = {
+        linear: [body.velocity.x, body.velocity.y, body.velocity.z],
+        angular: [body.angularVelocity.x, body.angularVelocity.y, body.angularVelocity.z],
+        sleeping: body.sleepState === Body.SLEEPING,
+      }
+    }
+    return result
+  }
+
+  /** 越出世界边界：冻结当年位姿并停止该对象继续积分，返回最终位姿。 */
+  freezeBody(id: string): PhysicsPose | null {
+    const body = this.bodies.get(id)
+    if (!body) return this.frozenPoses.get(id) ?? null
+    const q = new CannonQuaternion(body.quaternion.x, body.quaternion.y, body.quaternion.z, body.quaternion.w)
+    q.normalize()
+    const pose: PhysicsPose = {
+      position: [body.position.x, body.position.y, body.position.z],
+      quaternion: [q.x, q.y, q.z, q.w],
+    }
+    this.frozenPoses.set(id, pose)
+    this.world.removeBody(body)
+    this.bodies.delete(id)
+    return pose
   }
 
   /** 同步推进到所有物体休眠或达到步数上限；用于单元测试与确定性搜索。 */

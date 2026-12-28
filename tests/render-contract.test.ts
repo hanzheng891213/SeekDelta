@@ -858,9 +858,12 @@ describe('规划轨迹：加粗 1 px 与互补描边', () => {
     expect(body).toContain('depthWrite: false')
     expect(body).toContain('depthTest: false')
     expect(body).toContain('this.palette.trajectoryHalo, TRAJECTORY_HALO_WIDTH_PX, 2')
-    expect(body).toContain('this.palette.trajectory, TRAJECTORY_LINE_WIDTH_PX, 3')
+    // V2.0：部分候选（未验证）用中性色；正常候选使用主题轨迹色。
+    expect(body).toContain('const coreColor =')
+    expect(body).toContain("this.trajectoryTone === 'unvalidated' ? this.palette.trajectoryUnvalidated : this.palette.trajectory")
+    expect(body).toContain('const core = buildStroke(coreColor, TRAJECTORY_LINE_WIDTH_PX, 3)')
     // 描边先画（renderOrder 2），主线后画（3）；两者都位于标签层（4）之下。
-    expect(body.indexOf('this.palette.trajectoryHalo')).toBeLessThan(body.indexOf('this.palette.trajectory,'))
+    expect(body.indexOf('this.palette.trajectoryHalo')).toBeLessThan(body.indexOf('const coreColor ='))
     expect(body).toContain("group.name = 'Planned TCP trajectory'")
     expect(body).toContain('group.visible = this.trajectoryVisible')
     expect(body).toContain('this.trajectory = { group, halo, core }')
@@ -871,7 +874,7 @@ describe('规划轨迹：加粗 1 px 与互补描边', () => {
     expect(SCENE_PALETTE_TOKENS.trajectoryHalo).toBe('--scene-trajectory-halo')
     const themeBody = block(WORKCELL_SCENE_SOURCE, 'setTheme(_theme: ThemeName): void {')
     expect(themeBody).toContain('this.trajectory.halo.material.color.set(this.palette.trajectoryHalo)')
-    expect(themeBody).toContain('this.trajectory.core.material.color.set(this.palette.trajectory)')
+    expect(themeBody).toContain("this.trajectoryTone === 'unvalidated' ? this.palette.trajectoryUnvalidated : this.palette.trajectory")
     expect(themeBody).not.toContain('this.trajectory.material')
     expect(themeBody).not.toContain('this.palette.target)')
     const visibleBody = block(WORKCELL_SCENE_SOURCE, 'setTrajectoryVisible(visible: boolean): void {')
